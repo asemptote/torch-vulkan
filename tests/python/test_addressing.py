@@ -136,3 +136,20 @@ def test_wide_kernels():
                          env={**os.environ, "TORCH_VK_WIDE_ADDRESSES": "1"}, capture_output=True, text=True,
                          timeout=1800)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+def test_int_pointer_kernels():
+    # (TORCH_VK_INT_POINTERS=1: every kernel's pointers to 8- and 16-bit data
+    # made from 64-bit integers, as on AMD GPUs (docs/log/M58); tests of bool,
+    # integer and 16-bit element-wise ops, casts, sorting and the vector
+    # products' pointer casts, in a fresh process)
+    if os.environ.get("TORCH_VK_INT_POINTERS"):
+        pytest.skip("TORCH_VK_INT_POINTERS is set: every test runs with it already")
+    if not tv._native.capabilities() & 8:
+        pytest.skip("no int8 and 8-bit storage")
+    here = os.path.dirname(__file__)
+    files = [os.path.join(here, f) for f in ("test_completion.py", "test_sorting.py", "test_gemv4.py")]
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *files],
+                         env={**os.environ, "TORCH_VK_INT_POINTERS": "1"}, capture_output=True, text=True,
+                         timeout=1800)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
