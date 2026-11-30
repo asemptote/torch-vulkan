@@ -13,6 +13,9 @@
 //! slang compiles `(uint8_t*)p` for a `uint* p` (gemv4.slang); and an
 //! `OpBitcast` from a `uint2` to such a pointer gives a wrong address. Only
 //! OpConvertUToPtr from a 64-bit integer makes these pointers correctly.
+//! (Both bugs need the pointee to be the 8- or 16-bit scalar itself, as
+//! slang declares it; glslang's `buffer_reference` pointers, to a struct
+//! holding an array, worked, casts included.)
 //!
 //! [`integer_pointers`] rewrites a module accordingly:
 //!

@@ -46,9 +46,12 @@ Two other forms, tried in the same kernel:
 
 Only `OpConvertUToPtr` from a 64-bit integer gave right pointers. All the
 modules involved pass `spirv-val` and run correctly on Intel, NVIDIA, Mali and
-lavapipe: these are driver bugs, the first in a shape glslang does not
-produce (its `buffer_reference` members point to a block struct, slang's
-straight to the element).
+lavapipe: these are driver bugs. They need a pointer whose pointee is itself
+an 8- or 16-bit scalar, as slang declares them: the same test kernel in GLSL
+(`GL_EXT_buffer_reference`), whose pointers point to a block struct holding
+an array of bytes, with the same cast between them, compiled by glslang ran
+correctly on AMD's driver without any rewrite. That is presumably the shape
+the driver is tested with.
 
 ## Integer pointers on AMD
 
@@ -113,7 +116,9 @@ GPUs could not be measured from the machine this was written on.
 | test_special | crashed at its 41st test | the same (below) |
 
 (test_complex_fft, test_complex_math, test_math and test_math64 passed
-before and after.) Every failure listed as a hypothesis for AMD before
+before and after.) With `TORCH_VK_VALIDATE=1`, test_completion, test_sorting,
+test_gemv4, test_elementwise, test_indexing, test_quant and test_reductions
+(786 tests, every one failing on any validation message) passed. Every failure listed as a hypothesis for AMD before
 this run (batches long enough for Windows' 2 s timeout, 64-lane subgroups
 exposing missing barriers, out-of-range loads, AMD's transcendentals, LU's
 pivots) was this bug: none needed its own fix. `TORCH_VK_MAX_BATCH_GROUPS`
