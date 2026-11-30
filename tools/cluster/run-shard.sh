@@ -3,8 +3,8 @@
 # low priority, on the given Vulkan driver:
 #   run-shard.sh SHARD SHARD_COUNT DRIVER OUT_DIR TEST_FILE...
 # SHARD is 0 .. SHARD_COUNT - 1; DRIVER is lavapipe (Mesa's CPU driver) or
-# nvidia. Expects the repo at $TORCH_VULKAN (default ~/torch-vulkan, built
-# into its .venv) and PyTorch's tests at $PYTORCH_TEST_DIR (default
+# nvidia. Expects the repo at $TORCH_VULKAN (default the checkout this script
+# is in, built into its .venv) and PyTorch's tests at $PYTORCH_TEST_DIR (default
 # pytorch-src/test in the repo).
 set -uo pipefail
 SHARD=$1; SHARD_COUNT=$2; DRIVER=$3; OUT_DIR=$4; shift 4
@@ -13,7 +13,7 @@ case "$DRIVER" in
   nvidia) ICD=nvidia ;;
   *) echo "unknown driver $DRIVER (lavapipe or nvidia)" >&2; exit 2 ;;
 esac
-cd "${TORCH_VULKAN:-$HOME/torch-vulkan}"
+cd "${TORCH_VULKAN:-$(dirname "$0")/../..}"
 export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/${ICD}_icd.x86_64.json
 export LP_NUM_THREADS=${LP_NUM_THREADS:-2}  # lavapipe's threads per process
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
