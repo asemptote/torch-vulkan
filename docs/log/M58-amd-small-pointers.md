@@ -138,9 +138,17 @@ What is left, not from this bug:
   exactly: on AMD, for its 37,000 normal samples, the GPU's sum is 0.72 ulp
   from the exact sum and the CPU's 0.06. That is within the compensated
   sum's bound for a sum this cancelling, and tensors in unmapped memory are
-  otherwise read and written exactly; but the reduction's order does not
-  depend on the device, so whether other GPUs give the CPU's value for this
-  input (and AMD's compiler changes the arithmetic) is still to be checked.
+  otherwise read and written exactly. But the reduction's order does not
+  depend on the device, and NVIDIA's driver (Tesla M4) and lavapipe both
+  give the CPU's value, -326.18438720703125, against AMD's
+  -326.1844177246094: AMD's compiler changes the compensated sum's
+  arithmetic (a contraction or reassociation that `-fp-mode precise`
+  should forbid). Followed up separately.
+
+On NVIDIA's driver (Tesla M4) the bool, integer, 16-bit, sorting, indexing,
+reduction, quantised and vector-product tests gave the same results with
+`TORCH_VK_INT_POINTERS=1` as without it (437 passed; the same 28 failures,
+`NotImplementedError`s for features the M4 lacks, both ways).
 
 ## Not done
 
