@@ -1,7 +1,8 @@
 #!/bin/bash
 # One-time setup on a Linux machine: Rust, the Vulkan SDK (slangc), PyTorch's
 # tests at the installed torch's commit, a venv with torch, and the build:
-#   bash tools/cluster/setup.sh        (from the repo at ~/torch-vulkan)
+#   bash tools/cluster/setup.sh        (from the copy of the repo to set up,
+#                                       e.g. $CLUSTER_TREES/torch-vulkan)
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/../.." && pwd)
 cd ~

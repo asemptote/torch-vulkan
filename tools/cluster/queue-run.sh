@@ -25,7 +25,8 @@
 #
 # Settings (environment, or tools/cluster/cluster.env: see
 # cluster.env.example): CLUSTER_SSH (ssh options), CLUSTER_USER, RUNS (the
-# shared run directory), PBS_HEAD, LAVAPIPE_QUEUE, GPU_QUEUES,
+# shared run directory), CLUSTER_TREES (the runs use the built copy at
+# $CLUSTER_TREES/torch-vulkan; default the home directory), PBS_HEAD, LAVAPIPE_QUEUE, GPU_QUEUES,
 # BACKFILL_HOSTS, GPU_HOST, QUEUE_HOST (where the queues are made and read:
 # the first backfill host), LAVAPIPE_SHARDS (192), NVIDIA_SHARDS (64),
 # PBS_JOBS (48), GPU_WORKERS (16), <HOST>_WORKERS (one per core; HOST in
@@ -45,7 +46,8 @@ QUEUE_HOST=${QUEUE_HOST:-${BACKFILL_HOSTS%% *}}
 QUEUE_HOST=${QUEUE_HOST:-${PBS_HEAD:?set QUEUE_HOST, BACKFILL_HOSTS or PBS_HEAD: see tools/cluster/cluster.env.example}}
 LAV="$RUNS/$NAME"
 NV="$RUNS/$NAME-nvidia"
-TV='~/torch-vulkan/tools/cluster'
+TREE="${CLUSTER_TREES:-\$HOME}/torch-vulkan"  # (expanded on the cluster)
+TV="$TREE/tools/cluster"
 on() { ssh -o ServerAliveInterval=30 $SSH_OPTS "${CLUSTER_USER:+$CLUSTER_USER@}$1" "${@:2}"; }
 
 case "$CMD" in
@@ -67,10 +69,10 @@ case "$CMD" in
     }
     if [ -n "$PREV" ]; then
       # (the files' tests collected now, on lavapipe, or those in --ids; their times from PREV)
-      COLLECT="cd ~/torch-vulkan && VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json LP_NUM_THREADS=1 \
+      COLLECT="cd $TREE && VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json LP_NUM_THREADS=1 \
         .venv/bin/python tools/pytorch_tests.py --collect --out $LAV/collected $FILES"
       [ -z "$IDS" ] || COLLECT=true
-      P="python3 ~/torch-vulkan/tools/cluster/plan_shards.py --minutes ${PLAN_MINUTES:-5} --ids-from ${IDS:-$LAV/collected}"
+      P="python3 $TV/plan_shards.py --minutes ${PLAN_MINUTES:-5} --ids-from ${IDS:-$LAV/collected}"
       on "$QUEUE_HOST" "set -e; [ ! -e $LAV ] && [ ! -e $NV ] || { echo '$NAME exists'; exit 1; }
         mkdir -p $LAV/pbs-logs $NV/pbs-logs
         $COLLECT
@@ -81,12 +83,12 @@ case "$CMD" in
         $(queue "$LAV" "${LAVAPIPE_SHARDS:-192}"); $(queue "$NV" "${NVIDIA_SHARDS:-64}")"
     fi
     if [ -n "$PBS_HEAD" ]; then
-      on "$PBS_HEAD" "cd ~/torch-vulkan
-        qsub ${LAVAPIPE_QUEUE:+-q $LAVAPIPE_QUEUE} -J 0-$((${PBS_JOBS:-48} - 1)) -o $LAV/pbs-logs -v RUN_DIR=$LAV \
+      on "$PBS_HEAD" "cd $TREE
+        qsub ${LAVAPIPE_QUEUE:+-q $LAVAPIPE_QUEUE} -J 0-$((${PBS_JOBS:-48} - 1)) -o $LAV/pbs-logs -v RUN_DIR=$LAV,TORCH_VULKAN=$TREE \
           tools/cluster/pbs-lavapipe.sh
         for q in ${GPU_QUEUES:-}; do
           qsub -q \$q -l select=1:ncpus=16:ngpus=1:mem=32gb -o $NV/pbs-logs \
-            -v RUN_DIR=$NV,WORKERS=${GPU_WORKERS:-16} tools/cluster/pbs-gpu.sh
+            -v RUN_DIR=$NV,WORKERS=${GPU_WORKERS:-16},TORCH_VULKAN=$TREE tools/cluster/pbs-gpu.sh
         done"
     fi
     G=${BACKFILL_GPU_WORKERS:-0}
