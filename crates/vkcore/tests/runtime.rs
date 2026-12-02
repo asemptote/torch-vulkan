@@ -339,6 +339,50 @@ fn kernel_cache_reuses_pipelines() -> Result<()> {
     Ok(())
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SmallPointers {
+    p8: u64,
+    p16: u64,
+    w8: u64,
+    w16: u64,
+    n: u32,
+    pad: u32,
+}
+
+/// 8- and 16-bit data through typed pointers in the push constants and
+/// through a pointer cast (docs/log/M58: AMD's Windows driver read the first
+/// as garbage and crashed building the second, until push_pointers.rs).
+#[test]
+fn small_pointers() -> Result<()> {
+    let rt = Runtime::new()?;
+    let (c, n) = (rt.ctx.caps, 8u32);
+    if !(c.shader_int8 && c.storage_buffer_8bit && c.shader_int16 && c.storage_buffer_16bit) {
+        eprintln!("skipped: no 8- and 16-bit storage");
+        return Ok(());
+    }
+    let b8 = rt.alloc(64)?;
+    let b16 = rt.alloc(128)?;
+    unsafe { b8.as_slice_mut::<u8>() }.fill(0);
+    unsafe { b16.as_slice_mut::<u16>() }.fill(0);
+    let params = SmallPointers { p8: b8.address, p16: b16.address, w8: b8.address, w16: b16.address, n, pad: 0 };
+    rt.dispatch("small_pointers", &[], &params, [1, 1, 1])?;
+    rt.synchronize()?;
+    let (got8, got16) = unsafe { (&b8.as_slice_mut::<u8>()[..48], &b16.as_slice_mut::<u16>()[..48]) };
+    let mut want8 = [0u8; 48];
+    let mut want16 = [0u16; 48];
+    for i in 0..n as usize {
+        (want8[i], want8[16 + i], want8[32 + i]) = (0x10 + i as u8, 0x30 + i as u8, 0x30 + i as u8);
+        (want16[i], want16[32 + i]) = (0x100 + i as u16, 0x300 + i as u16);
+    }
+    assert_eq!(got8, want8);
+    assert_eq!(got16, want16);
+    rt.free(b8);
+    rt.free(b16);
+    assert_clean();
+    Ok(())
+}
+
 /// Every kernel this device can run (those whose capabilities it has) builds
 /// a pipeline, with default specialization constants, and again with 64-bit
 /// addresses (docs/log/M56): the first check on a new GPU or driver.

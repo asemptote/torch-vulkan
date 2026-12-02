@@ -186,10 +186,17 @@ cluster() { ssh -o ServerAliveInterval=30 $CLUSTER_SSH "$AT$1" "${@:2}"; }
 intel() { ssh -o ServerAliveInterval=30 ${HW_INTEL_SSH:-} "$INTEL" "$@"; }
 mali() { ssh -o ServerAliveInterval=30 ${HW_MALI_SSH:-} "$MALI" "$@"; }
 
-# The build of ~/$HW_DIR on a host (setup.sh the first time, which builds
-# too), ending with "build exit N".
-BUILD="cd ~/$HW_DIR && export CARGO_BUILD_JOBS=${HW_BUILD_JOBS:-4} && if [ -x .venv/bin/python ]; then TORCH_VULKAN=\$HOME/$HW_DIR bash tools/cluster/build.sh; \
-  else bash tools/cluster/setup.sh > \$HOME/$HW_DIR-setup.log 2>&1; fi; echo \"build exit \$?\""
+# The copies: ~/$HW_DIR on the Intel host and the phone, $CLUSTER_TREES/$HW_DIR
+# on the cluster (default ~/$HW_DIR there too); expanded on the host.
+INTEL_TREE="\$HOME/$HW_DIR"
+NV_TREE="${CLUSTER_TREES:-\$HOME}/$HW_DIR"
+NV_SYNC_DIR=${CLUSTER_TREES:+$CLUSTER_TREES/}$HW_DIR  # (sync.sh: a name under ~, or an absolute path)
+# The build of the copy at $1 on its host (setup.sh the first time, which
+# builds too), ending with "build exit N".
+build_in() {
+  echo "cd $1 && export CARGO_BUILD_JOBS=${HW_BUILD_JOBS:-4} && if [ -x .venv/bin/python ]; then TORCH_VULKAN=$1 bash tools/cluster/build.sh; \
+  else bash tools/cluster/setup.sh > $1/setup.log 2>&1; fi; echo \"build exit \$?\""
+}
 
 for k in "${KINDS[@]}"; do
   case "$k" in
@@ -208,11 +215,11 @@ echo "logs: $LOGS"
 pids=()
 if want intel; then
   { TORCH_VULKAN_DIR=$HW_DIR "$(dirname "$0")/sync.sh" "$INTEL" -o ServerAliveInterval=30 ${HW_INTEL_SSH:-} &&
-    intel "$BUILD"; } > "$LOGS/intel.build.log" 2>&1 &
+    intel "$(build_in "$INTEL_TREE")"; } > "$LOGS/intel.build.log" 2>&1 &
   pids+=($!)
 fi
 if want nvidia; then
-  { TORCH_VULKAN_DIR=$HW_DIR "$(dirname "$0")/sync.sh" "$DEV_HOST" && cluster "$DEV_HOST" "$BUILD"; } \
+  { TORCH_VULKAN_DIR=$NV_SYNC_DIR "$(dirname "$0")/sync.sh" "$DEV_HOST" && cluster "$DEV_HOST" "$(build_in "$NV_TREE")"; } \
     > "$LOGS/nvidia.build.log" 2>&1 &
   pids+=($!)
 fi
@@ -239,10 +246,10 @@ if want nvidia; then
     # back. While the queue's per-user GPU limit is taken, by this user's other
     # jobs, qsub refuses at once: it is tried again each minute for
     # HW_QSUB_WAIT minutes, 60, rather than left queued.)
-    out="~/$HW_DIR/.hw-check-nvidia.out"
+    out="$NV_TREE/.hw-check-nvidia.out"
     cluster "$PBS_HEAD" "rm -f $out; for i in \$(seq ${HW_QSUB_WAIT:-60}); do
         r=\$(qsub -q $Q $QSUB -N tv-hw-check -W block=true -j oe -o $out \
-          -v HW_RUN=nvidia,HW_TREE=\$HOME/$HW_DIR ~/$HW_DIR/tools/cluster/hw-check.sh 2>&1 > /dev/null) && break
+          -v HW_RUN=nvidia,HW_TREE=$NV_TREE $NV_TREE/tools/cluster/hw-check.sh 2>&1 > /dev/null) && break
         case \"\$r\" in *'would exceed'*) echo \"\$(date +%T) waiting: \$r\"; sleep 60 ;; *) echo \"\$r\"; break ;; esac
       done
       for i in \$(seq 60); do [ -f $out ] && break; sleep 1; done; cat $out" > "$LOGS/nvidia.log" 2>&1 &

@@ -11,6 +11,7 @@ pub mod declare;
 pub mod kernels;
 pub mod memory;
 pub mod pacing;
+pub mod push_pointers;
 pub mod spirv_fix;
 pub mod stream;
 pub mod wide_address;

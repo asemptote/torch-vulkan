@@ -15,19 +15,22 @@ parallel. These scripts do that on Linux machines that share a home directory
 ## One-time setup (on any of the machines)
 
 ```sh
-# the repo at ~/torch-vulkan (git clone, or a copy of a working tree)
-bash ~/torch-vulkan/tools/cluster/setup.sh
+# the main copy of the repo at $CLUSTER_TREES/torch-vulkan (default
+# ~/torch-vulkan; git clone, or a copy of a working tree: sync.sh)
+bash $CLUSTER_TREES/torch-vulkan/tools/cluster/setup.sh
 ```
 
 `setup.sh` installs Rust and the Vulkan SDK (for `slangc`) in the home
 directory, checks out PyTorch's `test/` directory at the installed torch's
 commit into `pytorch-src/` in the repo (git-ignored; an existing
-`~/pytorch-src` from an earlier setup is moved there), creates
-`~/torch-vulkan/.venv` with torch, and builds (Cargo's files on local `/tmp`;
-network home directories are slow for them). Large, rarely read things (the
-SDK, the Rust toolchain) can live on a bigger, slower volume behind symlinks;
-the venv should stay on the fast one, since every test process imports torch
-from it.
+`~/pytorch-src` from an earlier setup is moved there), creates the copy's
+`.venv` with torch, and builds (Cargo's files on local `/tmp`; network file
+systems are slow for them). Each copy with its venv is a few GB, so
+`CLUSTER_TREES` (`cluster.env`) can put the copies on a big scratch volume
+rather than in a home directory under quota; large, rarely read things (the
+SDK, the Rust toolchain) can live there too, behind symlinks. So can uv's
+package cache (`UV_CACHE_DIR`, by default `~/.cache/uv`), which every venv's
+torch install adds to: a CUDA torch alone is a few GB.
 
 The scripts that reach the machines from the local repo (`queue-run.sh`,
 `dev.sh`, `sync.sh`) read the site's details (ssh options,
@@ -37,9 +40,11 @@ environment or from `tools/cluster/cluster.env`, git-ignored: copy
 to the cluster along with the tree.
 
 After changing the code locally, `tools/cluster/sync.sh HOST --build -J
-GATEWAY` copies the working tree (uncommitted changes included) to the shared
-home directory and rebuilds there with `build.sh` (log in
-`~/torch-vulkan-build.log`, ending with `build exit N`).
+GATEWAY` copies the working tree (uncommitted changes included) to
+`~/torch-vulkan` there (or `TORCH_VULKAN_DIR`: a name under `~`, or an
+absolute path such as `$CLUSTER_TREES/NAME` for a second copy) and rebuilds
+it with `build.sh` (log in the copy's `build.log`, ending with
+`build exit N`).
 
 ## Running shards
 
@@ -135,7 +140,7 @@ for fixed shards.
 
 `dev.sh` keeps a second checkout (`DEV_DIR`, with its own venv and Cargo
 target directory) for experiments, so it can be rebuilt while a full run
-uses `~/torch-vulkan`. From the local repo root: `dev.sh init` once, then
+uses the main copy (`$CLUSTER_TREES/torch-vulkan`). From the local repo root: `dev.sh init` once, then
 `dev.sh build` (sync and rebuild), `dev.sh run ID...`, `dev.sh pt FILE -k
 EXPR`, `dev.sh rss ID...` (peak memory and time per test) and `dev.sh py
 SCRIPT`; the script's header lists the settings.
