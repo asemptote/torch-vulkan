@@ -34,6 +34,9 @@ pub struct KernelCache {
     /// The hash of the data read from `cache_file` (written back only if it changed).
     initial: u64,
     kernels: HashMap<(String, Vec<u32>, bool), Arc<Kernel>>,
+    /// Whether kernels make their 8- and 16-bit pointers from integers
+    /// (push_pointers.rs: AMD).
+    int_pointers: bool,
 }
 
 // The pipeline cache on disk (docs/log/M53): one file per build of the
@@ -140,7 +143,8 @@ impl KernelCache {
                 .device
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(std::slice::from_ref(&range)), None)?;
             let cache = ctx.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)?;
-            Ok(Self { ctx, layout, cache, cache_file, initial: fnv(&initial), kernels: HashMap::new() })
+            let int_pointers = crate::push_pointers::enabled(ctx.vendor_id, ctx.caps.shader_int64);
+            Ok(Self { ctx, layout, cache, cache_file, initial: fnv(&initial), kernels: HashMap::new(), int_pointers })
         }
     }
 
@@ -182,6 +186,9 @@ impl KernelCache {
             if declared.contains(&cap) && !have {
                 return Err(format!("kernel {name} needs {what}, which this device does not support").into());
             }
+        }
+        if self.int_pointers {
+            crate::push_pointers::integer_pointers(&mut words);
         }
         if wide {
             if !caps.shader_int64 {

@@ -46,13 +46,12 @@ fn ids(op: u32, w: &[u32]) -> (Option<u32>, Vec<u32>) {
     }
 }
 
-/// The rewritten module, or None when it has no forward pointer (or its
-/// globals could not be ordered without one: a recursive type).
-pub fn drop_forward_pointers(words: &[u32]) -> Option<Vec<u32>> {
+/// The module split into instructions (after the 5-word header), or None if
+/// malformed.
+fn instructions(words: &[u32]) -> Option<Vec<&[u32]>> {
     if words.len() < 5 {
         return None;
     }
-    // Split into instructions.
     let mut insts: Vec<&[u32]> = Vec::new();
     let mut i = 5;
     while i < words.len() {
@@ -63,14 +62,32 @@ pub fn drop_forward_pointers(words: &[u32]) -> Option<Vec<u32>> {
         insts.push(&words[i..i + n]);
         i += n;
     }
+    Some(insts)
+}
+
+/// The rewritten module, or None when it has no forward pointer (or its
+/// globals could not be ordered without one: a recursive type).
+pub fn drop_forward_pointers(words: &[u32]) -> Option<Vec<u32>> {
+    let insts = instructions(words)?;
     if !insts.iter().any(|w| w[0] & 0xffff == OP_TYPE_FORWARD_POINTER) {
         return None;
     }
+    let mut kept = words[..5].to_vec();
+    for w in insts.iter().filter(|w| w[0] & 0xffff != OP_TYPE_FORWARD_POINTER) {
+        kept.extend_from_slice(w);
+    }
+    order_globals(&kept)
+}
+
+/// The module with its types, constants and globals reordered so that each
+/// id is defined before its first use (each instruction after what it uses,
+/// otherwise in the original order), or None if malformed or recursive.
+/// (push_pointers.rs adds types wherever, then orders them with this.)
+pub fn order_globals(words: &[u32]) -> Option<Vec<u32>> {
+    let insts = instructions(words)?;
     let first = insts.iter().position(|w| is_global(w[0] & 0xffff))?;
     let end = insts.iter().position(|w| w[0] & 0xffff == OP_FUNCTION).unwrap_or(insts.len());
-    // The globals section, without its forward pointers.
-    let globals: Vec<&[u32]> =
-        insts[first..end].iter().copied().filter(|w| w[0] & 0xffff != OP_TYPE_FORWARD_POINTER).collect();
+    let globals: Vec<&[u32]> = insts[first..end].to_vec();
     let mut defined_at = std::collections::HashMap::new();
     let mut deps = Vec::with_capacity(globals.len());
     for (k, w) in globals.iter().enumerate() {
