@@ -162,7 +162,11 @@ v = x.to("vk")
 assert torch.equal(v.cpu(), x)  # (whole: a write and a read through host staging memory)
 assert torch.equal(v[3:900:7, 5:30:3].cpu(), x[3:900:7, 5:30:3])  # (strided: the memory spanned)
 assert torch.equal(v.t().cpu(), x.t()) and torch.equal(v[5].cpu(), x[5])
-assert v[17, 3].item() == x[17, 3].item() and v.sum().item() == v.cpu().sum().item()
+assert v[17, 3].item() == x[17, 3].item()
+# (the sum against the exact one, not the CPU's to the last bit: the two are
+# different float32 roundings of it, equal only for some inputs, and
+# torch.randn's numbers differ between CPUs: docs/log/M58)
+assert abs(v.sum().item() - x.double().sum().item()) <= 1e-6 * x.abs().sum().item()
 w = torch.zeros(50, 40, device="vk")
 w[::3, 1::2] = x[:17, :20]  # (a strided upload)
 want = torch.zeros(50, 40)
