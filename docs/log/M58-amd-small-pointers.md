@@ -118,8 +118,8 @@ GPUs could not be measured from the machine this was written on.
 (test_complex_fft, test_complex_math, test_math and test_math64 passed
 before and after.) With `TORCH_VK_VALIDATE=1`, test_completion, test_sorting,
 test_gemv4, test_elementwise, test_indexing, test_quant and test_reductions
-(786 tests, every one failing on any validation message) passed. Every failure listed as a hypothesis for AMD before
-this run (batches long enough for Windows' 2 s timeout, 64-lane subgroups
+(786 tests, every one failing on any validation message) passed. Every
+failure listed as a hypothesis for AMD before this run (batches long enough for Windows' 2 s timeout, 64-lane subgroups
 exposing missing barriers, out-of-range loads, AMD's transcendentals, LU's
 pivots) was this bug: none needed its own fix. `TORCH_VK_MAX_BATCH_GROUPS`
 was not needed for any test.
@@ -132,18 +132,20 @@ What is left, not from this bug:
   `special_f64_poly` module `acos64` returns NaN (even at 0), while the same
   function is right in `unary_f64`; `atan`, `sqrt` and the range checks are
   right in both. Not the int64 degree's conversion and not `-fp-mode
-  precise`. float32 is right. A third driver bug, followed up separately.
+  precise`. float32 is right. A third driver bug: #151.
 - `test_core`'s `test_unmapped_memory` (and `test_addressing`'s
-  `test_wide_kernels`, which reruns it) compare `v.sum()` with the CPU's sum
-  exactly: on AMD, for its 37,000 normal samples, the GPU's sum is 0.72 ulp
-  from the exact sum and the CPU's 0.06. That is within the compensated
-  sum's bound for a sum this cancelling, and tensors in unmapped memory are
-  otherwise read and written exactly. But the reduction's order does not
-  depend on the device, and NVIDIA's driver (Tesla M4) and lavapipe both
-  give the CPU's value, -326.18438720703125, against AMD's
-  -326.1844177246094: AMD's compiler changes the compensated sum's
-  arithmetic (a contraction or reassociation that `-fp-mode precise`
-  should forbid). Followed up separately.
+  `test_wide_kernels`, which reruns it) compared `v.sum()` with the CPU's
+  sum exactly, and failed on this machine. Not AMD: `torch.randn` with seed
+  0 gives slightly different numbers on this machine's CPU (AVX2, Windows)
+  than on the cluster's (AVX512, Linux), and the GPU sum (Kahan in each
+  lane, then a tree) is a different rounding of the exact sum from the
+  CPU's. For the cluster's numbers the two happen to agree to the last
+  bit; for this machine's, the GPU's is 0.72 ulp from the exact sum and the
+  CPU's 0.06. Every device gave exactly what a float32 emulation of
+  reduce.slang gives for its input, chunk by chunk (AMD here; NVIDIA's L40S
+  and lavapipe on the cluster), so the test now compares the sum with the
+  exact one within a tolerance. (#152, opened on the first reading, was
+  closed.)
 
 On NVIDIA's driver (Tesla M4) the bool, integer, 16-bit, sorting, indexing,
 reduction, quantised and vector-product tests gave the same results with
