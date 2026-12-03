@@ -103,10 +103,17 @@ double asin64(double x)
     return atan2_64(x, sqrt((1.0l - x) * (1.0l + x)));
 }
 
+// The domain check selects at the end rather than returning early: on AMD's
+// Windows driver (26.1.1) the early-return form gave a wrong value for every
+// x in the special functions' polynomial module (whatever the early return
+// returned), and crashed its compiler in chebyshev_polynomial_u's
+// specialisation, though each part was right alone and the same function was
+// right in unary_f64 (#151). The root's argument is clamped: Vulkan's sqrt of
+// a negative is undefined (those x return NaN anyway).
 double acos64(double x)
 {
-    if (isnan(x) || abs(x) > 1.0l) return f64_nan();
-    return atan2_64(sqrt((1.0l - x) * (1.0l + x)), x);
+    double r = atan2_64(sqrt(max((1.0l - x) * (1.0l + x), 0.0l)), x);
+    return (isnan(x) || abs(x) > 1.0l) ? f64_nan() : r;
 }
 
 double sinh64(double x)
