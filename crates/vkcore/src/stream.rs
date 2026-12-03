@@ -270,12 +270,14 @@ impl Stream {
             )?;
             let mut kind = vk::SemaphoreTypeCreateInfo::default().semaphore_type(vk::SemaphoreType::TIMELINE).initial_value(0);
             let timeline = d.create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut kind), None)?;
+            let pacing = Pacing::new(ctx.vendor_id, ctx.timestamp_bits, ctx.timestamp_period);
+            // (a workgroup cap on Intel GPUs, and on any GPU whose kernels the
+            // stream cannot time: there the time bound cannot act)
             let max_batch_groups = std::env::var("TORCH_VK_MAX_BATCH_GROUPS")
                 .ok()
                 .and_then(|v| v.parse().ok())
-                .unwrap_or(if ctx.vendor_id == 0x8086 { INTEL_MAX_BATCH_GROUPS } else { 0 });
+                .unwrap_or(if ctx.vendor_id == 0x8086 || !pacing.timing { INTEL_MAX_BATCH_GROUPS } else { 0 });
             let max_in_flight = default_max_in_flight(ctx.vendor_id);
-            let pacing = Pacing::new(ctx.vendor_id, ctx.timestamp_bits, ctx.timestamp_period);
             Ok(Self {
                 ctx,
                 layout,
@@ -481,14 +483,14 @@ impl Stream {
 
     /// Submits the batch once it is long enough: [`Self::max_batch`]
     /// commands, [`Self::max_batch_groups`] workgroups, or the estimated time
-    /// [`Pacing::max_batch_ns`]; with [`Pacing::measure_first`], also right
-    /// after a kernel whose time is not known yet (`unknown`).
-    fn end_command(&mut self, unknown: bool) -> Result<()> {
+    /// [`Pacing::max_batch_ns`]; also right after a kernel that goes in a
+    /// submission of its own (`isolated`: [`Pacing::isolate`]).
+    fn end_command(&mut self, isolated: bool) -> Result<()> {
         self.commands += 1;
         if self.commands >= self.max_batch
             || (self.max_batch_groups > 0 && self.batch_groups >= self.max_batch_groups)
-            || (self.pacing.max_batch_ns > 0 && self.batch.ns >= self.pacing.max_batch_ns as f64)
-            || (unknown && self.pacing.measure_first)
+            || self.pacing.batch_full(self.batch.ns)
+            || isolated
         {
             self.flush()?;
         }
@@ -523,14 +525,23 @@ impl Stream {
         let mut padded = [0u8; PUSH_CONSTANT_BYTES as usize];
         padded[..push.len()].copy_from_slice(push);
 
-        let cb = self.begin_command(false, acc)?;
         let total = groups[0] as u64 * groups[1] as u64 * groups[2] as u64;
-        self.batch_groups += total;
         // Its estimated time, and whether to time it: between two
         // timestamps, the first written once the commands before it have
         // finished, the second once it has.
         let key = CostKey::new(kernel.pipeline, total);
         let (estimate, time) = if self.pacing.timing { self.pacing.costs.note(key, total) } else { (None, false) };
+        if time {
+            self.pacing.name(key, &kernel.name);
+        }
+        // A kernel of unknown cost goes in a submission of its own: the
+        // batch so far first.
+        let isolated = self.pacing.isolate(estimate);
+        if isolated && self.commands > 0 {
+            self.flush()?;
+        }
+        let cb = self.begin_command(false, acc)?;
+        self.batch_groups += total;
         let query = match self.recording {
             Some(slot) if time && (self.batch.timed.len() as u32) < TIMED_PER_BATCH => Some((slot.queries, 2 * self.batch.timed.len() as u32)),
             _ => None,
@@ -562,7 +573,7 @@ impl Stream {
             None if self.pacing.timing => self.batch.unknown.push((key, total)),
             None => {}
         }
-        self.end_command(estimate.is_none())
+        self.end_command(isolated)
     }
 
     /// Queues a copy of `bytes` bytes from `src + src_offset` to `dst + dst_offset`.
@@ -849,6 +860,9 @@ impl Stream {
         for (i, &(key, groups)) in s.cost.timed.iter().enumerate() {
             let ns = self.pacing.elapsed_ns(ticks[2 * i], ticks[2 * i + 1]);
             self.pacing.costs.learn(key, groups, ns);
+            if let Some(report) = self.pacing.long_dispatch(key, groups, ns) {
+                eprintln!("{report}");
+            }
         }
         true
     }

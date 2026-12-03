@@ -37,6 +37,36 @@ pub const DEFAULT_MAX_IN_FLIGHT: u32 = 16;
 /// Kernels timed per batch at most (two timestamp queries each).
 pub const TIMED_PER_BATCH: u32 = 16;
 
+/// Estimated GPU time of one submission at most, by default
+/// (TORCH_VK_MAX_BATCH_MS). GPU watchdogs reset a device whose work runs too
+/// long: Windows after 2 s (TdrDelay) on every vendor, and on GPUs that
+/// preempt compute only between submissions (DMA granularity, as AMD's
+/// RDNA2 iGPUs report) a whole submission must finish within it; Linux's
+/// amdgpu after 2 s in recent kernels (10 s before), xe after 5 s, panthor
+/// after 5 s, panfrost after 0.5 s; i915 after 20 s, queued time included.
+/// docs/log/M59 has the sources.
+pub const DEFAULT_MAX_BATCH_MS: u64 = 200;
+
+/// A dispatch measured at this or longer is reported once per kernel: a
+/// submission can be cut between dispatches, not inside one.
+pub const LONG_DISPATCH_NS: f64 = 500e6;
+
+/// TORCH_VK_MAX_BATCH_MS, else [`DEFAULT_MAX_BATCH_MS`] (0: no time limit).
+pub fn default_max_batch_ns() -> u64 {
+    std::env::var("TORCH_VK_MAX_BATCH_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).map_or(DEFAULT_MAX_BATCH_MS * 1_000_000, |ms| {
+        (ms.max(0.0) * 1e6) as u64
+    })
+}
+
+/// TORCH_VK_ISOLATE_UNTIMED (on/off), by default on: see
+/// [`Pacing::isolate_untimed`].
+pub fn default_isolate_untimed() -> bool {
+    match std::env::var("TORCH_VK_ISOLATE_UNTIMED") {
+        Ok(v) => !v.is_empty() && v != "0",
+        Err(_) => true,
+    }
+}
+
 /// TORCH_VK_MAX_QUEUED_MS, else [`DEFAULT_MAX_QUEUED_MS`]: the estimated GPU
 /// time (milliseconds) of the work submitted and unfinished, plus the batch
 /// about to go, above which the stream waits before submitting (0: no bound,
@@ -177,8 +207,16 @@ pub struct Pacing {
     /// batch goes at once when nothing is in flight, however long it is.
     pub max_queued_ns: u64,
     /// A batch is submitted once its estimated time reaches this (0: no
-    /// limit): a quarter of `max_queued_ns` by default.
+    /// limit): [`DEFAULT_MAX_BATCH_MS`], or a quarter of `max_queued_ns` if
+    /// less. On whether or not the queue is bounded: it keeps each
+    /// submission well inside the GPU's watchdog.
     pub max_batch_ns: u64,
+    /// A kernel whose class has not been timed yet goes in a submission of
+    /// its own (the batch before it is submitted first, and it right after),
+    /// so that work of unknown cost never shares a submission: on a GPU that
+    /// cannot preempt inside a submission, a batch of untimed work could run
+    /// past the watchdog. Needs timestamps.
+    pub isolate_untimed: bool,
     /// Before submitting a batch with a kernel whose time is not yet known,
     /// wait until no earlier such batch is unfinished, and submit each such
     /// kernel at the end of its batch. Needs timestamps.
@@ -190,22 +228,69 @@ pub struct Pacing {
     pub mask: u64,
     pub costs: Costs,
     pub stats: QueueStats,
+    /// Kernel names by pipeline (of kernels timed), for the long-dispatch
+    /// report, and the pipelines already reported.
+    names: HashMap<u64, String>,
+    reported: std::collections::HashSet<u64>,
 }
 
 impl Pacing {
     pub fn new(vendor_id: u32, timestamp_bits: u32, timestamp_period: f32) -> Self {
-        let max_queued_ns = default_max_queued_ns();
-        let timing = timestamp_bits > 0 && max_queued_ns > 0;
+        Self::with_bounds(vendor_id, timestamp_bits, timestamp_period, default_max_queued_ns(), default_max_batch_ns(), default_isolate_untimed())
+    }
+
+    /// [`Self::new`] with the bounds given rather than from the environment.
+    pub fn with_bounds(vendor_id: u32, timestamp_bits: u32, timestamp_period: f32, max_queued_ns: u64, max_batch_ns: u64, isolate: bool) -> Self {
+        let max_batch_ns = match (max_batch_ns, max_queued_ns / 4) {
+            (0, q) => q,
+            (b, 0) => b,
+            (b, q) => b.min(q),
+        };
+        let timing = timestamp_bits > 0 && (max_queued_ns > 0 || max_batch_ns > 0);
         Self {
             max_queued_ns,
-            max_batch_ns: max_queued_ns / 4,
+            max_batch_ns,
+            isolate_untimed: timing && isolate,
             measure_first: timing && default_measure_first(vendor_id),
             timing,
             period_ns: timestamp_period as f64,
             mask: if timestamp_bits >= 64 { u64::MAX } else { (1u64 << timestamp_bits) - 1 },
             costs: Costs::default(),
             stats: QueueStats::default(),
+            names: HashMap::new(),
+            reported: Default::default(),
         }
+    }
+
+    /// Whether a dispatch with this estimate (None: its class not timed yet)
+    /// goes in a submission of its own ([`Self::isolate_untimed`], or
+    /// [`Self::measure_first`]).
+    pub fn isolate(&self, estimate: Option<f64>) -> bool {
+        estimate.is_none() && self.timing && (self.isolate_untimed || self.measure_first)
+    }
+
+    /// Whether a batch of `ns` estimated nanoseconds is long enough to submit.
+    pub fn batch_full(&self, ns: f64) -> bool {
+        self.max_batch_ns > 0 && ns >= self.max_batch_ns as f64
+    }
+
+    /// Remembers the name of a kernel being timed (for [`Self::long_dispatch`]).
+    pub fn name(&mut self, key: CostKey, name: &str) {
+        self.names.entry(key.pipeline).or_insert_with(|| name.to_owned());
+    }
+
+    /// A report, once per kernel, of a dispatch that took `ns` if that is at
+    /// least [`LONG_DISPATCH_NS`]: no submission bound can cut it.
+    pub fn long_dispatch(&mut self, key: CostKey, groups: u64, ns: f64) -> Option<String> {
+        if ns < LONG_DISPATCH_NS || !self.reported.insert(key.pipeline) {
+            return None;
+        }
+        let name = self.names.get(&key.pipeline).map_or("a kernel", |n| n.as_str());
+        Some(format!(
+            "torch_vulkan: {name} took {:.0} ms in one dispatch of {groups} workgroups; GPU watchdogs reset the device past \
+             0.5-2 s on some platforms (docs/log/M59), and a single dispatch cannot be split by the stream",
+            ns / 1e6
+        ))
     }
 
     /// Nanoseconds between two timestamps (ticks, `end` after `start`).
@@ -240,6 +325,42 @@ mod tests {
         assert_eq!(c.estimate(k, 1000), Some(4000.0));
         c.learn(k, 1000, 1000.0); // down halfway
         assert_eq!(c.estimate(k, 1000), Some(2500.0));
+    }
+
+    #[test]
+    fn submission_bounds() {
+        const MS: u64 = 1_000_000;
+        // (AMD's vendor id: measure-first stays off, so isolation is ours)
+        let p = Pacing::with_bounds(0x1002, 64, 1.0, 500 * MS, 200 * MS, true);
+        assert_eq!(p.max_batch_ns, 125 * MS); // a quarter of the queue bound, if less
+        assert!(p.timing && p.isolate_untimed);
+        // the time cut stays when the queue is unbounded
+        let p = Pacing::with_bounds(0x1002, 64, 1.0, 0, 200 * MS, true);
+        assert_eq!(p.max_batch_ns, 200 * MS);
+        assert!(p.timing, "kernels are timed for the time cut alone");
+        assert!(p.batch_full(200e6) && !p.batch_full(199e6));
+        // a kernel of unknown cost goes alone; a known one does not
+        assert!(p.isolate(None) && !p.isolate(Some(1e6)));
+        let p = Pacing::with_bounds(0x1002, 64, 1.0, 0, 200 * MS, false);
+        assert!(!p.isolate(None));
+        // no timestamps: no timing, nothing isolated (the workgroup cap acts)
+        let p = Pacing::with_bounds(0x1002, 0, 1.0, 500 * MS, 200 * MS, true);
+        assert!(!p.timing && !p.isolate(None));
+        // both bounds off: nothing timed
+        let p = Pacing::with_bounds(0x1002, 64, 1.0, 0, 0, true);
+        assert!(!p.timing && !p.batch_full(1e12));
+    }
+
+    #[test]
+    fn long_dispatches_reported_once() {
+        use ash::vk::Handle;
+        let mut p = Pacing::with_bounds(0x1002, 64, 1.0, 0, 200_000_000, true);
+        let k = CostKey::new(vk::Pipeline::from_raw(7), 4096);
+        p.name(k, "gemm_f32");
+        assert_eq!(p.long_dispatch(k, 4096, 499e6), None);
+        let r = p.long_dispatch(k, 4096, 800e6).expect("reported");
+        assert!(r.contains("gemm_f32") && r.contains("800 ms"), "{r}");
+        assert_eq!(p.long_dispatch(k, 4096, 900e6), None, "once per kernel");
     }
 
     #[test]

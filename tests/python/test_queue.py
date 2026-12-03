@@ -97,11 +97,21 @@ def test_queued_time_is_bounded():
 
 
 def test_unbounded_switches():
-    # TORCH_VK_MAX_QUEUED_MS=0 and TORCH_VK_MAX_IN_FLIGHT=0: no bounds, no
-    # kernels timed, as before (developer switches).
-    r, s = parse(run(LOOP, TORCH_VK_MAX_QUEUED_MS="0", TORCH_VK_MAX_IN_FLIGHT="0"))
+    # TORCH_VK_MAX_QUEUED_MS=0, TORCH_VK_MAX_BATCH_MS=0 and
+    # TORCH_VK_MAX_IN_FLIGHT=0: no bounds, no kernels timed (developer
+    # switches).
+    r, s = parse(run(LOOP, TORCH_VK_MAX_QUEUED_MS="0", TORCH_VK_MAX_BATCH_MS="0", TORCH_VK_MAX_IN_FLIGHT="0"))
     assert s["limit_queued_s"] == 0 and s["limit_in_flight"] == 0
     assert s["timed"] == 0 and s["waits"] == 0 and s["measure_first"] == 0
+
+
+def test_batch_time_bound_without_queue_bound():
+    # The queue unbounded, the submission time limit (docs/log/M59) stays:
+    # kernels are still timed for it.
+    if not _timestamps():
+        pytest.skip("no timestamp queries on this device's queue")
+    r, s = parse(run(LOOP, TORCH_VK_MAX_QUEUED_MS="0", TORCH_VK_MAX_IN_FLIGHT="0"))
+    assert s["limit_queued_s"] == 0 and s["timed"] > 0
 
 
 def test_submissions_in_flight_bounded():
