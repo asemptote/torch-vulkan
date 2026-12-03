@@ -131,6 +131,17 @@ at::Tensor as_dtype(const at::Tensor& self, std::optional<at::ScalarType> dtype)
   return at::_to_copy(self, self.options().dtype(*dtype));
 }
 
+// self in dtype for reduce.slang, but a 16-bit self as it is for float32:
+// the kernel reads it as float32 (the same values, without a float32 copy;
+// autocast asks for float32 norms of 16-bit tensors).
+at::Tensor as_reduce_dtype(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
+  if (dtype == at::kFloat && at::isReducedFloatingType(self.scalar_type()) && is_vk(self) &&
+      reduce_label(self.scalar_type()) != nullptr) {
+    return self;
+  }
+  return as_dtype(self, dtype);
+}
+
 bool plan_reduce(const at::Tensor& self, at::OptionalIntArrayRef dims, bool keepdim, Plan& plan,
                  bool memory_order = true) {
   int64_t ndim = self.dim();
@@ -400,7 +411,7 @@ at::Tensor complex_cumprod_last(at::Tensor x) {
 at::Tensor& sum_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim,
                     std::optional<at::ScalarType> dtype, at::Tensor& out) {
   check_iterator_out_device(self, out);
-  at::Tensor input = as_dtype(self, dtype);  // (16-bit: read as float32 by reduce.slang)
+  at::Tensor input = as_reduce_dtype(self, dtype);  // (16-bit: read as float32 by reduce.slang)
   if (complex_vk(input) && is_vk(out)) {
     at::Tensor r = complex_sum(input, dim, keepdim, false);
     store(out, r, r.sizes().vec());
@@ -418,7 +429,7 @@ at::Tensor& sum_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool ke
 at::Tensor& mean_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim,
                      std::optional<at::ScalarType> dtype, at::Tensor& out) {
   check_iterator_out_device(self, out);
-  at::Tensor input = as_dtype(self, dtype);
+  at::Tensor input = as_reduce_dtype(self, dtype);
   if (complex_vk(input) && is_vk(out)) {
     at::Tensor r = complex_sum(input, dim, keepdim, true);
     store(out, r, r.sizes().vec());
@@ -739,7 +750,7 @@ at::Tensor& vector_norm_out(const at::Tensor& self, const at::Scalar& ord, at::O
   // reduce.slang; other orders compute |x|^p with element-wise ops, in
   // float32 as it overflows 16 bits)
   bool direct = p == 1.0 || p == 2.0 || std::isinf(p);
-  at::Tensor input = direct ? as_dtype(self, dtype) : widen_half(as_dtype(self, dtype));
+  at::Tensor input = direct ? as_reduce_dtype(self, dtype) : widen_half(as_dtype(self, dtype));
   if (complex_vk(input) && is_vk(out)) {  // the norm of |z|
     at::Tensor r = at::linalg_vector_norm(at::abs(input), ord, dim, keepdim);
     store(out, r, r.sizes().vec());

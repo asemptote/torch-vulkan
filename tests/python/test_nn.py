@@ -349,6 +349,29 @@ def test_16bit_norms_read_16_bits(dtype, name):
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
 
 
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_reductions_to_float32(dtype):
+    # (autocast's float32 norms of 16-bit tensors) a float32 dtype= reads the
+    # 16-bit input as it is, not a float32 copy, with the same bits
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    x = (torch.randn(4, _C, _N, generator=torch.Generator().manual_seed(2)) * 3).to(dtype).to("vk")
+    for f in (lambda x, **k: torch.linalg.vector_norm(x, dim=(1, 2), **k), lambda x, **k: x.sum(1, **k),
+              lambda x, **k: x.mean(2, **k)):
+        counts = []
+        for fn in (lambda: f(x, dtype=torch.float32), lambda: f(x.float())):
+            fn()
+            tv.synchronize()
+            before = tv._native.dispatch_count()
+            r = fn()
+            tv.synchronize()
+            counts.append(tv._native.dispatch_count() - before)
+        got = f(x, dtype=torch.float32)
+        assert counts[0] < counts[1], counts
+        assert got.dtype == torch.float32
+        assert torch.equal(got.cpu(), r.cpu())
+
+
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
     for dtype in (torch.int64, torch.uint8, torch.bool):
