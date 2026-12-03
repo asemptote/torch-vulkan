@@ -76,13 +76,49 @@ moves it halfway). Then:
 
 ## Bounding the queue
 
-(The branch's design: estimated time queued, `TORCH_VK_MAX_QUEUED_MS`,
-default 500 ms; submissions in flight, `TORCH_VK_MAX_IN_FLIGHT`, default 16,
-2 on Intel under Linux; measure-first on Intel under Linux. To be completed
-with the measurements.)
+Before submitting a batch the stream waits while the work already
+submitted and unfinished is too much, by two measures:
+
+- **estimated GPU time** (`TORCH_VK_MAX_QUEUED_MS`, default 500 ms): the
+  estimates of the submissions in flight plus the batch about to go (the
+  oldest counted in full, though it may be half done; a batch goes at once
+  when nothing is in flight, however long);
+- **submissions** (`TORCH_VK_MAX_IN_FLIGHT`, default 16; 2 on Intel under
+  Linux, M34): bounds the command buffers, and the host and driver memory
+  they hold, whatever the estimates say.
+
+On Intel GPUs under Linux, where i915's 20 s counts queued time too, a
+kernel of unknown cost is also submitted only once earlier such batches
+have finished (measure-first, `TORCH_VK_MEASURE_FIRST`).
 
 ## Measurements
 
-(To come: per-kernel times on the AMD iGPU; `benchmarks/eager_queue.py`
-before and after on the AMD iGPU and the L40S; the long-submission tests,
-capped.)
+On the AMD iGPU (Windows 11, driver 26.1.1):
+
+- one float32 product of 4096² takes 200 ms (4096 workgroups, 0.69
+  TFLOP/s); a pass of a float64 sort of 2^24 about 5 ms (16,384
+  workgroups), so about 40 ms at 2^27. `test_many_queued_matmuls`' 20
+  products are 4 s of work: as one submission (`main`), past the watchdog;
+- `test_long_submissions.py`, one test at a time, on this branch: the
+  products (6.6 s), the float64 sort of 2^27 (42 s) and two queued sorts
+  (70 s) pass with the defaults alone, and with `TORCH_VK_MAX_BATCH_GROUPS`
+  at 8192 too. (#155 skips them on Windows unless that cap is set.)
+
+`benchmarks/eager_queue.py --seconds 10` on the AMD iGPU, `main` against
+this branch (both with `TORCH_VK_MAX_BATCH_GROUPS=8192`, so that `main`'s
+submissions stayed short):
+
+| case | per op | final sync | sync mid-loop | peak memory |
+|---|---|---|---|---|
+| small element-wise ops, 2^16 values | 11.7 → 11.3 µs | 0.65 → 0.00 s | 0.55 → 0.00 s | 831 → 0 MB |
+| 1024² float32 products | 3108 → 3096 µs | 5.21 → 0.46 s | 4.99 → 0.57 s | 0 → 0 MB |
+| MLP training step | 24.1 → 24.1 ms | 3.23 → 0.00 s | 3.10 → 0.00 s | 565 → 0.3 MB |
+
+The same throughput, a synchronise that waits for half a second of work at
+most rather than seconds, and no host memory held by queued work. The
+products case reaches the queue bound (500 ms estimated, 5 submissions in
+flight); the small ops and training steps reach the 16 submissions in
+flight first.
+
+Not yet measured: NVIDIA (the L40S), Mali, and Intel under Linux (the lab
+machine).
