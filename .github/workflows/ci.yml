@@ -128,6 +128,9 @@ jobs:
           .venv/bin/pip install --quiet "torch==$(cat tools/torch-version)" --index-url https://download.pytorch.org/whl/cpu
           .venv/bin/python tools/check_torch_version.py
           .venv/bin/pip install --quiet numpy pytest maturin expecttest hypothesis
+          # torchvision, for its ops on vk (nms, roi_align: tests/python/test_vision.py):
+          # the release built for the pinned torch, which pip resolves with torch held
+          .venv/bin/pip install --quiet torchvision "torch==$(cat tools/torch-version)" --index-url https://download.pytorch.org/whl/cpu
           echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
