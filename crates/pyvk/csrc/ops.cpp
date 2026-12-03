@@ -172,6 +172,13 @@ bool unary_gpu(uint32_t code, Kind kind, const at::Tensor& self, const at::Tenso
   if (!at::isFloatingType(self.scalar_type()) && code == op::UNARY_FRAC) {
     return false;
   }
+  const char* label16 = is_half(out.scalar_type()) ? storage_label(out.scalar_type()) : nullptr;
+  if (label16 != nullptr && self.scalar_type() == out.scalar_type()) {
+    // float16/bfloat16 in and out: the 16-bit kernel, computing in float32
+    // (shaders/_store16.slang; the widening path's bits in one launch, #134)
+    launch_strided((std::string("unary_") + label16).c_str(), {code}, out, &self, nullptr);
+    return true;
+  }
   at::Tensor input = to_dtype(self, dtype);  // e.g. sqrt(int) computes in float
   std::string kernel = std::string("unary_") + label;
   with_output(out, dtype, [&](const at::Tensor& target) {
@@ -473,6 +480,12 @@ bool binary_gpu(const BinaryOp& op, const at::Tensor& self, const at::Tensor* ot
     // original scalar).
     scalar = at::scalar_tensor(*scalar, at::TensorOptions().dtype(dtype)).item();
   }
+  // float16/bfloat16 operands and result of one dtype: the 16-bit kernel reads
+  // and writes them, computing in float32 (shaders/_store16.slang): one
+  // launch, the bits of the widening path below (#134).
+  const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
+  bool direct16 = label16 != nullptr && out.scalar_type() == dtype && lhs->scalar_type() == dtype &&
+                  (scalar || other->scalar_type() == dtype);
   dtype = widened(dtype);
   label = dtype_label(dtype);
   if (!kind_allows(op.kind, dtype) || label == nullptr) {
@@ -480,9 +493,9 @@ bool binary_gpu(const BinaryOp& op, const at::Tensor& self, const at::Tensor* ot
   }
   bool floating = at::isFloatingType(dtype);
   bool uses_alpha = op.code == op::BINARY_ADD || op.code == op::BINARY_SUB;
-  at::Tensor a = to_dtype(*lhs, dtype);
-  std::string kernel = std::string("binary_") + label;
-  with_output(out, dtype, [&](const at::Tensor& target) {
+  at::Tensor a = direct16 ? *lhs : to_dtype(*lhs, dtype);
+  std::string kernel = std::string("binary_") + (direct16 ? label16 : label);
+  auto body = [&](const at::Tensor& target) {
     if (scalar) {
       // Fold alpha into the scalar: a + alpha * s.
       at::Scalar v = !uses_alpha ? *scalar
@@ -498,10 +511,15 @@ bool binary_gpu(const BinaryOp& op, const at::Tensor& self, const at::Tensor* ot
       }
       launch_strided(kernel.c_str(), {code, 1}, target, &a, nullptr, {v});
     } else {
-      at::Tensor b = to_dtype(*other, dtype);
+      at::Tensor b = direct16 ? *other : to_dtype(*other, dtype);
       launch_strided(kernel.c_str(), {op.code, 0}, target, &a, &b, {alpha});
     }
-  });
+  };
+  if (direct16) {
+    body(out);
+  } else {
+    with_output(out, dtype, body);
+  }
   return true;
 }
 

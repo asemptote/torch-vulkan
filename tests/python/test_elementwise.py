@@ -330,3 +330,45 @@ def test_integer_clamp_bounds(dtype):
             with on_gpu():
                 got = torch.nn.functional.hardtanh(x.to("vk"), lo, hi)
             assert torch.equal(got.cpu(), torch.nn.functional.hardtanh(x, lo, hi)), (lo, hi)
+
+
+# (dtype: the capabilities bit of its 16-bit kernels, 4 float16, 2 int16 storage)
+_HALF16 = {torch.float16: 4, torch.bfloat16: 2}
+_ONE_LAUNCH_OPS = {
+    "add": lambda x, y, z: x + y,
+    "add alpha": lambda x, y, z: torch.add(x, y, alpha=0.3),
+    "mul scalar": lambda x, y, z: x * 1.5,
+    "div scalar": lambda x, y, z: x / 3.0,
+    "maximum": lambda x, y, z: torch.maximum(x, y),
+    "relu": lambda x, y, z: torch.relu(x),
+    "sigmoid": lambda x, y, z: torch.sigmoid(x),
+    "gelu": lambda x, y, z: torch.nn.functional.gelu(x),
+    "silu": lambda x, y, z: torch.nn.functional.silu(x),
+    "hardtanh": lambda x, y, z: torch.nn.functional.hardtanh(x, -0.5, 2.0),
+    "addcmul": lambda x, y, z: torch.addcmul(x, y, z, value=0.5),
+    "lerp": lambda x, y, z: torch.lerp(x, y, 0.3),
+    "clamp tensors": lambda x, y, z: torch.clamp(x, y, z),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_ONE_LAUNCH_OPS))
+def test_16bit_elementwise_one_launch(dtype, name):
+    # float16/bfloat16 element-wise ops run as one 16-bit kernel computing in
+    # float32 (shaders/_store16.slang, #134), not as widening casts around a
+    # float32 kernel: one launch, and the bits of that float32 result rounded
+    # once.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(0)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
+    x, y, z = (torch.cat([special, torch.randn(1000, generator=g) * 3]).to(dtype).to("vk") for _ in range(3))
+    f = _ONE_LAUNCH_OPS[name]
+    f(x, y, z)
+    tv.synchronize()
+    before = tv._native.dispatch_count()
+    got = f(x, y, z)
+    tv.synchronize()
+    assert tv._native.dispatch_count() - before == 1, name
+    want = f(x.float(), y.float(), z.float()).to(dtype)
+    assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name

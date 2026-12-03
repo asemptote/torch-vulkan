@@ -45,6 +45,13 @@ bool param_unary_gpu(uint32_t code, const at::Tensor& self, const at::Tensor& ou
                      double gamma = 0.0, bool check_aliasing = true) {
   resize_elementwise_output(out, self.sizes(), &self, check_aliasing);
   at::ScalarType dtype = out.scalar_type();
+  const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
+  if (label16 != nullptr && is_vk(self) && is_vk(out) && self.scalar_type() == dtype) {
+    // float16/bfloat16 in and out: the 16-bit kernel, computing in float32
+    // (shaders/_store16.slang; one launch rather than widening copies, #134)
+    launch_strided((std::string("unary_") + label16).c_str(), {code}, out, &self, nullptr, {alpha, beta, gamma});
+    return true;
+  }
   if (!is_vk(self) || !is_vk(out) || !is_float(dtype) || at::isComplexType(self.scalar_type())) {
     return false;
   }
@@ -405,6 +412,14 @@ bool clamp_tensor_gpu(const at::Tensor& self, const std::optional<at::Tensor>& l
     out.copy_(signed_to_unsigned(wide, dtype));
     return true;
   }
+  const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
+  if (label16 != nullptr && is_vk(self) && is_vk(out) && vk_bounds && self.scalar_type() == dtype &&
+      (!lo || lo->scalar_type() == dtype) && (!hi || hi->scalar_type() == dtype)) {
+    // float16/bfloat16 throughout: the 16-bit kernel (shaders/_store16.slang, #134)
+    launch_strided4((std::string("ternary_") + label16).c_str(), {op::TERNARY_CLAMP, 0, lo ? 1u : 0u, hi ? 1u : 0u},
+                    out, &self, lo ? &*lo : nullptr, hi ? &*hi : nullptr);
+    return true;
+  }
   if (!is_vk(self) || !is_vk(out) || !vk_bounds || !(is_float(dtype) || is_int(dtype))) {
     return false;
   }
@@ -624,6 +639,15 @@ bool ternary_gpu(uint32_t code, const at::Tensor& a, const at::Tensor& b, const 
   at::native::resize_output(out, shape);
   at::ScalarType dtype = out.scalar_type();
   bool float_only = code == op::TERNARY_LERP || code == op::TERNARY_ADDCDIV;
+  const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
+  if (label16 != nullptr && is_vk(a) && is_vk(b) && (!c || is_vk(*c)) && is_vk(out) && a.scalar_type() == dtype &&
+      b.scalar_type() == dtype && (!c || c->scalar_type() == dtype)) {
+    // float16/bfloat16 throughout: the 16-bit kernel, computing in float32
+    // (shaders/_store16.slang; one launch rather than widening copies, #134)
+    launch_strided4((std::string("ternary_") + label16).c_str(), {code, c ? 0u : 1u, 1, 1}, out, &a, &b, c,
+                    {c_scalar.value_or(alpha)});
+    return true;
+  }
   if (!is_vk(a) || !is_vk(b) || (c && !is_vk(*c)) || !is_vk(out) || !(is_float(dtype) || (!float_only && is_int(dtype)))) {
     return false;
   }
