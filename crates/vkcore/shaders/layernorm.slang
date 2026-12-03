@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double
+// axis T: f32=float f64=double f16=float bf16=float
 //
 // Layer norm over the last n elements of a contiguous tensor seen as [m, n]:
 // one workgroup per row. OP:
@@ -11,6 +11,22 @@
 //                       y = x * rstd * w (mean not written)
 //   LAYERNORM_RMS_BACKWARD: gx = rstd * g w - x rstd^3 sum(g w x) / n
 // w and b are optional (HAS_W, HAS_B; absent: 1 and 0).
+//
+// f16 and bf16: x, g and out are 16-bit tensors, read as float32 and out
+// rounded once (_store16.slang); w, b, mean, rstd and the arithmetic are
+// the float32 kernel's (#134).
+
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+typedef S16 X;  // x, g, out
+#define LOAD(v) load16(v)
+#define STORE(v) store16(v)
+#else
+typedef T X;
+#define LOAD(v) (v)
+#define STORE(v) (v)
+#endif
 
 #include "_fmath.slang"
 #include "_slot.slang"
@@ -18,11 +34,11 @@
 
 struct Params
 {
-    T* x;            // 0
-    T* g;            // 8   grad_output (backward)
+    X* x;            // 0
+    X* g;            // 8   grad_output (backward)
     T* w;            // 16
     T* b;            // 24
-    T* out;          // 32  y (forward) or gx (backward)
+    X* out;          // 32  y (forward) or gx (backward)
     T* mean;         // 40  [m]: written (forward) or read (backward)
     T* rstd;         // 48
     uint m;          // 56
@@ -81,35 +97,35 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             T q = T(0);
             for (uint j = tid; j < p.n; j += G)
             {
-                T v = p.x[base + j];
+                T v = LOAD(p.x[base + j]);
                 q += v * v;
             }
             T rstd = T(1) / sqrt(reduce_sum(q, tid) / n + param(p.eps));
             if (tid == 0)
                 p.rstd[row] = rstd;
             for (uint j = tid; j < p.n; j += G)
-                p.out[base + j] = p.x[base + j] * rstd * weight(j);
+                p.out[base + j] = STORE(LOAD(p.x[base + j]) * rstd * weight(j));
         }
         else if (OP == LAYERNORM_RMS_BACKWARD)
         {
             T rstd = p.rstd[row];
             T ds = T(0);
             for (uint j = tid; j < p.n; j += G)
-                ds += p.g[base + j] * weight(j) * p.x[base + j];
+                ds += LOAD(p.g[base + j]) * weight(j) * LOAD(p.x[base + j]);
             T bc = -reduce_sum(ds, tid) * rstd * rstd * rstd / n;
             for (uint j = tid; j < p.n; j += G)
-                p.out[base + j] = rstd * p.g[base + j] * weight(j) + bc * p.x[base + j];
+                p.out[base + j] = STORE(rstd * LOAD(p.g[base + j]) * weight(j) + bc * LOAD(p.x[base + j]));
         }
         else if (OP == LAYERNORM_FORWARD)
         {
             T s = T(0);
             for (uint j = tid; j < p.n; j += G)
-                s += p.x[base + j];
+                s += LOAD(p.x[base + j]);
             T mean = reduce_sum(s, tid) / n;
             T q = T(0);
             for (uint j = tid; j < p.n; j += G)
             {
-                T d = p.x[base + j] - mean;
+                T d = LOAD(p.x[base + j]) - mean;
                 q += d * d;
             }
             T var = reduce_sum(q, tid) / n;
@@ -121,8 +137,8 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             }
             for (uint j = tid; j < p.n; j += G)
             {
-                T y = (p.x[base + j] - mean) * rstd * weight(j);
-                p.out[base + j] = HAS_B != 0 ? y + p.b[j] : y;
+                T y = (LOAD(p.x[base + j]) - mean) * rstd * weight(j);
+                p.out[base + j] = STORE(HAS_B != 0 ? y + p.b[j] : y);
             }
         }
         else
@@ -131,8 +147,8 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             T ds = T(0), db = T(0);
             for (uint j = tid; j < p.n; j += G)
             {
-                T gw = p.g[base + j] * weight(j);
-                ds += gw * p.x[base + j];
+                T gw = LOAD(p.g[base + j]) * weight(j);
+                ds += gw * LOAD(p.x[base + j]);
                 db += gw;
             }
             ds = reduce_sum(ds, tid);
@@ -140,7 +156,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             T bc = (db * mean - ds) * rstd * rstd * rstd / n;
             T cc = -bc * mean - db * rstd / n;
             for (uint j = tid; j < p.n; j += G)
-                p.out[base + j] = rstd * p.g[base + j] * weight(j) + bc * p.x[base + j] + cc;
+                p.out[base + j] = STORE(rstd * LOAD(p.g[base + j]) * weight(j) + bc * LOAD(p.x[base + j]) + cc);
         }
     }
 }

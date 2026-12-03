@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double
+// axis T: f32=float f64=double f16=float bf16=float
 //
 // Batch norm and group norm backward over a contiguous tensor seen as
 // [K, O, L] (batch norm: [N, C, HxW], slice o a channel; group norm:
@@ -14,18 +14,33 @@
 //                      sum_gx[o], in two passes
 //   NORMGRAD_AFFINE:   out = x a[o] + c[o] (batch norm's output)
 // The per-slice coefficients a, b, c come from the host.
+//
+// f16 and bf16: x, g and out are 16-bit tensors, read as float32 and out
+// rounded once (_store16.slang); the other pointers and the arithmetic are
+// the float32 kernel's (#134).
 
 #include "opcodes.slang"
 
+#if defined(T_f16) || defined(T_bf16)
+#include "_store16.slang"
+typedef S16 X;  // x, g, out
+#define LOAD(v) load16(v)
+#define STORE(v) store16(v)
+#else
+typedef T X;
+#define LOAD(v) (v)
+#define STORE(v) (v)
+#endif
+
 struct Params
 {
-    T* x;          // 0
-    T* g;          // 8   grad_output
+    X* x;          // 0
+    X* g;          // 8   grad_output
     T* center;     // 16  [O] (HAS_CENTER)
     T* a;          // 24  [O]
     T* b;          // 32
     T* c;          // 40
-    T* out;        // 48  gx (APPLY)
+    X* out;        // 48  gx (APPLY)
     T* sum_g;      // 56  [O] (STATS)
     T* sum_gx;     // 64  [O] (STATS)
     uint outer;    // 72  K
@@ -73,14 +88,14 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             for (uint i = tid; i < count; i += G)
             {
                 uint k = i / L, j = i - k * L;
-                s += p.x[(k * O + o) * L + j];
+                s += LOAD(p.x[(k * O + o) * L + j]);
             }
             T mean = reduce_sum(s, tid) / T(count);
             T q = T(0);
             for (uint i = tid; i < count; i += G)
             {
                 uint k = i / L, j = i - k * L;
-                T d = p.x[(k * O + o) * L + j] - mean;
+                T d = LOAD(p.x[(k * O + o) * L + j]) - mean;
                 q += d * d;
             }
             T var = reduce_sum(q, tid) / T(count);
@@ -103,9 +118,9 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             {
                 uint k = i / L, j = i - k * L;
                 uint off = (k * O + o) * L + j;
-                T gv = p.g[off];
+                T gv = LOAD(p.g[off]);
                 sg += gv;
-                sgx += gv * (p.x[off] - ctr);
+                sgx += gv * (LOAD(p.x[off]) - ctr);
             }
             sg = reduce_sum(sg, tid);
             sgx = reduce_sum(sgx, tid);
@@ -123,25 +138,25 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         uint o = (i / L) % O;
         if (OP == NORMGRAD_AFFINE)
         {
-            p.out[i] = p.x[i] * p.a[o] + p.c[o];
+            p.out[i] = STORE(LOAD(p.x[i]) * p.a[o] + p.c[o]);
             continue;
         }
-        T gv = p.g[i];
+        T gv = LOAD(p.g[i]);
         if (OP == NORMGRAD_APPLY_BN)
         {
             if (TRAIN != 0)
             {
                 T ctr = HAS_CENTER != 0 ? p.center[o] : T(0);
-                p.out[i] = ((gv - (p.x[i] - ctr) * p.b[o]) - p.c[o]) * p.a[o];
+                p.out[i] = STORE(((gv - (LOAD(p.x[i]) - ctr) * p.b[o]) - p.c[o]) * p.a[o]);
             }
             else
             {
-                p.out[i] = gv * p.a[o];
+                p.out[i] = STORE(gv * p.a[o]);
             }
         }
         else
         {
-            p.out[i] = p.a[o] * gv + p.b[o] * p.x[i] + p.c[o];
+            p.out[i] = STORE(p.a[o] * gv + p.b[o] * LOAD(p.x[i]) + p.c[o]);
         }
     }
 }

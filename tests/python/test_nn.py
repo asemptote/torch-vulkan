@@ -284,6 +284,71 @@ def test_batch_norm_with_update_16bit(dtype, params):
         check(vrv, rv, **tol)
 
 
+# (dtype: the capabilities bit of its 16-bit kernels, 4 float16, 2 int16 storage)
+_HALF16 = {torch.float16: 4, torch.bfloat16: 2}
+_C, _N = 6, 40
+_P = {k: torch.randn(n, generator=torch.Generator().manual_seed(i)) for i, (k, n) in
+      enumerate([("w", _C), ("b", _C), ("rm", _C), ("wl", _N), ("bl", _N)])}
+_P["rv"] = _P["rm"].abs() + 0.5
+
+
+def _grad(f, x, gy):
+    x = x.detach().requires_grad_()
+    return torch.autograd.grad(f(x), x, gy)[0]
+
+
+# f(x, gy, params): params float32 (the CPU's mixed rule), so that the
+# float32 computation is what the 16-bit one rounds
+_NORMS_16 = {
+    "sum": lambda x, gy, p: x.sum(1),
+    "mean": lambda x, gy, p: x.mean((0, 2)),
+    "var": lambda x, gy, p: x.var(2),
+    "amax": lambda x, gy, p: x.amax(1),
+    "vector_norm": lambda x, gy, p: torch.linalg.vector_norm(x, dim=2),
+    "batch_norm eval": lambda x, gy, p: F.batch_norm(x, p["rm"], p["rv"], p["w"], p["b"], False),
+    "batch_norm train": lambda x, gy, p: F.batch_norm(x, None, None, p["w"], p["b"], True),
+    "batch_norm backward": lambda x, gy, p: _grad(lambda x: F.batch_norm(x, None, None, p["w"], p["b"], True), x, gy),
+    "group_norm": lambda x, gy, p: F.group_norm(x, 3, p["w"], p["b"]),
+    "group_norm backward": lambda x, gy, p: _grad(lambda x: F.group_norm(x, 3, p["w"], p["b"]), x, gy),
+    "layer_norm": lambda x, gy, p: F.layer_norm(x, (_N,), p["wl"], p["bl"]),
+    "layer_norm backward": lambda x, gy, p: _grad(lambda x: F.layer_norm(x, (_N,), p["wl"], p["bl"]), x, gy),
+    # (rms_norm: its weight of x's dtype, else PyTorch's composite)
+    "rms_norm": lambda x, gy, p: F.rms_norm(x, (_N,), p["wl16"].to(x.dtype)),
+    "rms_norm backward": lambda x, gy, p: _grad(lambda x: F.rms_norm(x, (_N,), p["wl16"].to(x.dtype)), x, gy),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_NORMS_16))
+def test_16bit_norms_read_16_bits(dtype, name):
+    # float16/bfloat16 reductions and normalisations read the 16-bit input
+    # (and grad_output) as it is, in kernels computing in float32 (#134):
+    # fewer launches than widening it to float32 first, and the bits of the
+    # float32 computation rounded once.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(1)
+    x = (torch.randn(4, _C, _N, generator=g) * 3 + 1).to(dtype)
+    gy = torch.randn(4, _C, _N, generator=g).to(dtype)
+    p = {k: v.to("vk") for k, v in _P.items()}
+    p["wl16"] = p["wl"].to(dtype)
+    f = _NORMS_16[name]
+    xv, gyv = x.to("vk"), gy.to("vk")
+
+    def launches(fn):
+        fn()
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        r = fn()
+        tv.synchronize()
+        return r, tv._native.dispatch_count() - before
+
+    got, n16 = launches(lambda: f(xv, gyv, p))
+    want, nwide = launches(lambda: f(xv.float(), gyv.float(), p).to(dtype))
+    assert n16 < nwide, (n16, nwide)
+    assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
+
+
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
     for dtype in (torch.int64, torch.uint8, torch.bool):

@@ -100,7 +100,16 @@ Dims single_dim(int64_t size, int64_t stride) {
 }
 
 at::ScalarType accumulator(at::ScalarType t) {
+  if (t == at::kHalf || t == at::kBFloat16) return at::kFloat;  // (16-bit inputs: reduce.slang's f16/bf16)
   return at::isFloatingType(t) ? t : at::kLong;
+}
+
+// reduce.slang's variant for input dtype t: its dtype_label, or for float16
+// and bfloat16 the 16-bit variant (read as float32, #134) where the device
+// has the storage; nullptr if none.
+const char* reduce_label(at::ScalarType t) {
+  if (t == at::kHalf || t == at::kBFloat16) return storage_label(t);
+  return dtype_label(t);
 }
 
 // Which input elements reduce into which output elements.
@@ -234,7 +243,7 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
     uint32_t groups = static_cast<uint32_t>(std::min<int64_t>(per_thread ? (work + 255) / 256 : work, kMaxGroups));
     p.ngroups = groups;
     set_dims(p, outer, red);
-    std::string kernel = std::string("reduce_") + dtype_label(in.scalar_type());
+    std::string kernel = std::string("reduce_") + reduce_label(in.scalar_type());
     dispatch(kernel, {op, level0 ? 1u : 0u, nchunks == 1 ? static_cast<uint32_t>(final) : 0u, per_thread ? 1u : 0u}, p,
              groups);
     if (nchunks == 1) {
@@ -289,9 +298,9 @@ std::pair<at::Tensor, at::Tensor> run_argreduce(const at::Tensor& self, const Pl
   }
 }
 
-// float16 / bfloat16 inputs reduce as float32 (the kernels have no 16-bit
-// types; the CPU accumulates them in float too), widened on the GPU: on a
-// discrete GPU the CPU fallback copies the whole tensor each time.
+// float16 / bfloat16 inputs widened to float32 on the GPU, for the kernels
+// without 16-bit variants (argreduce.slang). reduce.slang reads them as
+// they are (reduce_label), accumulating in float32 as the CPU does.
 at::Tensor widen_half(const at::Tensor& t) {
   at::ScalarType st = t.scalar_type();
   if (!is_vk(t) || (st != at::kHalf && st != at::kBFloat16) || storage_label(st) == nullptr) {
@@ -301,7 +310,7 @@ at::Tensor widen_half(const at::Tensor& t) {
 }
 
 bool reducible(const at::Tensor& self, bool allow_bool = true) {
-  const char* label = dtype_label(self.scalar_type());
+  const char* label = reduce_label(self.scalar_type());
   return is_vk(self) && label != nullptr && !at::isComplexType(self.scalar_type()) &&
          (allow_bool || self.scalar_type() != at::kBool);
 }
@@ -391,7 +400,7 @@ at::Tensor complex_cumprod_last(at::Tensor x) {
 at::Tensor& sum_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim,
                     std::optional<at::ScalarType> dtype, at::Tensor& out) {
   check_iterator_out_device(self, out);
-  at::Tensor input = widen_half(as_dtype(self, dtype));
+  at::Tensor input = as_dtype(self, dtype);  // (16-bit: read as float32 by reduce.slang)
   if (complex_vk(input) && is_vk(out)) {
     at::Tensor r = complex_sum(input, dim, keepdim, false);
     store(out, r, r.sizes().vec());
@@ -409,7 +418,7 @@ at::Tensor& sum_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool ke
 at::Tensor& mean_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool keepdim,
                      std::optional<at::ScalarType> dtype, at::Tensor& out) {
   check_iterator_out_device(self, out);
-  at::Tensor input = widen_half(as_dtype(self, dtype));
+  at::Tensor input = as_dtype(self, dtype);
   if (complex_vk(input) && is_vk(out)) {
     at::Tensor r = complex_sum(input, dim, keepdim, true);
     store(out, r, r.sizes().vec());
@@ -429,7 +438,7 @@ at::Tensor& mean_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool k
 at::Tensor& prod_out(const at::Tensor& self, int64_t dim, bool keepdim, std::optional<at::ScalarType> dtype,
                      at::Tensor& out) {
   check_iterator_out_device(self, out);
-  at::Tensor input = widen_half(as_dtype(self, dtype));
+  at::Tensor input = as_dtype(self, dtype);
   if (complex_vk(input) && is_vk(out)) {
     int64_t d = at::maybe_wrap_dim(dim, std::max<int64_t>(input.dim(), 1));
     at::Tensor r = input.dim() == 0 ? input.clone() : complex_prod_last(input.movedim(d, -1).resolve_conj());
@@ -456,9 +465,9 @@ at::Tensor prod(const at::Tensor& self, std::optional<at::ScalarType> dtype) {
   at::ScalarType result = dtype.has_value()                                   ? *dtype
                           : at::isIntegralType(input.scalar_type(), true) ? at::kLong
                                                                           : input.scalar_type();
-  // 16-bit floats in float32; integers without a kernel in int64, whose
-  // product truncated is their wrapped product
-  at::Tensor wide = widen_half(input);
+  // 16-bit floats read as float32 (reduce.slang); integers without a kernel
+  // in int64, whose product truncated is their wrapped product
+  at::Tensor wide = input;
   if (at::isIntegralType(wide.scalar_type(), true) && !reducible(wide)) wide = wide.to(at::kLong);
   Plan plan;
   if (!reducible(wide) || !plan_reduce(wide, std::nullopt, false, plan)) {
@@ -522,7 +531,7 @@ at::Tensor& amax_amin_out(const at::Tensor& self, at::IntArrayRef dim, bool keep
   check_iterator_out_device(self, out);
   TORCH_CHECK(self.scalar_type() == out.scalar_type(), "Expected the dtype for input and out to match, but got ",
               self.scalar_type(), " for input's dtype and ", out.scalar_type(), " for out's dtype.");
-  at::Tensor src = widen_half(self);
+  at::Tensor src = self;
   Plan plan;
   if (!reducible(src) || !is_vk(out) || !plan_reduce(src, dim, keepdim, plan)) {
     on_cpu(Op == kMax ? "aten::amax" : "aten::amin", "out", self, dim, keepdim, out);
@@ -539,7 +548,7 @@ at::Tensor full_max_min(const at::Tensor& self) {
   TORCH_CHECK(self.numel() > 0 || !is_vk(self), Op == kMax ? "max" : "min",
               "(): Expected reduction dim to be specified for input.numel() == 0. Specify the reduction dim with the "
               "'dim' argument.");  // (first, as the CPU's)
-  at::Tensor src = widen_half(self);
+  at::Tensor src = self;
   Plan plan;
   if (!reducible(src) || !plan_reduce(src, std::nullopt, false, plan)) {
     return on_cpu(Op == kMax ? "aten::max" : "aten::min", "", self)[0].toTensor();
@@ -561,8 +570,9 @@ at::Tensor& full_max_min_out(const at::Tensor& self, at::Tensor& out) {
   return out;
 }
 
+// (argreduce.slang has no 16-bit variants: widen_half first)
 bool arg_reducible(const at::Tensor& self) {
-  return reducible(self, /*allow_bool=*/false);
+  return reducible(self, /*allow_bool=*/false) && !at::isReducedFloatingType(self.scalar_type());
 }
 
 // The max (Op 0) or min of a 1-D tensor too long for one reduction (2^31
@@ -687,7 +697,7 @@ at::Tensor& var_std_out(const at::Tensor& self, at::OptionalIntArrayRef dim, con
     store(out, r, r.sizes().vec());
     return out;
   }
-  at::Tensor src = widen_half(self);
+  at::Tensor src = self;
   Plan plan;
   if (!reducible(src) || !at::isFloatingType(src.scalar_type()) || !is_vk(out) ||
       !plan_reduce(src, dim, keepdim, plan)) {
@@ -724,13 +734,17 @@ at::Tensor& vector_norm_out(const at::Tensor& self, const at::Scalar& ord, at::O
     out.copy_(r);
     return out;
   }
-  at::Tensor input = widen_half(as_dtype(self, dtype));  // (|x|^p in float32: it overflows 16 bits)
+  double p = ord.toDouble();
+  // (orders 1, 2 and +-inf reduce 16-bit inputs as they are, in float32 in
+  // reduce.slang; other orders compute |x|^p with element-wise ops, in
+  // float32 as it overflows 16 bits)
+  bool direct = p == 1.0 || p == 2.0 || std::isinf(p);
+  at::Tensor input = direct ? as_dtype(self, dtype) : widen_half(as_dtype(self, dtype));
   if (complex_vk(input) && is_vk(out)) {  // the norm of |z|
     at::Tensor r = at::linalg_vector_norm(at::abs(input), ord, dim, keepdim);
     store(out, r, r.sizes().vec());
     return out;
   }
-  double p = ord.toDouble();
   if (input.numel() == 0 && p >= 0 && std::isfinite(p) && at::isFloatingType(input.scalar_type()) && is_vk(input) &&
       is_vk(out)) {
     // (an empty sum: 0 for every finite order >= 0; the CPU raises for the
@@ -834,7 +848,8 @@ at::Tensor& cumulative_out(const at::Tensor& self, int64_t dim, std::optional<at
     out.copy_(input);
     return out;
   }
-  if (!reducible(input) || !is_vk(out) || input.dim() == 0) {
+  // (scan.slang has no 16-bit variants: reducible() accepts 16-bit floats for reduce.slang's)
+  if (!reducible(input) || at::isReducedFloatingType(input.scalar_type()) || !is_vk(out) || input.dim() == 0) {
     on_cpu(name, "out", self, dim, dtype, out);
     return out;
   }

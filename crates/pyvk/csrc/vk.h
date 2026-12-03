@@ -285,9 +285,10 @@ at::Tensor sort_rows(const at::Tensor& x, bool descending);
 at::Tensor sum_rows_by_sorted_group(const at::Tensor& vals, const at::Tensor& group, const at::Tensor& order,
                                     int64_t groups);
 
-// For x3 [K, O, L] contiguous, float32 or float64 (normgrad.cpp): each
-// slice's (over K and L) mean and biased variance, two-pass; and
-// x3 * a[o] + c[o].
+// For x3 [K, O, L] contiguous, float32, float64 or 16-bit (normgrad.cpp):
+// each slice's (over K and L) mean and biased variance, two-pass; and
+// x3 * a[o] + c[o] (x3's dtype). a, c, and the moments, are float32 for a
+// 16-bit x3.
 std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3);
 at::Tensor slice_affine(const at::Tensor& x3, const at::Tensor& a, const at::Tensor& c);
 
