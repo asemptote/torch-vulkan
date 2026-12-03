@@ -86,9 +86,33 @@ norm, [8192, 512] otherwise), best of 5 batches of 20 after a warm-up (ms);
 
 Each is now as fast as float32 or faster, where it was 1.6–3 times slower.
 
+On the L40S (driver 615.71.09), `tools/dev/prof.py`, whole forward pass
+(median, ms), `main` (with M60) → this change:
+
+| model (batch) | float32 | bfloat16 | AMP |
+|---|---|---|---|
+| convnextv2_nano (128) | 236 → 237 | 269 → 238 | 375 → 347 |
+| mobilenetv2_100 (128) | 44.4 → 44.4 | 60.9 → 42.9 | 61.8 → 44.2 |
+| resnet18 (16) | 10.7 → 10.8 | 11.8 → 11.2 | 12.0 → 11.5 |
+
+Batch norm in mobilenetv2 went from 26.4 to 8.2 ms in bfloat16 (11.4 in
+float32), convnextv2's `linalg_vector_norm` from 30.5 to 3.7 ms (5.1) and
+its layer norm from 11.6 to 7.3 ms (7.4). bfloat16 inference is now faster
+than float32 in mobilenetv2 and as fast in the other two; what remains in
+convnextv2 is convolution (134 ms against 101).
+
+Under autocast, convnextv2's norms are float32 norms of float16 tensors
+(`dtype=torch.float32`): those, and float32 sums and means of 16-bit
+tensors, read the 16-bit input as it is too, rather than a float32 copy (the
+same values; 31 → 4.1 ms). AMP's remaining cost over bfloat16 is in
+mixed-dtype element-wise ops (`add(f16, f32)` 66.6 ms, `mul` 53.0, against
+33.6 and 21.5 in bfloat16), which still widen their 16-bit operand first,
+and in autocast's casts (37.6 ms), which CUDA makes too.
+
 `test_nn.py`'s `test_16bit_norms_read_16_bits` checks, in float16 and
 bfloat16, that each of these ops (and the normalisations' backward passes)
-launches fewer kernels than the widening path and gives its bits.
+launches fewer kernels than the widening path and gives its bits;
+`test_16bit_reductions_to_float32` the float32 sums and norms.
 
 ## Not done (#134)
 
@@ -97,5 +121,7 @@ launches fewer kernels than the widening path and gives its bits.
   small element-wise launches per call, in float32 as in 16 bits: one small
   kernel could do it.
 - 16-bit variants of `argreduce.slang` and `scan.slang`.
+- Element-wise ops with a 16-bit and a float32 operand (AMP's residual
+  adds and scales) in one launch, reading the 16-bit operand as it is.
 - Convolution: 16-bit through the cooperative-matrix kernels on NVIDIA, and
   faster convolution in general.
