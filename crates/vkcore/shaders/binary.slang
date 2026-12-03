@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16a=float bf16a=float f16b=float bf16b=float
 //
 // out = op(a, b), strided with broadcasting. OP is a BINARY_* code; float
 // math comes from _fmath.slang (GPU built-ins for float32, software for
@@ -6,19 +6,39 @@
 // scalar parameter alpha. With a tensor b, add/sub multiply b by alpha
 // (torch.add(a, b, alpha=...)); with a scalar b the host folds alpha into it.
 // f16 and bf16 read and write 16-bit tensors and compute as f32 does
-// (_store16.slang).
+// (_store16.slang). f16a and bf16a read a 16-bit a with b and out float32,
+// f16b and bf16b a 16-bit b (mixed-dtype ops, as autocast makes): float32
+// ops on the 16-bit operand widened, in one launch.
 
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
 #include "_store16.slang"
 #define OUT_T S16
 #define IN_T S16
-#define LOAD(x) load16(x)
+#define LOAD_A(x) load16(x)
+#define LOAD_B(x) load16(x)
 #define STORE(x) store16(x)
+#elif defined(T_f16a) || defined(T_bf16a) || defined(T_f16b) || defined(T_bf16b)
+#define T_f32 1
+#include "_store16.slang"
+#define OUT_T float
+#if defined(T_f16a) || defined(T_bf16a)
+#define IN_T S16
+#define B_T float
+#define LOAD_A(x) load16(x)
+#define LOAD_B(x) (x)
+#else
+#define IN_T float
+#define B_T S16
+#define LOAD_A(x) (x)
+#define LOAD_B(x) load16(x)
+#endif
+#define STORE(x) (x)
 #else
 #define OUT_T T
 #define IN_T T
-#define LOAD(x) (x)
+#define LOAD_A(x) (x)
+#define LOAD_B(x) (x)
 #define STORE(x) (x)
 #endif
 #include "_strided.slang"
@@ -233,7 +253,7 @@ void main(uint3 id: SV_DispatchThreadID)
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         Offsets o = offsets(i);
-        T b = B_SCALAR != 0 ? scalar() : LOAD(p.b[o.b]);
-        p.out[o.o] = STORE(apply(LOAD(p.a[o.a]), b));
+        T b = B_SCALAR != 0 ? scalar() : LOAD_B(p.b[o.b]);
+        p.out[o.o] = STORE(apply(LOAD_A(p.a[o.a]), b));
     }
 }

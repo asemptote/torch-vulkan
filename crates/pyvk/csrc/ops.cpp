@@ -486,6 +486,18 @@ bool binary_gpu(const BinaryOp& op, const at::Tensor& self, const at::Tensor* ot
   const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
   bool direct16 = label16 != nullptr && out.scalar_type() == dtype && lhs->scalar_type() == dtype &&
                   (scalar || other->scalar_type() == dtype);
+  // A float32 result of a 16-bit and a float32 tensor (autocast's mixed
+  // ops): binary_f16a/bf16a (16-bit a) or f16b/bf16b read the 16-bit
+  // operand as it is, in one launch, with the widening path's bits.
+  const char* mixed = nullptr;
+  if (!scalar && dtype == at::kFloat && out.scalar_type() == at::kFloat && is_vk(*lhs) && is_vk(*other)) {
+    at::ScalarType ta = lhs->scalar_type(), tb = other->scalar_type();
+    if (is_half(ta) && tb == at::kFloat && storage_label(ta) != nullptr) {
+      mixed = ta == at::kHalf ? "f16a" : "bf16a";
+    } else if (ta == at::kFloat && is_half(tb) && storage_label(tb) != nullptr) {
+      mixed = tb == at::kHalf ? "f16b" : "bf16b";
+    }
+  }
   dtype = widened(dtype);
   label = dtype_label(dtype);
   if (!kind_allows(op.kind, dtype) || label == nullptr) {
@@ -493,8 +505,8 @@ bool binary_gpu(const BinaryOp& op, const at::Tensor& self, const at::Tensor* ot
   }
   bool floating = at::isFloatingType(dtype);
   bool uses_alpha = op.code == op::BINARY_ADD || op.code == op::BINARY_SUB;
-  at::Tensor a = direct16 ? *lhs : to_dtype(*lhs, dtype);
-  std::string kernel = std::string("binary_") + (direct16 ? label16 : label);
+  at::Tensor a = direct16 || mixed ? *lhs : to_dtype(*lhs, dtype);
+  std::string kernel = std::string("binary_") + (direct16 ? label16 : mixed ? mixed : label);
   auto body = [&](const at::Tensor& target) {
     if (scalar) {
       // Fold alpha into the scalar: a + alpha * s.
@@ -511,7 +523,7 @@ bool binary_gpu(const BinaryOp& op, const at::Tensor& self, const at::Tensor* ot
       }
       launch_strided(kernel.c_str(), {code, 1}, target, &a, nullptr, {v});
     } else {
-      at::Tensor b = direct16 ? *other : to_dtype(*other, dtype);
+      at::Tensor b = direct16 || mixed ? *other : to_dtype(*other, dtype);
       launch_strided(kernel.c_str(), {op.code, 0}, target, &a, &b, {alpha});
     }
   };
