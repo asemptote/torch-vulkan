@@ -85,7 +85,11 @@ def test_batched_nms(n):
     # (torchvision's coordinate offset below 20,000 coordinates, its loop
     # over classes above)
     boxes = make_boxes(n, torch.float32, seed=2)
-    scores = torch.rand(n, generator=torch.Generator().manual_seed(3))
+    # (distinct scores: above 4000 coordinates on the CPU, 20,000 on other
+    # devices, torchvision's loop over classes ends with an unstable sort of
+    # the scores, which orders equal scores in no defined way; 6000 rand()
+    # floats had three ties on one machine and none on another)
+    scores = torch.randperm(n, generator=torch.Generator().manual_seed(3)).float() / n
     idxs = torch.randint(0, 5, (n,), generator=torch.Generator().manual_seed(4))
     want = ops.batched_nms(boxes, scores, idxs, 0.5)
     got = ops.batched_nms(boxes.to("vk"), scores.to("vk"), idxs.to("vk"), 0.5)
