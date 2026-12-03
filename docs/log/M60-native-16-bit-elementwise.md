@@ -55,13 +55,28 @@ slower. (A first measurement with one warm-up call showed 16-bit `add` slow:
 this iGPU ramps its clocks, and fresh memory costs more the first time it is
 written; the benchmark warms up properly now.)
 
+On the L40S (driver 615.71.09), `tools/dev/prof.py`, whole forward pass
+(median, ms), `main` → this change:
+
+| model (batch) | float32 | bfloat16 | AMP |
+|---|---|---|---|
+| convnextv2_nano (128) | 236 → 237 | 537 → 270 | 464 → 377 |
+| mobilenetv2_100 (128) | 44.3 → 44.3 | 91.7 → 60.9 | 93.3 → 61.7 |
+| resnet18 (16) | 10.7 → 10.8 | 12.7 → 11.7 | 12.9 → 12.0 |
+
+The element-wise ops now cost less in 16 bits than in float32 (convnextv2's
+`gelu` 21.6 ms against 28.2, `add` 34 against 44; mobilenetv2's
+`hardtanh_` 58 → 4.7 ms in bfloat16). What keeps 16-bit inference slower
+than float32 is now elsewhere: convolution (convnextv2 134 ms against 101;
+mobilenetv2 38 against 31), batch norm (mobilenetv2 26.4 ms against 11.5),
+`linalg_vector_norm` (convnextv2 30.4 ms against 5.3) and layer norm.
+
 `test_elementwise.py`'s `test_16bit_elementwise_one_launch` checks one
 launch per op and the widening path's bits, in float16 and bfloat16.
 
 ## Not done (#134)
 
-- Normalisation (batch norm: 9 → 15 launches per call in 16 bits) and
-  reductions still widen.
+- Normalisation (batch norm: 9 → 15 launches per call in 16 bits, layer
+  norm) and reductions (`linalg_vector_norm`) still widen.
 - 16-bit convolution through the cooperative-matrix kernels on NVIDIA, and
   faster convolution in general.
-- The models' numbers on the L40S after this change.
