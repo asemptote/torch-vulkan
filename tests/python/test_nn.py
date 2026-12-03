@@ -224,6 +224,38 @@ def test_conv_depthwise_layouts_and_nonfinite():
         check(got, want, **TOL, equal_nan=True)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True)])
+def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
+    # Where 16-bit products run on cooperative matrices (#134), a 16-bit
+    # convolution's columns stay 16-bit and the product accumulates in
+    # float32 (the bias in the sum): fewer launches than widening to
+    # float32, and within half an ulp of the format at the sum's magnitude.
+    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
+        pytest.skip("no cooperative matrices of this dtype")
+    g = torch.Generator().manual_seed(3)
+    x = torch.randn(n, 16, 21, 19, generator=g).to(dtype)
+    w = (torch.randn(32, 16 // groups, 3, 3, generator=g) / 12).to(dtype)
+    b = torch.randn(32, generator=g).to(dtype) if bias else None
+    xv, wv, bv = x.to("vk"), w.to("vk"), None if b is None else b.to("vk")
+    counts = []
+    for f in (lambda: F.conv2d(xv, wv, bv, 1, 1, 1, groups),
+              lambda: F.conv2d(xv.float(), wv.float(), None if bv is None else bv.float(), 1, 1, 1, groups).to(dtype)):
+        f()
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        f()
+        tv.synchronize()
+        counts.append(tv._native.dispatch_count() - before)
+    assert counts[0] < counts[1], counts
+    result = F.conv2d(xv, wv, bv, 1, 1, 1, groups)
+    db = None if b is None else b.double()
+    want = F.conv2d(x.double(), w.double(), db, 1, 1, 1, groups)
+    mag = F.conv2d(x.double().abs(), w.double().abs(), None if db is None else db.abs(), 1, 1, 1, groups)
+    err = ((result.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps)).max()
+    assert err <= 0.5, float(err)
+
+
 @pytest.mark.float64
 def test_conv_float64():
     x, w = make((2, 3, 10, 10), torch.float64), make((4, 3, 3, 3), torch.float64, 1)

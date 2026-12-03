@@ -1,5 +1,6 @@
 // 16-bit storage for element-wise kernels that compute in float32: the f16
-// and bf16 values of unary.slang's and binary.slang's T axis. Those kernels
+// and bf16 values of unary.slang's and binary.slang's T axis (and binary's
+// f16a, bf16a, f16b, bf16b: one 16-bit operand). Those kernels
 // define T_f32 too, so their maths is exactly the float32 kernel's; only the
 // loads and stores differ. The conversions are cast.slang's: float16 on its
 // bits (denormals included, as _half.slang), bfloat16 as its top 16 bits,
@@ -9,12 +10,12 @@
 
 #pragma once
 
-#if defined(T_f16)
+#if defined(T_f16) || defined(T_f16a) || defined(T_f16b)
 #include "_half.slang"
 typedef half S16;
 float load16(S16 x) { return f32_from_f16_bits(uint(bit_cast<uint16_t>(x))); }
 S16 store16(float f) { return to_half(f); }
-#elif defined(T_bf16)
+#elif defined(T_bf16) || defined(T_bf16a) || defined(T_bf16b)
 typedef uint16_t S16;
 float load16(S16 x) { return bit_cast<float>(uint(x) << 16); }
 S16 store16(float f)

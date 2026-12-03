@@ -372,3 +372,44 @@ def test_16bit_elementwise_one_launch(dtype, name):
     assert tv._native.dispatch_count() - before == 1, name
     want = f(x.float(), y.float(), z.float()).to(dtype)
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
+
+
+_MIXED_OPS = {
+    "add": lambda a, b: a + b,
+    "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),
+    "mul": lambda a, b: a * b,
+    "div": lambda a, b: a / b,
+    "maximum": torch.maximum,
+    "atan2": torch.atan2,
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_MIXED_OPS))
+def test_16bit_float32_mixed_one_launch(dtype, name):
+    # A 16-bit and a float32 tensor (as autocast mixes them) into a float32
+    # result: binary.slang's f16a/bf16a and f16b/bf16b read the 16-bit
+    # operand as it is (#134): one launch, and the bits of the float32 op on
+    # the operand widened.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(1)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
+    h = torch.cat([special, torch.randn(1000, generator=g) * 3]).to(dtype).to("vk")
+    f32 = torch.cat([special.flip(0), torch.randn(1000, generator=g)]).to("vk")
+    f = _MIXED_OPS[name]
+    for a, b in ((h, f32), (f32, h)):
+        f(a, b)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(a, b)
+        tv.synchronize()
+        assert tv._native.dispatch_count() - before == 1, name
+        want = f(a.float(), b.float())
+        assert got.dtype == torch.float32
+        assert torch.equal(got.cpu().view(torch.int32), want.cpu().view(torch.int32)), name
+    # in place, into the float32 tensor
+    got, want = f32.clone(), f32.clone()
+    got.add_(h)
+    want.add_(h.float())
+    assert torch.equal(got.cpu().view(torch.int32), want.cpu().view(torch.int32))

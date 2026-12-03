@@ -393,8 +393,11 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
   if (at::Tensor y = conv_direct(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
     return y;
   }
-  if (x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16) {
-    // (16-bit storage the direct kernel does not take: in float32, rounded once)
+  bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
+  if (half && !(coop_matmul16(x.scalar_type()) && (groups == 1 || N == 1))) {
+    // (16-bit storage the direct kernel does not take: in float32, rounded
+    // once; where 16-bit products run on cooperative matrices, the columns
+    // below stay 16-bit and the product accumulates in float32, #134)
     std::optional<at::Tensor> bf;
     if (bias.has_value() && bias->defined()) bf = bias->to(at::kFloat);
     return conv_forward(x.to(at::kFloat), w.to(at::kFloat), bf, stride, pad, dilation, groups).to(x.scalar_type());
@@ -424,7 +427,9 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     // product's beta * Cin (one rounding, as y + bias): the result comes out
     // as [N, Co, L], without the transposing copy and the separate pass that
     // the [N*L, Co] product needs.
-    int64_t L4 = (L + 3) / 4 * 4;
+    // (16-bit: to a multiple of 8, 16 bytes, which gemmcm.slang stages in
+    // pieces)
+    int64_t L4 = half ? (L + 7) / 8 * 8 : (L + 3) / 4 * 4;
     std::vector<int64_t> sizes = {N, C}, strides = {xp.stride(0), xp.stride(1)};
     for (int64_t d = 0; d < s; ++d) {
       sizes.push_back(k[d]);
