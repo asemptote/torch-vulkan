@@ -320,6 +320,10 @@ struct Gemv4 {
 // (TORCH_VK_GEMV; by default on every GPU, except for float32 W on NVIDIA
 // and AMD GPUs).
 bool use_gemv4(at::ScalarType t);
+// Whether float16 (bfloat16) matrix products run in that dtype on the
+// device's cooperative matrices (shaders/gemmcm.slang), accumulating in
+// float32. linalg.cpp.
+bool coop_matmul16(at::ScalarType t);
 // Runs it; false if it cannot (the caller then takes another path).
 bool gemv4(const Gemv4& g);
 

@@ -322,6 +322,10 @@ std::string gemv_choice() {
 
 }  // namespace
 
+bool coop_matmul16(at::ScalarType t) {
+  return use_coopmat(t);
+}
+
 bool use_gemv4(at::ScalarType t) {
   // By default everywhere but for float32 on NVIDIA and AMD GPUs, where
   // gemv.slang reads near the memory's bandwidth already (elsewhere, and for
