@@ -1,9 +1,10 @@
 #!/bin/bash
 # A second copy of the repo on the cluster for experiments ("the dev copy"),
 # with its own venv and Cargo target directory, so it can be rebuilt while
-# a full run uses ~/torch-vulkan. Run from the repo root on the local machine:
+# a full run uses the main copy ($CLUSTER_TREES/torch-vulkan, default
+# ~/torch-vulkan). Run from the repo root on the local machine:
 #
-#   tools/cluster/dev.sh init             one-time: copy the tree and ~/torch-vulkan/.venv, build
+#   tools/cluster/dev.sh init             one-time: copy the tree and the main copy's .venv, build
 #   tools/cluster/dev.sh sync             copy the working tree (uncommitted changes too)
 #   tools/cluster/dev.sh build            sync, rebuild; prints the time and "build exit N"
 #   tools/cluster/dev.sh run ID...        run test ids through the runner
@@ -29,6 +30,7 @@ CFG="$(dirname "$0")/cluster.env"
 if [ -f "$CFG" ]; then . "$CFG"; fi
 HOST=${DEV_HOST:?set DEV_HOST: see tools/cluster/cluster.env.example}
 DIR=${DEV_DIR:?set DEV_DIR: see tools/cluster/cluster.env.example}
+MAIN="${CLUSTER_TREES:-\$HOME}/torch-vulkan"  # (the main copy, expanded on the cluster)
 HEAD=${PBS_HEAD:-}
 SSH_OPTS=${CLUSTER_SSH:-}
 AT=${CLUSTER_USER:+$CLUSTER_USER@}
@@ -49,7 +51,7 @@ esac
 
 # Environment for running in the dev copy (a shell prefix).
 ENV="cd $DIR && export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/${ICD}_icd.x86_64.json \
-LP_NUM_THREADS=$THREADS OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTORCH_TEST_DIR=\$HOME/torch-vulkan/pytorch-src/test"
+LP_NUM_THREADS=$THREADS OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTORCH_TEST_DIR=$MAIN/pytorch-src/test"
 
 # Runs shell command $1 in the dev copy on DRIVER: through ssh on HOST, or
 # as a job script on a GPU node (the same text: ssh's remote shell and the
@@ -81,8 +83,8 @@ case "$CMD" in
   init)
     sync_tree
     # (The venv's scripts name its interpreter by path: point them here.)
-    remote "set -e; rm -rf $DIR/.venv; cp -a \$HOME/torch-vulkan/.venv $DIR/.venv
-      grep -rlI \"\$HOME/torch-vulkan/.venv\" $DIR/.venv/bin | xargs -r sed -i \"s#\$HOME/torch-vulkan/.venv#$DIR/.venv#g\""
+    remote "set -e; rm -rf $DIR/.venv; cp -a $MAIN/.venv $DIR/.venv
+      grep -rlI \"$MAIN/.venv\" $DIR/.venv/bin | xargs -r sed -i \"s#$MAIN/.venv#$DIR/.venv#g\""
     "$0" build
     ;;
   sync)
