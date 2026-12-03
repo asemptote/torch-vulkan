@@ -64,13 +64,20 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> batch_norm_impl(const at::Tensor&
   auto shape = channel_shape(x);
   // Statistics in float32 at least (as the CPU does for reduced precision).
   at::ScalarType acc = x.scalar_type() == at::kDouble ? at::kDouble : at::kFloat;
-  at::Tensor xf = x.to(acc);
+  // (the kernels read a 16-bit x as it is, where the device has its
+  // storage, and compute in float32: normgrad.slang's f16 and bf16; in the
+  // layout x.to(acc) would give: x's if dense, else suggest_memory_format's)
+  bool direct = at::isReducedFloatingType(x.scalar_type()) && storage_label(x.scalar_type()) != nullptr;
+  at::Tensor xf = !direct                            ? x.to(acc)
+                  : x.is_non_overlapping_and_dense() ? x
+                                                     : x.contiguous(x.suggest_memory_format());
   // (dedicated kernels for contiguous inputs: normgrad.slang's moments and
   // affine; others, e.g. channels-last, keep their layout through the
-  // element-wise ops)
+  // element-wise ops, in acc)
   int64_t C = x.size(1), n = x.numel() / std::max<int64_t>(C, 1);
   bool kernels = xf.is_contiguous() && dtype_label(acc) != nullptr && x.numel() > 0 &&
                  x.numel() < (int64_t(1) << 31);
+  if (!kernels) xf = xf.to(acc);
   at::Tensor x3 = kernels ? xf.view({x.size(0), C, n / x.size(0)}) : at::Tensor();
   at::Tensor mean, invstd, save_mean, save_invstd;
   if (training) {

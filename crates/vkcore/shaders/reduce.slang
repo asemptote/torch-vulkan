@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 b8=uint8_t
+// axis T: f32=float f64=double i32=int i64=I64 b8=uint8_t f16=half bf16=uint16_t
 //
 // Tree reduction of `in` over its reduced dims, one result per output index.
 // Each workgroup reduces chunk c of output o's reduction range and writes
@@ -6,13 +6,19 @@
 // further pass (LEVEL0 = 0, input already of the accumulator type A).
 //
 // A (accumulator and output type) is T for floats and int64 for integers and
-// bool, as in PyTorch's sums. OP codes must match csrc/reduce.cpp.
+// bool, as in PyTorch's sums, and float32 for float16 and bfloat16 inputs
+// (read as float32: _store16.slang; the CPU accumulates them in float too).
+// OP codes must match csrc/reduce.cpp.
 
 #include "_int64.slang"  // (the i64 variant's T: _int64.slang)
 #include "opcodes.slang"
 #include "_slot.slang"
 
-#if defined(T_f32)
+#if defined(T_f16) || defined(T_bf16)
+#include "_store16.slang"
+#endif
+
+#if defined(T_f32) || defined(T_f16) || defined(T_bf16)
 typedef float A;
 #define A_FLOAT 1
 #elif defined(T_f64)
@@ -52,7 +58,7 @@ A param(slot64 bits)
 {
 #if defined(T_f64)
     return slot_double(bits);
-#elif defined(T_f32)
+#elif defined(T_f32) || defined(T_f16) || defined(T_bf16)
     return slot_float(bits);
 #else
     return I64(bits.x, bits.y);
@@ -135,6 +141,8 @@ A load(T x, uint o)
 {
 #if defined(T_b8)
     A v = A(x != T(0) ? 1 : 0);  // any nonzero byte is true (as on the CPU)
+#elif defined(T_f16) || defined(T_bf16)
+    A v = load16(x);
 #else
     A v = A(x);
 #endif
@@ -147,7 +155,11 @@ A load(T x, uint o)
     case OP_SUMSQ: return v * v;
     case OP_SQDEV: { A d = v - p.mean[o]; return d * d; }
     case OP_ANY:
+#if defined(T_f16) || defined(T_bf16)
+    case OP_ALL: return v != A(0) ? A(1) : A(0);  // (on the value: -0 is zero, a raw bfloat16 0x8000 is not)
+#else
     case OP_ALL: return x != T(0) ? A(1) : A(0);
+#endif
     default: return v;
     }
 }

@@ -5,6 +5,8 @@
 // kernels. The arithmetic is the decompositions' (which match the CPU):
 // float32 for float32 and 16-bit inputs, float64 for float64; results in
 // the input's dtype (grad_input) and the weight's (grad_weight, grad_bias).
+// 16-bit x and grad_output are read as they are (the kernels' f16 and bf16
+// variants), the input gradient written in 16 bits, rounded once (#134).
 // Unusual arguments (shape mismatches, missing statistics, empty inputs)
 // go to the CPU, for its checks and messages.
 
@@ -37,6 +39,24 @@ at::ScalarType compute_type(const at::Tensor& x) {
   return float_compute_type(x.scalar_type()).value_or(at::ScalarType::Undefined);
 }
 
+// The kernel for x (16-bit: the f16 and bf16 variants, which read 16-bit x
+// and g and write 16-bit out, all else float32).
+std::string normgrad_kernel(const at::Tensor& x) {
+  return std::string("normgrad_") + storage_label(x.scalar_type());
+}
+
+// Per-slice values for x: float32 for a 16-bit x.
+at::TensorOptions slice_options(const at::Tensor& x) {
+  return x.options().dtype(float_compute_type(x.scalar_type()).value_or(x.scalar_type()));
+}
+
+// x as the kernels take it, computing in t: a 16-bit x as it is where the
+// device has 16-bit storage, otherwise x in t.
+at::Tensor normgrad_input(const at::Tensor& x, at::ScalarType t) {
+  bool direct = at::isReducedFloatingType(x.scalar_type()) && storage_label(x.scalar_type()) != nullptr;
+  return direct ? x : x.to(t);
+}
+
 bool all_vk_float(std::initializer_list<const std::optional<at::Tensor>*> ts) {
   for (const auto* t : ts) {
     if (defined(*t) && (!is_vk(**t) || !at::isFloatingType((*t)->scalar_type()))) return false;
@@ -44,10 +64,11 @@ bool all_vk_float(std::initializer_list<const std::optional<at::Tensor>*> ts) {
   return true;
 }
 
-// x, g: [K, O, L] contiguous of the compute type. (sum_g, sum_gx) per slice.
+// x, g: [K, O, L] contiguous, of the compute type or both of one 16-bit
+// dtype. (sum_g, sum_gx) per slice, in the compute type.
 std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g, const at::Tensor& center,
                                         int64_t K, int64_t O, int64_t L) {
-  at::Tensor sg = at::empty({O}, x.options()), sgx = at::empty({O}, x.options());
+  at::Tensor sg = at::empty({O}, slice_options(x)), sgx = at::empty({O}, slice_options(x));
   NormGradParams p{};
   p.x = gpu_address(x);
   p.g = gpu_address(g);
@@ -59,8 +80,8 @@ std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g
   p.inner = static_cast<uint32_t>(L);
   int64_t groups = std::min<int64_t>(O, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("normgrad_") + dtype_label(x.scalar_type()), {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u},
-           p, static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u}, p,
+           static_cast<uint32_t>(groups));
   return {sg, sgx};
 }
 
@@ -80,8 +101,7 @@ at::Tensor apply(uint32_t op, const at::Tensor& x, const at::Tensor& g, const at
   p.inner = static_cast<uint32_t>(L);
   int64_t groups = std::clamp<int64_t>((K * O * L + 255) / 256, 1, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("normgrad_") + dtype_label(x.scalar_type()),
-           {op, center.defined() ? 1u : 0u, train ? 1u : 0u}, p, static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x), {op, center.defined() ? 1u : 0u, train ? 1u : 0u}, p, static_cast<uint32_t>(groups));
   return out;
 }
 
@@ -106,7 +126,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_backward(
     return {s[0].toTensor(), s[1].toTensor(), s[2].toTensor()};
   }
   int64_t K = input.size(0), L = input.numel() / (K * C);
-  at::Tensor x = input.to(t).contiguous(), g = grad_out.to(t).contiguous();
+  at::Tensor x = normgrad_input(input, t).contiguous();
+  at::Tensor g = grad_out.to(x.scalar_type()).contiguous();
   at::Tensor mean, invstd;
   if (train) {
     mean = save_mean->to(t).contiguous().view({C});
@@ -165,7 +186,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm_backward(
     return {s[0].toTensor(), s[1].toTensor(), s[2].toTensor()};
   }
   int64_t cpg = C / group;
-  at::Tensor x = input.to(t).contiguous(), g = grad_out.to(t).contiguous();
+  at::Tensor x = normgrad_input(input, t).contiguous();
+  at::Tensor g = grad_out.to(x.scalar_type()).contiguous();
   auto [db, ds] = stats(x, g, at::Tensor(), 1, N * C, HxW);  // [N C] each
   at::Tensor mu = mean.to(t).reshape({N, group}), rs = rstd.to(t).reshape({N, group});
   at::Tensor gm = defined(gamma) ? gamma->to(t).reshape({1, C}) : at::Tensor();
@@ -242,7 +264,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm(const at::Tenso
   bool mixed = (defined(weight) && weight->scalar_type() != input.scalar_type()) ||
                (defined(bias) && bias->scalar_type() != input.scalar_type());
   int64_t cpg = C / group;
-  at::Tensor x = input.to(t).contiguous();
+  at::Tensor x = normgrad_input(input, t).contiguous();
   auto [mean, var] = slice_moments(x.view({1, N * group, cpg * HxW}));
   at::Tensor rstd = at::sqrt(var + eps).reciprocal();  // (1 / sqrt, as the CPU)
   at::Tensor r3 = rstd.view({N, group, 1}), m3 = mean.view({N, group, 1});
@@ -266,7 +288,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_group_norm(const at::Tenso
 
 std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
   int64_t K = x3.size(0), O = x3.size(1), L = x3.size(2);
-  at::Tensor mean = at::empty({O}, x3.options()), var = at::empty({O}, x3.options());
+  at::Tensor mean = at::empty({O}, slice_options(x3)), var = at::empty({O}, slice_options(x3));
   NormGradParams p{};
   p.x = gpu_address(x3);
   p.sum_g = gpu_address_out(mean);
@@ -276,8 +298,7 @@ std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
   p.inner = static_cast<uint32_t>(L);
   int64_t groups = std::min<int64_t>(O, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("normgrad_") + dtype_label(x3.scalar_type()), {op::NORMGRAD_MOMENTS, 0u, 1u}, p,
-           static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS, 0u, 1u}, p, static_cast<uint32_t>(groups));
   return {mean, var};
 }
 
@@ -295,8 +316,7 @@ at::Tensor slice_affine(const at::Tensor& x3, const at::Tensor& a, const at::Ten
   p.inner = static_cast<uint32_t>(L);
   int64_t groups = std::clamp<int64_t>((K * O * L + 255) / 256, 1, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("normgrad_") + dtype_label(x3.scalar_type()), {op::NORMGRAD_AFFINE, 0u, 1u}, p,
-           static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x3), {op::NORMGRAD_AFFINE, 0u, 1u}, p, static_cast<uint32_t>(groups));
   return out;
 }
 
