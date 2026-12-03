@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float
 //
 // Three-input element-wise ops, strided with broadcasting:
 //   TERNARY_LERP:     a + w (b - a), w = c (or alpha with C_SCALAR);
@@ -8,10 +8,25 @@
 //   TERNARY_CLAMP:    min(max(a, b), c) with b / c absent per HAS_LO /
 //                     HAS_HI; NaN in a propagates (floats)
 
+// f16 and bf16 read and write 16-bit tensors and compute as f32 does
+// (_store16.slang).
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+#define OUT_T S16
+#define A_T S16
+#define B_T S16
+#define C_T S16
+#define LOAD(x) load16(x)
+#define STORE(x) store16(x)
+#else
 #define OUT_T T
 #define A_T T
 #define B_T T
 #define C_T T
+#define LOAD(x) (x)
+#define STORE(x) (x)
+#endif
 #include "_strided4.slang"
 
 [vk::constant_id(0)] const int OP = TERNARY_LERP;
@@ -78,9 +93,9 @@ void main(uint3 id: SV_DispatchThreadID)
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         Offsets4 o = offsets4(i);
-        T a = p.a[o.a];
-        T b = (OP == TERNARY_CLAMP && HAS_LO == 0) ? a : p.b[o.b];
-        T c = C_SCALAR != 0 ? scalar() : ((OP == TERNARY_CLAMP && HAS_HI == 0) ? a : p.c[o.c]);
-        p.out[o.o] = apply(a, b, c);
+        T a = LOAD(p.a[o.a]);
+        T b = (OP == TERNARY_CLAMP && HAS_LO == 0) ? a : LOAD(p.b[o.b]);
+        T c = C_SCALAR != 0 ? scalar() : ((OP == TERNARY_CLAMP && HAS_HI == 0) ? a : LOAD(p.c[o.c]));
+        p.out[o.o] = STORE(apply(a, b, c));
     }
 }

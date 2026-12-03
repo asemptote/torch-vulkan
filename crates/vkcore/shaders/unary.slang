@@ -1,11 +1,24 @@
-// axis T: f32=float f64=double i32=int i64=I64
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float
 //
 // out = op(a), strided. OP (specialization constant 0) is a UNARY_* code
 // from opcodes.txt; parameters alpha, beta, gamma. Float math
 // comes from _fmath.slang (GPU built-ins for float32, software for float64).
+// f16 and bf16 read and write 16-bit tensors and compute as f32 does
+// (_store16.slang).
 
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+#define OUT_T S16
+#define IN_T S16
+#define LOAD(x) load16(x)
+#define STORE(x) store16(x)
+#else
 #define OUT_T T
 #define IN_T T
+#define LOAD(x) (x)
+#define STORE(x) (x)
+#endif
 #include "_strided.slang"
 
 [vk::constant_id(0)]
@@ -143,6 +156,6 @@ void main(uint3 id: SV_DispatchThreadID)
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         Offsets o = offsets(i);
-        p.out[o.o] = apply(p.a[o.a]);
+        p.out[o.o] = STORE(apply(LOAD(p.a[o.a])));
     }
 }
