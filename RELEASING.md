@@ -35,6 +35,8 @@ smoke test, ending with one table of pass/fail per machine. Every cell must
 pass; keep the table for the release notes' tested hardware. With a Mali
 phone in `HW_MALI_HOST`, `tools/cluster/hw-check.sh intel nvidia mali` adds
 a row for the tree built from source there (the wheel check below stays).
+With an Android device's adb serial in `HW_TV_SERIAL`, `tv` adds a row for
+a Mali GPU too small to build on (a Fire TV), cross-built locally.
 
 Besides that, run `tests/python` (with `TORCH_VK_VALIDATE=1` where the
 validation layer is installed) on each other kind of device the README lists

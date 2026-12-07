@@ -151,7 +151,7 @@ SCRIPT`; the script's header lists the settings.
 from the local repo root of the release candidate,
 
 ```sh
-tools/cluster/hw-check.sh            # intel and nvidia (and mali if HW_MALI_HOST is set)
+tools/cluster/hw-check.sh            # intel and nvidia (mali if HW_MALI_HOST is set, tv if HW_TV_SERIAL is)
 tools/cluster/hw-check.sh nvidia     # one machine
 ```
 
@@ -175,7 +175,15 @@ It prints one Markdown table, a row per machine and a pass/fail cell per
 check, and exits non-zero unless every cell passed; the logs (also each
 machine's `.hw-check/*.log`) are in a temporary directory it names. With
 `HW_MALI_HOST` (a phone in Termux), `mali` adds a row for the tree built
-there by `tools/build-termux.sh`, from the Intel build's SPIR-V.
+there by `tools/build-termux.sh`, from the Intel build's SPIR-V. With
+`HW_TV_SERIAL` (the adb serial of an Android device too small to build on,
+such as a Fire TV, in Termux's debuggable build), `tv` adds a row for the
+tree cross-built on the local machine by `tools/build-android-cross.sh` and
+copied there over adb. `HW_TV_VULKAN` names a directory on the device
+holding a `libvulkan.so` to preload, for a system that has no Vulkan driver.
+With 1.5 GB of RAM, `tests/python` runs there one file per process, without
+the few tests sized for a desktop (their CPU references or second Python
+process ran a Fire TV out of memory, and it rebooted); about 30 minutes.
 
 ## Things learned the hard way
 
