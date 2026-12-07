@@ -181,6 +181,9 @@ such as a Fire TV, in Termux's debuggable build), `tv` adds a row for the
 tree cross-built on the local machine by `tools/build-android-cross.sh` and
 copied there over adb. `HW_TV_VULKAN` names a directory on the device
 holding a `libvulkan.so` to preload, for a system that has no Vulkan driver.
+With 1.5 GB of RAM, `tests/python` runs there one file per process, without
+the few tests sized for a desktop (their CPU references or second Python
+process ran a Fire TV out of memory, and it rebooted); about 30 minutes.
 
 ## Things learned the hard way
 

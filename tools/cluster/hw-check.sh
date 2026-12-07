@@ -114,6 +114,25 @@ print("FAST PATHS " + ("missing: " + ", ".join(missing) if missing else "all " +
 sys.exit(1 if missing else 0)
 '
 
+# per_file PYTEST... DIR: the command on each test file of DIR in turn, with a
+# summary line of the files that failed (pytest's 5, nothing collected, is no
+# failure).
+per_file() {
+  local dir=${*: -1} f failed=() n=0 status
+  for f in "$dir"/test_*.py; do
+    n=$((n + 1))
+    "${@:1:$#-1}" "$f"
+    status=$?
+    [ $status = 0 ] || [ $status = 5 ] || failed+=("$(basename "$f" .py)")
+  done
+  if [ ${#failed[@]} = 0 ]; then
+    echo "per file: all $n passed"
+  else
+    echo "per file: ${#failed[@]} of $n failed (${failed[*]})"
+    return 1
+  fi
+}
+
 run_checks() {
   KIND=$1
   if [ -f tools/cluster/cluster.env ]; then . tools/cluster/cluster.env; fi  # (HW_VALIDATION_LIBS)
@@ -165,11 +184,20 @@ run_checks() {
     TORCH_VK_VALIDATE=1 "$py" -c 'import torch_vulkan as tv; tv.device_name()' > .hw-check/layer.log 2>&1; then
     validate=1
   fi
+  # (tv, with 1.5 GB of RAM, where a Fire TV ran out of memory and rebooted:
+  # one process per test file, as in one process the files' memory adds up,
+  # and without the tests sized for a desktop, whose CPU references or second
+  # Python process outgrow it)
+  local run=("$py" -m pytest -q -rs -p no:cacheprovider)
+  if [ "$KIND" = tv ]; then
+    run=(per_file "$py" -m pytest -q -rs -p no:cacheprovider -k "not long_rows and not past_the_grid_limit and \
+not products_in_pieces and not int_pointer_kernels and not (wide_kernels and not need_int64)")
+  fi
   if [ $validate = 1 ]; then
     LD_LIBRARY_PATH=$libs VK_LAYER_PATH=$layer TORCH_VK_VALIDATE=1 \
-      check tests "$py" -m pytest -q -rs -p no:cacheprovider tests/python | sed 's/$/, validated/'
+      check tests "${run[@]}" tests/python | sed 's/$/, validated/'
   else
-    check tests "$py" -m pytest -q -rs -p no:cacheprovider tests/python | sed 's/$/, no validation layer/'
+    check tests "${run[@]}" tests/python | sed 's/$/, no validation layer/'
   fi
   if [ "$KIND" = intel ]; then
     TORCH_VK_LONG_TESTS=1 check long "$py" -m pytest -q -rs -p no:cacheprovider tests/python/test_long_submissions.py
