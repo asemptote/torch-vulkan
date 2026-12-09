@@ -139,7 +139,10 @@ def test_two_queued_sorts():
 def test_cancellation_is_reported():
     # One 26 s submission (no batch limit) cannot be saved by bounding the
     # submissions in flight: i915 cuts it at 20 s. The stream must then raise
-    # rather than return the half-sorted result.
+    # rather than return the half-sorted result. (Every limit that would cut
+    # it is off: the workgroup cap, the time limit per submission, untimed
+    # kernels alone and measure-first, M59. With the time limit on, the
+    # HD 530 sorted it in submissions under 20 s and nothing was cancelled.)
     code, out = run(
         """
         import torch, torch_vulkan
@@ -153,5 +156,8 @@ def test_cancellation_is_reported():
             raise AssertionError("no error; sorted: %s" % torch.equal(v, torch.sort(x).values))
         """,
         TORCH_VK_MAX_BATCH_GROUPS="0",
+        TORCH_VK_MAX_BATCH_MS="0",
+        TORCH_VK_ISOLATE_UNTIMED="0",
+        TORCH_VK_MEASURE_FIRST="0",
     )
     assert code == 0, out
