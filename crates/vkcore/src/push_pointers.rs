@@ -26,7 +26,12 @@
 //!                                                   %p = OpConvertUToPtr %ptr_uchar %u
 //! %q = OpBitcast %ptr_uchar %r  (a pointer)    ->  %u = OpConvertPtrToU %ulong %r
 //!                                                   %q = OpConvertUToPtr %ptr_uchar %u
+//! %q = OpBitcast %ptr_uchar %v  (a uint2)      ->  %u = OpBitcast %ulong %v
+//!                                                   %q = OpConvertUToPtr %ptr_uchar %u
 //! ```
+//!
+//! (The last for attention.slang, which makes pointers from uint2 words so
+//! that it needs no shaderInt64 elsewhere: #164.)
 //!
 //! adding the Int64 capability. The push constants' layout is unchanged (a
 //! uint64 and a pointer are both 8 bytes), and so are the addresses: only
@@ -198,6 +203,12 @@ pub fn integer_pointers(words: &mut Vec<u32>) -> Rewritten {
     // Pointers into push constants at a target: OpTypePointer PushConstant T.
     let push_ptrs: HashSet<u32> =
         pointers.iter().filter(|(_, &(c, p))| c == PUSH_CONSTANT && targets.contains(&p)).map(|(&id, _)| id).collect();
+    // Whether type t is a vector of two 32-bit integers.
+    let words2 = |t: u32| {
+        insts.iter().any(|w| {
+            w[0] & 0xffff == OP_TYPE_VECTOR && w.len() == 4 && w[1] == t && w[3] == 2 && ints.get(&w[2]).is_some_and(|&(b, _)| b == 32)
+        })
+    };
     let casts: HashSet<usize> = (0..insts.len())
         .filter(|&k| {
             let w = &insts[k];
@@ -207,7 +218,13 @@ pub fn integer_pointers(words: &mut Vec<u32>) -> Rewritten {
                 && type_of.get(&w[3]).is_some_and(|&t| psb_ptr(t) && (small_ptr(t) || small_ptr(w[1])))
         })
         .collect();
-    if targets.is_empty() && casts.is_empty() {
+    let from_words: HashSet<usize> = (0..insts.len())
+        .filter(|&k| {
+            let w = &insts[k];
+            w[0] & 0xffff == OP_BITCAST && w.len() == 4 && small_ptr(w[1]) && type_of.get(&w[3]).is_some_and(|&t| words2(t))
+        })
+        .collect();
+    if targets.is_empty() && casts.is_empty() && from_words.is_empty() {
         return result;
     }
 
@@ -293,6 +310,11 @@ pub fn integer_pointers(words: &mut Vec<u32>) -> Rewritten {
             out.push(inst(OP_CONVERT_PTR_TO_U, &[ulong, u, w[3]]));
             out.push(inst(OP_CONVERT_U_TO_PTR, &[w[1], w[2], u]));
             result.casts += 1;
+        } else if from_words.contains(&k) {
+            let u = fresh();
+            out.push(inst(OP_BITCAST, &[ulong, u, w[3]]));
+            out.push(inst(OP_CONVERT_U_TO_PTR, &[w[1], w[2], u]));
+            result.casts += 1;
         } else {
             out.push(w);
         }
@@ -333,6 +355,10 @@ mod tests {
             let r = integer_pointers(&mut words);
             assert_eq!(r.unresolved, 0, "{name}: uses not handled");
             assert!(r.members == 0 || r.loads > 0, "{name}: {r:?}"); // (an unused operand is not loaded)
+            if name.starts_with("attention_f16") || name.starts_with("attention_bf16") {
+                // (grad_q, grad_k and grad_v, made from uint2 words)
+                assert!(r.casts >= 3, "{name}: {r:?}");
+            }
             members += r.members;
             casts += r.casts;
             assert_eq!(integer_pointers(&mut words), Rewritten::default(), "{name}: left to rewrite");
