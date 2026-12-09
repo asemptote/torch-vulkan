@@ -129,6 +129,8 @@ def test_wide_kernels():
     # copies, indexing, reductions, sorting and products, in a fresh process)
     if os.environ.get("TORCH_VK_WIDE_ADDRESSES"):
         pytest.skip("TORCH_VK_WIDE_ADDRESSES is set: every test takes those kernels already")
+    if not tv._native.capabilities() & 256:
+        pytest.skip("no shaderInt64: the 64-bit address kernels are refused (test_wide_kernels_need_int64)")
     here = os.path.dirname(__file__)
     files = [os.path.join(here, f) for f in ("test_core.py", "test_indexing.py", "test_sorting.py")]
     sel = "not test_wide and not past_4_gib and not subprocess and not environment"

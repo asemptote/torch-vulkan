@@ -4,12 +4,13 @@ import contextlib
 import itertools
 import math
 import os
+import sys
 
 import pytest
 import torch
 
 import torch_vulkan as tv
-from _util import ALL, COMPLEX, FLOATS, NUMERIC, WIDE, check, make, make_complex, on_gpu
+from _util import ALL, COMPLEX, FLOATS, MAX_NUMEL, NUMERIC, WIDE, check, make, make_complex, on_gpu
 
 
 def test_version():
@@ -202,6 +203,7 @@ print("ok")
 """
 
 
+@pytest.mark.skipif(sys.maxsize < 2**32, reason="32-bit hosts have no unmapped memory (memory.rs, UNMAPPED_BASE)")
 @pytest.mark.parametrize("env", [{}, {"TORCH_VK_DISABLE": "int8"}])
 def test_unmapped_memory(env):
     # TORCH_VK_UNMAPPED=1 puts every tensor in device memory the host does
@@ -221,8 +223,9 @@ def test_unmapped_memory(env):
 
 def test_allocation_past_the_device_says_so():
     # a request no buffer or heap can take names its size and the limit
+    # (at most size_t's range: on a 32-bit host torch refuses more itself)
     with pytest.raises(RuntimeError, match=r"maxBufferSize|out of device memory allocating"):
-        torch.empty(2**62, dtype=torch.uint8, device="vk")
+        torch.empty(min(2**62, MAX_NUMEL), dtype=torch.uint8, device="vk")
     x = torch.ones(3, device="vk")  # (and nothing is left broken)
     assert x.sum().item() == 3
 

@@ -154,6 +154,7 @@ enum Feature : uint32_t {
   kFeatureCoopMatBf16 = 32,  // bfloat16 cooperative matrices (shaders/gemmcm.slang)
   kFeatureShared32K = 64,    // >= 32 KiB of shared memory per workgroup (shaders/fft_reg.slang)
   kFeatureIntegrated = 128,  // an integrated GPU (shares the CPU's memory)
+  kFeatureInt64 = 256,       // shaderInt64 (64-bit address arithmetic, integer pointers: M56, M58)
 };
 
 inline bool has_feature(Feature f) {
