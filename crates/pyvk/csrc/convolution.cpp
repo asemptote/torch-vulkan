@@ -658,6 +658,62 @@ at::Tensor conv_transpose_phases(const at::Tensor& x, const at::Tensor& w, const
   return z.contiguous();
 }
 
+at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+                                  at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef output_padding,
+                                  at::IntArrayRef dilation, int64_t groups);
+
+// Transposed convolution whose strided dims all have one tap (K = 1, e.g.
+// the gradient of a strided 1 x 1 convolution, ResNet's downsampling): input
+// i reaches output i s - p alone, so the result is a stride-1 transposed
+// convolution (1 x 1 along those dims) scattered into every s-th output,
+// the rest bias (or zero). The zero-inserted input did s^dims times the
+// work (M83). Undefined where it does not apply.
+at::Tensor conv_transpose_single_taps(const at::Tensor& x, const at::Tensor& w,
+                                      const std::optional<at::Tensor>& bias, at::IntArrayRef stride,
+                                      at::IntArrayRef padding, at::IntArrayRef output_padding,
+                                      at::IntArrayRef dilation, int64_t groups) {
+  int64_t s = x.dim() - 2, N = x.size(0), Co = w.size(1) * groups;
+  bool strided = false;
+  std::vector<int64_t> outlen(s), st1(s, 1), pad1(s), opad1(s);
+  for (int64_t d = 0; d < s; ++d) {
+    int64_t K = w.size(2 + d), S = x.size(2 + d);
+    outlen[d] = (S - 1) * stride[d] - 2 * padding[d] + dilation[d] * (K - 1) + output_padding[d] + 1;
+    if (S == 0 || outlen[d] <= 0) return {};
+    if (stride[d] > 1) {
+      if (K != 1) return {};
+      strided = true;
+    } else {
+      pad1[d] = padding[d];
+      opad1[d] = output_padding[d];
+    }
+  }
+  if (!strided || N == 0 || Co == 0) return {};
+  // (along strided dims: length S, padding 0)
+  at::Tensor y = conv_transpose_forward(x, w, bias, st1, pad1, opad1, dilation, groups);
+  std::vector<int64_t> shape = {N, Co};
+  shape.insert(shape.end(), outlen.begin(), outlen.end());
+  at::Tensor out;
+  if (bias.has_value() && bias->defined()) {
+    std::vector<int64_t> bshape(s + 2, 1);
+    bshape[1] = Co;
+    out = bias->view(bshape).expand(shape).contiguous();
+  } else {
+    out = at::zeros(shape, y.options());
+  }
+  at::Tensor view = out, src = y;
+  for (int64_t d = 0; d < s; ++d) {
+    if (stride[d] == 1) continue;
+    // inputs i with 0 <= i s - p < outlen
+    int64_t sd = stride[d], p = padding[d];
+    int64_t lo = ceil_div(p, sd), hi = std::min<int64_t>(x.size(2 + d), (outlen[d] - 1 + p) / sd + 1);
+    if (hi <= lo) return out;
+    view = view.slice(2 + d, lo * sd - p, (hi - 1) * sd - p + 1, sd);
+    src = src.narrow(2 + d, lo, hi - lo);
+  }
+  view.copy_(src);
+  return out;
+}
+
 // Transposed convolution: x [N, Ci, *S], w [Ci, Co/G, *K].
 at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                                   at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef output_padding,
@@ -666,6 +722,10 @@ at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, cons
     return y;
   }
   int64_t s = x.dim() - 2, N = x.size(0), Ci = x.size(1), Cog = w.size(1), Co = Cog * groups;
+  if (at::Tensor y = conv_transpose_single_taps(x, w, bias, stride, padding, output_padding, dilation, groups);
+      y.defined()) {
+    return y;
+  }
   // Insert stride - 1 zeros between input elements.
   std::vector<int64_t> dil_shape = {N, Ci};
   for (int64_t d = 0; d < s; ++d) {
