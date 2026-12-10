@@ -5,7 +5,16 @@
 // [1, N C, HxW], slice o an (n, c)). OP:
 //   NORMGRAD_STATS:    one workgroup per slice o: sum_g[o] = sum of g,
 //                      sum_gx[o] = sum of g (x - center[o]) (center 0
-//                      without HAS_CENTER)
+//                      without HAS_CENTER). FINISH (batch norm's training
+//                      backward, center the batch mean): the workgroup goes
+//                      on to the channel's coefficients, from invstd[o],
+//                      the optional weight and norm = 1 / (K L):
+//                        a[o] = invstd w, b[o] = (sum_gx norm) invstd^2,
+//                        c[o] = sum_g norm, sum_gx[o] = sum_gx invstd
+//                      (grad_weight; grad_bias is sum_g), each rounded as
+//                      the separate launches rounded it. W16: weight is a
+//                      16-bit tensor and grad_weight and grad_bias are also
+//                      written in 16 bits, to out and gb16
 //   NORMGRAD_APPLY_BN: gx = ((g - (x - center[o]) b[o]) - c[o]) a[o]
 //                      (PyTorch's batch norm backward; TRAIN = 0: g a[o])
 //   NORMGRAD_APPLY_GN: gx = a[o] g + b[o] x + c[o] (group norm's)
@@ -47,6 +56,12 @@ struct Params
     uint slices;   // 76  O
     uint inner;    // 80  L
     uint ngroups;  // 84
+    T* invstd;     // 88  [O] (FINISH)
+    T* weight;     // 96  [O] (FINISH, HAS_W; X with W16)
+    T* gb16;       // 104 [O] (FINISH, W16: X)
+    uint2 norm;    // 112 (FINISH) T's bits (float: the low word)
+    uint flags;    // 120 (FINISH) HAS_W 1, W16 2
+    uint pad;      // 124
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -54,6 +69,16 @@ struct Params
 [vk::constant_id(0)] const int OP = NORMGRAD_STATS;
 [vk::constant_id(1)] const int HAS_CENTER = 0;
 [vk::constant_id(2)] const int TRAIN = 1;
+[vk::constant_id(3)] const int FINISH = 0;
+
+T scalar(uint2 w)
+{
+#if defined(T_f64)
+    return asdouble(w.x, w.y);
+#else
+    return asfloat(w.x);
+#endif
+}
 
 static const uint G = 256;
 groupshared T shared_[G];
@@ -124,7 +149,36 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             }
             sg = reduce_sum(sg, tid);
             sgx = reduce_sum(sgx, tid);
-            if (tid == 0)
+            if (tid == 0 && FINISH != 0)
+            {
+                uint f = p.flags;
+                T inv = p.invstd[o];
+                T nrm = scalar(p.norm);
+                T scale = inv;
+                if ((f & 1u) != 0)  // (no weight: its pointer is 0, never read)
+                {
+                    T w;
+                    if ((f & 2u) != 0)
+                        w = T(LOAD(((X*)p.weight)[o]));
+                    else
+                        w = p.weight[o];
+                    scale = inv * w;
+                }
+                p.a[o] = scale;
+                T dn = sgx * nrm;
+                T i2 = inv * inv;
+                p.b[o] = dn * i2;
+                p.c[o] = sg * nrm;
+                T gw = sgx * inv;
+                p.sum_g[o] = sg;
+                p.sum_gx[o] = gw;
+                if ((f & 2u) != 0)
+                {
+                    p.out[o] = STORE(gw);
+                    ((X*)p.gb16)[o] = STORE(sg);
+                }
+            }
+            else if (tid == 0)
             {
                 p.sum_g[o] = sg;
                 p.sum_gx[o] = sgx;
