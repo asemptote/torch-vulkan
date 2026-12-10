@@ -11,6 +11,9 @@ import torch_vulkan as tv
 from _util import ALL, COMPLEX, FLOATS, NUMERIC, WIDE, check, make, make_complex, on_gpu
 
 
+_HALF16 = {torch.float16: 4, torch.bfloat16: 2}  # (capability bits: 4 float16, 2 int16 storage)
+
+
 def red_tol(dtype, n=1000):
     """float32 sums are compared with a tolerance that grows with the length."""
     # Both the GPU and the CPU round; their difference grows like sqrt(n).
@@ -133,6 +136,31 @@ def test_cumsum(dtype, shape, dim):
     check(got, want, **red_tol(dtype, x.size(dim)))
 
 
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape,dim", [((5000,), 0), ((3, 2500), 1), ((70, 6), 0), ((4, 3, 1100), 1)])
+def test_16bit_cumsum_and_cumprod_read_their_input_as_it_is(dtype, shape, dim):
+    # cumsum and cumprod read float16 and bfloat16 as they are (scan.slang's
+    # 16-bit variants, #161), accumulating in float32: the bits of the
+    # widening route they replace, in fewer launches.
+    x = make(shape, torch.float32).to(dtype)
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip(f"no {dtype} storage")
+    v = x.to("vk")
+    p = (1 + x.float() / 64).to(dtype).to("vk")  # products that stay finite
+    with on_gpu():
+        before = tv._native.dispatch_count()
+        s = v.cumsum(dim)
+        launches = tv._native.dispatch_count() - before
+        c = p.cumprod(dim)
+        ws = v.float().cumsum(dim).to(dtype)
+        wc = p.float().cumprod(dim).to(dtype)
+    assert s.dtype == dtype and c.dtype == dtype
+    assert torch.equal(s.cpu(), ws.cpu()) and torch.equal(c.cpu(), wc.cpu())
+    check(s, x.cumsum(dim), **red_tol(dtype, x.size(dim)))
+    if x.size(dim) <= 1024:  # one chunk: the scan and the copy into out
+        assert launches <= 2
+
 @pytest.mark.float64
 def test_cumprod():
     x = 1 + 0.001 * make((4, 3000), torch.float64)
@@ -181,6 +209,8 @@ def test_16bit_max_and_argmax_read_their_input_as_it_is(dtype, shape, dim):
     # max/min/argmax/argmin along a dimension read float16 and bfloat16 in
     # one argreduce launch (its 16-bit variants), with no widening copy first,
     # and agree with the CPU on ties, NaN and infinities.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip(f"no {dtype} storage")
     x = make(shape, torch.float32).mul(3).round().to(dtype)
     flat = x.view(-1)
     flat[::37] = float("nan")
