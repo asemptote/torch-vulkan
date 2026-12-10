@@ -1,4 +1,4 @@
-# A speed-regression check (M70)
+# A speed-regression check (M71)
 
 Issue #46: nothing failed when a kernel got slower. The benchmark scripts
 record timings but compare them with nothing.
