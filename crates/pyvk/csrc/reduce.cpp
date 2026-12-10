@@ -312,10 +312,10 @@ std::pair<at::Tensor, at::Tensor> run_argreduce(const at::Tensor& self, const Pl
   }
 }
 
-// float16 / bfloat16 inputs widened to float32 on the GPU, for the kernels
-// without 16-bit variants (scan.slang). reduce.slang and argreduce.slang
-// read them as they are (reduce_label), accumulating in float32 as the CPU
-// does.
+// float16 / bfloat16 inputs widened to float32 on the GPU, for vector norms
+// of orders other than 1, 2 and +-inf, which compute |x|^p element-wise.
+// reduce.slang, argreduce.slang and scan.slang read 16-bit inputs as they
+// are (reduce_label), accumulating in float32 as the CPU does.
 at::Tensor widen_half(const at::Tensor& t) {
   at::ScalarType st = t.scalar_type();
   if (!is_vk(t) || (st != at::kHalf && st != at::kBFloat16) || storage_label(st) == nullptr) {
@@ -826,7 +826,7 @@ void run_scan(const at::Tensor& in, const Dims& rowdims, int64_t rows, int64_t n
     p.osz[i] = rowdims.size[i];
     p.ost[i] = rowdims.stride[i];
   }
-  dispatch(std::string("scan_") + dtype_label(in.scalar_type()), {op, 0}, p, groups);
+  dispatch(std::string("scan_") + reduce_label(in.scalar_type()), {op, 0}, p, groups);  // (16-bit: read as it is)
   if (nchunks == 1) {
     return;
   }
@@ -850,9 +850,11 @@ at::Tensor& cumulative_out(const at::Tensor& self, int64_t dim, std::optional<at
     out.copy_(r);
     return out;
   }
-  if (at::isReducedFloatingType(input.scalar_type()) && is_vk(input) && is_vk(out) &&
-      out.scalar_type() == input.scalar_type()) {
-    // (16-bit floats: accumulated in float32, each result rounded once, as the CPU)
+  if (at::isReducedFloatingType(input.scalar_type()) && storage_label(input.scalar_type()) == nullptr &&
+      is_vk(input) && is_vk(out) && out.scalar_type() == input.scalar_type()) {
+    // (16-bit floats without 16-bit storage: widened first. With it,
+    // scan.slang reads them as they are, below. Either way accumulated in
+    // float32, each result rounded once, as the CPU)
     at::Tensor wide = input.to(at::kFloat);
     at::Tensor r = Op == 0 ? at::cumsum(wide, dim) : at::cumprod(wide, dim);
     at::native::resize_output(out, input.sizes());
@@ -865,8 +867,9 @@ at::Tensor& cumulative_out(const at::Tensor& self, int64_t dim, std::optional<at
     out.copy_(input);
     return out;
   }
-  // (scan.slang has no 16-bit variants: reducible() accepts 16-bit floats for reduce.slang's)
-  if (!reducible(input) || at::isReducedFloatingType(input.scalar_type()) || !is_vk(out) || input.dim() == 0) {
+  // (16-bit floats: scan.slang's f16 and bf16, which accumulate in float32
+  // into `flat`; the copy into out rounds each result once)
+  if (!reducible(input) || reduce_label(input.scalar_type()) == nullptr || !is_vk(out) || input.dim() == 0) {
     on_cpu(name, "out", self, dim, dtype, out);
     return out;
   }
