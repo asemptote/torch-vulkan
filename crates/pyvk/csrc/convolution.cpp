@@ -394,7 +394,7 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     return y;
   }
   bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
-  if (half && !(coop_matmul16(x.scalar_type()) && (groups == 1 || N == 1))) {
+  if (half && !coop_matmul16(x.scalar_type())) {
     // (16-bit storage the direct kernel does not take: in float32, rounded
     // once; where 16-bit products run on cooperative matrices, the columns
     // below stay 16-bit and the product accumulates in float32, #134)
@@ -407,7 +407,7 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
   // Columns past the kernels' 32-bit offsets (docs/log/M56): the batch in
   // pieces whose columns stay within them (one sample's that do not: the
   // copy into the columns refuses them).
-  int64_t per_sample = C * Kp * ((L + 3) / 4 * 4);
+  int64_t per_sample = C * Kp * (half ? (L + 7) / 8 * 8 : (L + 3) / 4 * 4);
   if (N > 1 && N * per_sample >= kKernelOffsets) {
     int64_t step = std::max<int64_t>(1, (kKernelOffsets - 1) / per_sample);
     at::Tensor y = at::empty(out_shape, x.options());
@@ -453,16 +453,33 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     }
     return y.view(out_shape);
   }
-  at::Tensor cols = im2col_view(xp, k, stride, dilation, out);       // [N, L, C*K] (c-major, then k)
-  cols = cols.view({N, L, groups, Cg * Kp}).permute({2, 0, 1, 3});   // [G, N, L, Cg*K]
-  cols = cols.reshape({groups, N * L, Cg * Kp});
-  at::Tensor wg = w.reshape({groups, Cog, Cg * Kp}).transpose(1, 2);  // [G, Cg*K, Cog]
-  at::Tensor y = at::bmm(cols, wg);                                   // [G, N*L, Cog]
-  y = y.view({groups, N, L, Cog}).permute({1, 0, 3, 2}).reshape({N, Co, L});
-  if (bias.has_value() && bias->defined()) {
-    y = y + bias->view({1, Co, 1});
+  // Grouped with a batch (#161): the rows layout with the batch among the
+  // positions, out[g] [Cog, N L] = W_g [Cog, Cg*K] @ cols[g] [Cg*K, N L],
+  // and the bias as the product's beta (one rounding: so 16-bit products
+  // can run on cooperative matrices); then [G, Cog, N, L] to
+  // [N, G Cog, L]. On the L40S 1.2-1.8 times as fast in float32 as
+  // the columns layout ([G, N L, Cg*K] @ [G, Cg*K, Cog], bias added after)
+  // it replaces (M74).
+  int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
+  std::vector<int64_t> sizes = {C}, strides = {xp.stride(1)};
+  for (int64_t d = 0; d < s; ++d) {
+    sizes.push_back(k[d]);
+    strides.push_back(xp.stride(2 + d) * dilation[d]);
   }
-  return y.reshape(out_shape);
+  sizes.push_back(N);
+  strides.push_back(xp.stride(0));
+  for (int64_t d = 0; d < s; ++d) {
+    sizes.push_back(out[d]);
+    strides.push_back(xp.stride(2 + d) * stride[d]);
+  }
+  at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
+  rows.narrow(1, 0, NL).view(sizes).copy_(xp.as_strided(sizes, strides, xp.storage_offset()));
+  at::Tensor wg = w.reshape({groups, Cog, Cg * Kp});
+  at::Tensor cg = rows.view({groups, Cg * Kp, NL8}).narrow(2, 0, NL);
+  at::Tensor y = bias.has_value() && bias->defined()
+                     ? at::baddbmm(bias->view({groups, Cog, 1}).expand({groups, Cog, NL}), wg, cg)
+                     : at::bmm(wg, cg);
+  return y.view({groups, Cog, N, L}).permute({2, 0, 1, 3}).reshape(out_shape);
 }
 
 // Transposed convolution with a stride, by phases (sub-pixel convolution):

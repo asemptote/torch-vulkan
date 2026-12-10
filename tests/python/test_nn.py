@@ -225,7 +225,7 @@ def test_conv_depthwise_layouts_and_nonfinite():
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True)])
+@pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True), (4, 3, True), (8, 2, False)])
 def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
     # Where 16-bit products run on cooperative matrices (#134), a 16-bit
     # convolution's columns stay 16-bit and the product accumulates in
