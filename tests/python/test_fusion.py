@@ -35,27 +35,31 @@ def new_gelu(x):  # (GPT-2's, as Hugging Face writes it: seven element-wise ops)
     return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
 
-def _close(a, b, dtype):
-    if dtype == torch.float32:
-        torch.testing.assert_close(a, b)
-    else:  # (fused 16-bit ops keep float32 between them: not rounded per op)
-        torch.testing.assert_close(a.float(), b.float(), atol=2e-2, rtol=2e-2)
-
-
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 def test_gelu_forward_and_backward(made, dtype):
+    if dtype != torch.float32 and not torch_vulkan._native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[dtype]:
+        pytest.skip("no 16-bit storage on this device")
+    torch.manual_seed(0)
     x = torch.randn(4, 33, 96, device="vk", dtype=dtype)
-    f = torch.compile(new_gelu, backend="vk")
-    _close(f(x), new_gelu(x), dtype)
-    assert made == [1]
-
-    xc = x.clone().requires_grad_(True)
-    xe = x.clone().requires_grad_(True)
     g = torch.randn_like(x)
-    f(xc).backward(g)
-    new_gelu(xe).backward(g)
-    _close(xc.grad, xe.grad, dtype)
-    assert made[1:] == [1, 1]  # (one kernel forward, one backward)
+    f = torch.compile(new_gelu, backend="vk")
+    xc = x.clone().requires_grad_(True)
+    y = f(xc)
+    y.backward(g)
+    assert made == [1, 1]  # (one kernel forward, one backward)
+    # (16-bit runs keep float32 between their ops, rounding once: so against
+    # the float32 computation, rounded, rather than eager 16-bit ops)
+    x32 = x.float().requires_grad_(True)
+    y32 = new_gelu(x32)
+    y32.backward(g.float())
+    tol = {} if dtype == torch.float32 else {"atol": 1e-2, "rtol": 1e-2}
+    torch.testing.assert_close(y.float(), y32.detach().to(dtype).float(), **tol)
+    # (the backward also reads values the forward saved in 16 bits)
+    tol = {} if dtype == torch.float32 else {"atol": 4e-2, "rtol": 2e-2}
+    torch.testing.assert_close(xc.grad.float(), x32.grad.to(dtype).float(), **tol)
+    with torch.no_grad():
+        torch.testing.assert_close(f(x).float(), y.detach().float())  # (inference: one more kernel)
+    assert made[2:] == [1]
 
 
 def test_float32_close_to_eager(made):
@@ -172,3 +176,28 @@ def test_kernel_takes_every_op_the_pass_makes():
             if r is not None and r[1] is not None:
                 made.add(r[1])
     assert made and made <= cases, made - cases
+
+
+def test_on_the_second_device():
+    # (one program run on vk:0 and vk:1: uploaded to each, docs/log/M150)
+    from test_devices import run_two
+
+    run_two("""
+        import math, torch, torch_vulkan
+
+        def new_gelu(x):
+            return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+        f = torch.compile(new_gelu, backend="vk")
+        a = torch.randn(64, 48)
+        for dev in ["vk:1", "vk:0", "vk:1"]:
+            x = a.to(dev).requires_grad_(True)
+            y = f(x)
+            assert y.device == torch.device(dev)
+            y.sum().backward()
+            torch.testing.assert_close(y.detach().cpu(), new_gelu(a))
+            xe = a.clone().requires_grad_(True)
+            new_gelu(xe).sum().backward()
+            torch.testing.assert_close(x.grad.cpu(), xe.grad)
+        print("ok")
+    """)
