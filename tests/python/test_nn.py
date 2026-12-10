@@ -238,7 +238,7 @@ def few_outputs_case(dims, cin, cout, k, stride, pad, dil, groups, n):
 FEW_OUTPUTS_CASES = [
     # dims, in_ch, out_ch, kernel, stride, padding, dilation, groups, batch
     (2, 64, 3, 7, 1, 3, 1, 1, 2), (2, 9, 1, 3, 2, 1, 1, 1, 3), (2, 8, 4, (4, 3), (2, 1), (1, 2), (1, 2), 1, 1),
-    (1, 6, 2, 5, 1, 4, 2, 2, 2), (3, 4, 3, 3, 1, 1, 1, 1, 1), (2, 12, 8, 3, 1, 0, 1, 4, 2),
+    (1, 6, 2, 5, 1, 4, 2, 2, 2), (3, 4, 3, 3, 2, 1, 1, 1, 1), (2, 12, 8, 3, 1, 0, 1, 4, 2),
 ]
 
 
@@ -246,8 +246,9 @@ FEW_OUTPUTS_CASES = [
 def test_conv_few_outputs(dims, cin, cout, k, stride, pad, dil, groups, n):
     # up to 4 output channels per group (16 on NVIDIA and AMD GPUs): summed
     # directly by shaders/dwconv.slang (one launch, no im2col columns: M75),
-    # forward and backward (sizes too small for conv4s, which takes stride-1
-    # convolutions first on Intel and Arm GPUs)
+    # forward and backward. The stride-1 cases are too small for conv4s,
+    # which takes stride-1 convolutions first where it runs (Intel, Arm,
+    # lavapipe): with N * columns under 2048 (convolution.cpp).
     fn, x, w, b = few_outputs_case(dims, cin, cout, k, stride, pad, dil, groups, n)
     compare_with_cpu(fn, x, w, b)
     compare_with_cpu(lambda x, w: fn(x, w, None), x, w)
