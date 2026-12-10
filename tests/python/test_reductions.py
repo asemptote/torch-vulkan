@@ -221,7 +221,7 @@ def test_16bit_max_and_argmax_read_their_input_as_it_is(dtype, shape, dim):
         with on_gpu():
             before = tv._native.dispatch_count()
             mv, mi = v.max(d)
-            assert tv._native.dispatch_count() - before <= 2  # (var: its mean, then the sum)
+            launches = tv._native.dispatch_count() - before
             nv, ni = v.min(d, keepdim=True)
             am, an = v.argmax(d), v.argmin(d)
         wmv, wmi = t.max(d)
@@ -232,7 +232,7 @@ def test_16bit_max_and_argmax_read_their_input_as_it_is(dtype, shape, dim):
         assert torch.equal(mi.cpu(), wmi) and torch.equal(ni.cpu(), wni)
         assert torch.equal(am.cpu(), t.argmax(d)) and torch.equal(an.cpu(), t.argmin(d))
         if t is x:
-            assert launches <= 3  # argreduce and the two stores; widening was a fourth
+            assert launches == 1  # one argreduce, writing both outputs (M73); widening and the stores made four
 
 
 def test_reductions_write_their_result_in_place():
