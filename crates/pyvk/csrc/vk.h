@@ -317,10 +317,10 @@ struct Gemv4 {
   const at::Tensor* scales = nullptr;
   int64_t group = 0;
 };
-// Whether products with one to eight vectors and W of dtype t use it
-// (TORCH_VK_GEMV; by default on every GPU, except for float32 W on NVIDIA
-// and AMD GPUs).
-bool use_gemv4(at::ScalarType t);
+// Whether products with `ncol` (one to eight) vectors and W of dtype t use it
+// (TORCH_VK_GEMV; by default on every GPU, except for one float32 vector on
+// NVIDIA and AMD GPUs).
+bool use_gemv4(at::ScalarType t, int64_t ncol = 1);
 // Whether float16 (bfloat16) matrix products run in that dtype on the
 // device's cooperative matrices (shaders/gemmcm.slang), accumulating in
 // float32. linalg.cpp.
