@@ -56,12 +56,12 @@ bool sortable(const at::Tensor& t) {
 }
 
 // Rows at least this long sort by radix_sort_rows, shorter ones by the
-// bitonic network (one dispatch for rows of up to 1024). TORCH_VK_RADIX_MIN=n
-// sets it (docs/log/M130).
+// bitonic network, faster for them (one dispatch for rows of up to 1024;
+// docs/log/M130). TORCH_VK_RADIX_MIN=n sets it.
 int64_t radix_min_length() {
   static const int64_t n = [] {
     const char* env = std::getenv("TORCH_VK_RADIX_MIN");
-    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(2049);
+    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(32768);
   }();
   return n;
 }
@@ -118,9 +118,11 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending) {
   for (int64_t bits = 0; (int64_t(1) << bits) < rows; bits += 8) {
     shifts.push_back(64 + static_cast<uint32_t>(bits));
   }
-  // Tiles of 4096 entries where shared memory allows (24 KiB), else 2048
-  // (and with TORCH_VK_RADIX_SMALL_TILES set, to test them).
-  static const bool big = has_feature(kFeatureShared32K) && std::getenv("TORCH_VK_RADIX_SMALL_TILES") == nullptr;
+  // Tiles of 4096 entries where shared memory allows (24 KiB), but 2048 on
+  // Intel GPUs, measured faster there (M130); TORCH_VK_RADIX_SMALL_TILES set:
+  // 2048 everywhere, to test them.
+  static const bool big = has_feature(kFeatureShared32K) && vkt_vendor_id() != 0x8086 &&
+                          std::getenv("TORCH_VK_RADIX_SMALL_TILES") == nullptr;
   int64_t tile = big ? 4096 : 2048;
   int64_t tiles = (total + tile - 1) / tile;
   at::Tensor counts = at::empty({256 * tiles}, opts.dtype(at::kInt));
