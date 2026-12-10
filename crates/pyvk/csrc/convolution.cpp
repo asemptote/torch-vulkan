@@ -925,6 +925,20 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     }
     return gw;
   }
+  bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
+  if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1)) {
+    // gw^T [C K, Co] = rows [C K, N L] @ g^T [N L, Co]: conv_forward's rows
+    // by shaders/im2col.slang (contiguous writes) and a transposing copy of
+    // g, which is C K / Co times smaller than the columns [N L, C K] the
+    // product below needs (M91). (Not for 1 x 1 kernels, or float32 at
+    // stride 1, where the product in this order was slower on the L40S.)
+    int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
+    at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
+    if (im2col_rows(x, rows, NL8, k, stride, pad, dilation, out)) {
+      at::Tensor gt = g.reshape({N, Co, L}).permute({0, 2, 1}).reshape({NL, Co});
+      return at::mm(rows.narrow(1, 0, NL), gt).t().reshape(wsize);
+    }
+  }
   at::Tensor cols = im2col_view(pad_spatial(x, pad), k, stride, dilation, out);      // [N, L, C*K]
   cols = cols.reshape({N * L, groups, Cg * Kp}).permute({1, 0, 2});                  // [G, N*L, Cg*K]
   at::Tensor gg = g.reshape({N, groups, Cog, L}).permute({1, 2, 0, 3}).reshape({groups, Cog, N * L});
