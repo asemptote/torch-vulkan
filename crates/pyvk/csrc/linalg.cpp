@@ -599,13 +599,13 @@ int64_t long_k_pieces_sg(int64_t groups) {
 // The pieces k is split into (TORCH_VK_SPLIT_K, else `wanted`), at most one
 // per 256 values of k, and the k of each (kc, a multiple of 256; the last
 // piece may be shorter): 1 for no split.
-int64_t split_pieces(int64_t wanted, int64_t k, int64_t& kc) {
+int64_t split_pieces(int64_t wanted, int64_t k, int64_t& kc, int64_t align = 256) {
   int64_t s = forced_splits() > 0 ? forced_splits() : wanted;
   s = std::min(s, ceil_div(k, 256));
   if (s <= 1) {
     return 1;
   }
-  kc = ceil_div(ceil_div(k, s), 256) * 256;
+  kc = ceil_div(ceil_div(k, s), align) * align;
   return ceil_div(k, kc);
 }
 
@@ -912,11 +912,12 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
       std::string kernel = std::string("gemmsg_") + dtype_label(c.scalar_type());
       std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, 0u};
       int64_t kc = 0;
+      static const int64_t xfill = env_int("TORCH_VK_SG_FILL", 1), xalign = env_int("TORCH_VK_SG_ALIGN", 256);
       int64_t sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
       int64_t splits = split_pieces(
-          long_k_splits(fill_splits(sg_groups, sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
+          long_k_splits(fill_splits(sg_groups, xfill * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
                         long_k_pieces_sg(sg_groups)),
-          k, kc);
+          k, kc, xalign);
       if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, c.scalar_type())) {
         return true;
       }

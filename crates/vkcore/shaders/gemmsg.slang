@@ -21,6 +21,15 @@
 // for 8, 16 and 32 lanes and picks the size it runs with. On the UHD 620 at
 // n = 2048: float32 about 2.2x gemm.slang, float64 about 1.35x.
 //
+// B stored along k (b_sk = 1, as W.t() in x @ W.t(): a Linear's forward)
+// is staged k-first instead (KM): consecutive threads read consecutive k
+// of one column, so a warp's loads are contiguous rather than b_sn apart.
+// Its block is then stored swizzled, row kk's column c at c ^ kk, which
+// keeps both the k-first stores and the compute loop's reads of a row free
+// of shared-memory bank conflicts (S <= 32 and CN a multiple of S). (Row-
+// major staging of that layout read one value per 32-byte sector: on an
+// AMD iGPU [8, 4096] x [4096, 4096] took 28 ms, 1.2 by rows; M120.)
+//
 // Split k (SPLIT = 1): workgroup z = batch * splits + s sums only k in
 // [s kc, (s + 1) kc) (p.kc, a multiple of 32) and stores its sums, unscaled,
 // to a workspace (p.c, with p.c's strides) that splitk.slang then adds up in
@@ -71,7 +80,7 @@ T param(slot64 bits)
 #endif
 groupshared T Bs[BS_MAX];
 
-void run<let S : int, let NR : int>(uint t, uint lane, uint2 grp, uint z)
+void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, uint z)
 {
     // split k: z = batch * splits + s sums k in [klo, khi)
     uint splits = SPLIT != 0 ? (p.k + p.kc - 1) / p.kc : 1u;
@@ -93,11 +102,11 @@ void run<let S : int, let NR : int>(uint t, uint lane, uint2 grp, uint z)
         // m and k), so the tail of k adds nothing.
         for (uint e = t; e < S * CN; e += WG)
         {
-            uint r = e / CN, cc = e % CN;
+            uint r = KM != 0 ? e % S : e / CN, cc = KM != 0 ? e / S : e % CN;
             T v = T(0);
             if (k0 + r < p.k && col0 + cc < p.n)
                 v = p.b[bbase + int(k0 + r) * p.b_sk + int(col0 + cc) * p.b_sn];
-            Bs[e] = v;
+            Bs[r * CN + (KM != 0 ? cc ^ r : cc)] = v;
         }
         uint ka = k0 + lane;
         T av[MR];
@@ -115,7 +124,7 @@ void run<let S : int, let NR : int>(uint t, uint lane, uint2 grp, uint z)
             T bv[NR];
             [ForceUnroll]
             for (int j = 0; j < NR; j++)
-                bv[j] = Bs[kk * CN + lane + j * S];
+                bv[j] = Bs[kk * CN + (KM != 0 ? (lane + j * S) ^ kk : lane + j * S)];
             [ForceUnroll]
             for (int i = 0; i < MR; i++)
             {
@@ -159,15 +168,32 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
 {
     uint S = WaveGetLaneCount(), lane = WaveGetLaneIndex();
     uint z = gid.z;
-    if (S == 8)
-        run<8, 4>(tid.x, lane, gid.xy, z);
-    else if (S == 16)
-        run<16, 4>(tid.x, lane, gid.xy, z);
+    if (p.b_sk == 1 && p.b_sn != 1)
+    {
+        if (S == 8)
+            run<8, 4, 1>(tid.x, lane, gid.xy, z);
+        else if (S == 16)
+            run<16, 4, 1>(tid.x, lane, gid.xy, z);
 #if defined(T_f64)
-    else
-        run<32, 2>(tid.x, lane, gid.xy, z);
+        else
+            run<32, 2, 1>(tid.x, lane, gid.xy, z);
 #else
-    else
-        run<32, 4>(tid.x, lane, gid.xy, z);
+        else
+            run<32, 4, 1>(tid.x, lane, gid.xy, z);
 #endif
+    }
+    else
+    {
+        if (S == 8)
+            run<8, 4, 0>(tid.x, lane, gid.xy, z);
+        else if (S == 16)
+            run<16, 4, 0>(tid.x, lane, gid.xy, z);
+#if defined(T_f64)
+        else
+            run<32, 2, 0>(tid.x, lane, gid.xy, z);
+#else
+        else
+            run<32, 4, 0>(tid.x, lane, gid.xy, z);
+#endif
+    }
 }
