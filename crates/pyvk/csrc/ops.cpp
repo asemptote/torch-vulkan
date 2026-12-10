@@ -732,7 +732,7 @@ bool act_param_gpu(uint32_t code, const at::Tensor& grad, const at::Tensor& x, a
   check_inplace_shape(out, shape, {&grad, &x});
   resize_elementwise_output(out, shape, like);
   const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
-  if (label16 != nullptr && grad.scalar_type() == dtype && x.scalar_type() == dtype && !std::getenv("TV_ACT_OLD")) {  // TEMP A/B
+  if (label16 != nullptr && grad.scalar_type() == dtype && x.scalar_type() == dtype) {
     // (16-bit throughout: binary.slang's 16-bit kernel, which computes as the
     // float32 one does, in one launch where widening took four, #161)
     launch_strided((std::string("binary_") + label16).c_str(), {code, 0}, out, &grad, &x, params);
