@@ -334,6 +334,12 @@ bool coop_matmul16(at::ScalarType t);
 // k, the small tile if its tiles fill the GPU, else null (for kernels with
 // gemmcm's tiles and no split k, such as convcm.slang). linalg.cpp.
 const char* coop_tile(int64_t m, int64_t n, int64_t k, int64_t& bm, int64_t& bn);
+// The last step of a split-k product (shaders/splitk.slang): c[b] [m, n]
+// (any strides) = alpha sum_s ws[b S + s] (+ beta cin[b]), ws [batch S, m, n]
+// of partial sums (float32 for 16-bit c), added in the order s = 0, 1, ...
+// and rounded once. linalg.cpp.
+void split_k_finish(const at::Tensor& ws, int64_t splits, const at::Tensor& c, const at::Tensor* cin = nullptr,
+                    double alpha = 1.0, double beta = 1.0);
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k], b [B, k, n], summed in
 // float32 and rounded once; false where it does not run. linalg.cpp.
 bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c);

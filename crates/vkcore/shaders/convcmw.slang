@@ -8,11 +8,16 @@
 //     in piece z of g[n, co, oh OW + ow] x[n, oh sh - ph + kh dh, ow sw - pw + kw dw, c]
 //   (x channels last, [N, H, W, C]; zero outside its H x W),
 // the product C = A B of gemmcm.slang over k = N OH OW, with A the output's
-// gradient g [N, Co, OH OW] read in place (OH OW a multiple of 8: each
-// 16-byte piece of 8 positions lies in one sample's row of g) and B
+// gradient g [N, Co, OH OW] read in place (AL: OH OW a multiple of 8, each
+// 16-byte piece of 8 positions in one sample's row of g, one aligned load;
+// otherwise 8 loads of one value, a piece crossing into the next sample's
+// row where a row ends) and B
 // [N OH OW, KH KW C] read from the input's windows in place instead of from
 // im2col columns: each piece of B is 8 channels of one input position under
 // one tap (C a multiple of 8), one aligned load or zeros in the padding.
+// BF (C not a multiple of 8, e.g. an image's 3 channels): x is channels
+// first ([N, C, H, W]) and each value of a piece is read on its own, under
+// its own tap, zeros past n = KH KW C (M112).
 // Workgroup z sums k in [z kc, (z + 1) kc) and stores its float32 sums to
 // the workspace ws [Z, Co, KH KW C]; the caller adds the pieces up in a fixed
 // order and rounds once.
@@ -51,6 +56,9 @@ struct Params
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
+
+[vk::constant_id(0)] const int AL = 1;  // OH OW a multiple of 8
+[vk::constant_id(1)] const int BF = 0;  // x channels first, B read one value at a time
 
 // gemmcm.slang's tiles
 #define LANES 32
@@ -93,7 +101,24 @@ uint4 load_a(uint gm, uint gj, uint khi)
     if (gm >= p.m || gj >= khi)
         return uint4(0u);
     uint nj = gj / p.L, l = gj - nj * p.L;
-    return loadAligned<16>((uint4*)(p.g + (int((nj * p.m + gm) * p.L + l))));
+    uint off = (nj * p.m + gm) * p.L + l;
+    if (AL != 0)
+        return loadAligned<16>((uint4*)(p.g + int(off)));
+    uint v[8];
+    [ForceUnroll]
+    for (uint i = 0; i < 8; i++)
+    {
+        v[i] = 0u;
+        if (gj + i < khi)
+            v[i] = uint(bit_cast<uint16_t>(p.g[off]));
+        off++;
+        if (++l == p.L)
+        {
+            l = 0;
+            off += (p.m - 1) * p.L;  // (the next sample's row of channel gm)
+        }
+    }
+    return uint4(v[0] | (v[1] << 16), v[2] | (v[3] << 16), v[4] | (v[5] << 16), v[6] | (v[7] << 16));
 }
 
 // The 8 values of B at position gj (row of k) from column gq (a multiple of
@@ -105,6 +130,30 @@ uint4 load_b(uint gj, uint gq, uint khi)
         return uint4(0u);
     uint nj = gj / p.L, l = gj - nj * p.L, oh = l / p.OW, ow = l - oh * p.OW;
     uint tap = gq / p.C, c = gq - tap * p.C, kh = tap / p.KW, kw = tap - kh * p.KW;
+    if (BF != 0)
+    {
+        uint h[8];
+        int plane = int(p.H * p.W), base = int(nj * p.C) * plane;
+        [ForceUnroll]
+        for (uint i = 0; i < 8; i++)
+        {
+            int ih = int(oh * p.sh + kh * p.dh) - p.ph, iw = int(ow * p.sw + kw * p.dw) - p.pw;
+            h[i] = 0u;
+            if (gq + i < p.n && ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W))
+                h[i] = uint(bit_cast<uint16_t>(p.x[base + int(c) * plane + ih * int(p.W) + iw]));
+            // (the next value's channel and tap)
+            if (++c == p.C)
+            {
+                c = 0;
+                if (++kw == p.KW)
+                {
+                    kw = 0;
+                    kh++;
+                }
+            }
+        }
+        return uint4(h[0] | (h[1] << 16), h[2] | (h[3] << 16), h[4] | (h[5] << 16), h[6] | (h[7] << 16));
+    }
     int ih = int(oh * p.sh + kh * p.dh) - p.ph, iw = int(ow * p.sw + kw * p.dw) - p.pw;
     if (ih < 0 || ih >= int(p.H) || iw < 0 || iw >= int(p.W))
         return uint4(0u);
