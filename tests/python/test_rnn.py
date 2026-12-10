@@ -8,10 +8,11 @@ import pytest
 import torch
 
 import torch_vulkan as tv
-from _util import on_gpu
+from _util import HAS_FLOAT64, on_gpu
 
 HAS16 = (tv._native.capabilities() & 12) == 12
 NO16 = pytest.mark.skipif(not HAS16, reason="no 16-bit storage")
+NO64 = pytest.mark.skipif(not HAS_FLOAT64, reason="this GPU has no float64 arithmetic")
 DTYPES = [torch.float32, torch.float64, pytest.param(torch.float16, marks=NO16), pytest.param(torch.bfloat16, marks=NO16)]
 
 
@@ -160,6 +161,7 @@ def test_lstm_cell_one_launch():
     assert tv._native.dispatch_count() - n == 1
 
 
+@NO64
 def test_mixed_dtypes_composed():
     # float32 gates with a float64 cx: not the kernel's case, composed instead
     b, h = 2, 3
@@ -339,6 +341,7 @@ def test_cells_16bit(dtype):
         torch.testing.assert_close(g3[0].float().cpu(), w3[0].cpu(), rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
 
 
+@NO64
 @pytest.mark.parametrize("kind", ["LSTM", "GRU"])
 @pytest.mark.parametrize("config", [
     dict(),
