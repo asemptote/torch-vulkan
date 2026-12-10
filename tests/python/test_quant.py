@@ -78,10 +78,94 @@ def test_dyn_quant_matmul_4bit_exact(m, k, n, bs, bias, dtype):
                                                       bs, k, n)
         got = torch._dyn_quant_matmul_4bit(x.to("vk"), packed_vk, bs, k, n)
         got_cpu_packed = torch._dyn_quant_matmul_4bit(x.to("vk"), packed.to("vk"), bs, k, n)
-    assert torch.equal(packed_vk.cpu(), packed)
     assert got.dtype == want.dtype
+    if packed.dtype == torch.uint8:
+        # The CPU packed in KleidiAI's layout and multiplies with KleidiAI's
+        # kernels (Arm with PyTorch built with KleidiAI, as 64-bit Termux's:
+        # #104): vk reads that layout, and its results are the reference
+        # kernels' (as with its own packing); KleidiAI's differ from them in
+        # rounding only.
+        assert torch.equal(got_cpu_packed.cpu(), got.cpu())
+        tol = 1e-5 * want.float().abs().max() + 1e-5 * want.float().abs()
+        if dtype == torch.bfloat16:
+            tol = tol + 2**-7 * want.float().abs()
+        assert ((got.cpu().float() - want.float()).abs() <= tol).all()
+        return
+    assert torch.equal(packed_vk.cpu(), packed)
     assert torch.equal(got.cpu(), want)
     assert torch.equal(got_cpu_packed.cpu(), want)
+
+
+def kleidi_pack(w, sc, bias, n, k, bl):
+    """KleidiAI's packing of 4-bit weights (f68e4fe, PyTorch 2.15's:
+    kai_rhs_pack_nxk_qsi4cxp_qs4cxs1s0 and kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0,
+    nr 8, kr 16, sr 2, zero point 8), ported from its C loops: what the CPU's
+    _dyn_quant_pack_4bit_weight returns on Arm with KleidiAI. (The per-row sums,
+    which _dyn_quant_matmul_4bit on vk does not read, are left zero.)"""
+    import struct
+    wb, rs, nr = w.reshape(-1).tolist(), k // 2, 8
+    bias = bias.tolist() if bias is not None else [0.0] * n
+    out = bytearray()
+    for r0 in range(0, -(-n // nr) * nr, nr):
+        if bl == k:
+            k32 = -(-k // 32) * 32
+            for di in range(nr * k32 // 2):
+                block, bb = divmod(di, 8)
+                sb, lane = divmod(block, nr)
+                k0 = bb + sb * 8 + ((bb + sb * 8) // 16) * 16
+                k1, n0 = k0 + 16, min(r0 + lane, n - 1)
+                byte0 = wb[n0 * rs + k0 // 2] if k0 < k else 0x88
+                byte1 = wb[n0 * rs + k1 // 2] if k1 < k else 0x88
+                lo, hi = (byte0 >> (k0 % 2 * 4)) & 15, (byte1 >> (k1 % 2 * 4)) & 15
+                out.append((lo | hi << 4) ^ 0x88)
+            out += bytes(4 * nr)
+            out += struct.pack("<8f", *[sc.reshape(-1)[min(r0 + i, n - 1)].item() * 0.0625 for i in range(nr)])
+        else:
+            raw = sc.view(torch.int16).reshape(n, k // bl).tolist()
+            for qb in range(k // bl):
+                k0i = qb * bl
+                for _ in range(0, bl // 2, 16):
+                    for _ in range(2):
+                        for lane in range(nr):
+                            n0 = min(r0 + lane, n - 1)
+                            k0, k1, src = k0i, k0i + 16, k0i // 2 + n0 * rs
+                            for _ in range(4):
+                                b0 = wb[src] if k0 < k else 136
+                                b1 = wb[src + 8] if k1 < k else 136
+                                b2 = b0 if k0 + 1 < k else 136
+                                b3 = b1 if k1 + 1 < k else 136
+                                q = (b0 & 15) | (b1 & 15) << 4 | (b2 >> 4 & 15) << 8 | (b3 >> 4 & 15) << 12
+                                out += struct.pack("<H", q ^ 0x8888)
+                                k0, k1, src = k0 + 2, k1 + 2, src + 1
+                        k0i += 8
+                    k0i += 16
+                out += b"".join(struct.pack("<H", raw[min(r0 + i, n - 1)][qb] & 0xFFFF) for i in range(nr))
+            out += bytes(4 * nr)
+        out += struct.pack("<8f", *[bias[min(r0 + i, n - 1)] for i in range(nr)])
+    return torch.frombuffer(out, dtype=torch.uint8).clone()
+
+
+@pytest.mark.parametrize("m,k,n,bs,bias", [(5, 96, 70, 96, True), (3, 100, 9, 100, False), (4, 256, 16, 64, True),
+                                           (9, 64, 33, 64, False), (2, 128, 8, 32, True)])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_dyn_quant_matmul_4bit_kleidi_layout(m, k, n, bs, bias, dtype):
+    # Weights packed by the CPU in KleidiAI's layout (uint8; Arm with
+    # KleidiAI, as 64-bit Termux's PyTorch: #104), here from a port of its
+    # packing: rearranged on the GPU into the reference layout, the results
+    # are the reference kernels' bit for bit
+    if dtype == torch.bfloat16 and bs != k:
+        pytest.skip("bfloat16 inputs are channelwise only (the CPU's check)")
+    w, sc, bvec = pack_case(n, k, bs, 7, bias)
+    x = (torch.randn(m, k, generator=gen(11)) * 3).to(dtype)
+    # the reference layout, as the CPU packs without KleidiAI
+    parts = [w.reshape(-1).float(), sc.reshape(-1).float()] + ([bvec.float()] if bias else [])
+    want = torch._dyn_quant_matmul_4bit(x, torch.cat(parts), bs, k, n)
+    kleidi = kleidi_pack(w, sc, bvec, n, k, bs)
+    with on_gpu():
+        got = torch._dyn_quant_matmul_4bit(x.to("vk"), kleidi.to("vk"), bs, k, n)
+    assert torch.equal(got.cpu(), want)
+    with pytest.raises(RuntimeError, match="KleidiAI's layout"):
+        torch._dyn_quant_matmul_4bit(x.to("vk"), kleidi[:-4].to("vk"), bs, k, n)
 
 
 def test_quantised_products_past_the_grid_limit():
