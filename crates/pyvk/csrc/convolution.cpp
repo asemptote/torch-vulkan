@@ -881,6 +881,51 @@ at::Tensor conv_transpose_single_taps(const at::Tensor& x, const at::Tensor& w,
   return out;
 }
 
+std::vector<std::pair<int64_t, int64_t>> symmetric(at::IntArrayRef padding);
+
+// The input's gradient of a strided depthwise convolution (x [N, G, *S], w
+// [G M, 1, *K], g [N, G M, *O]) by shaders/dwconv.slang's MODE 3: one
+// launch, each input element gathering the outputs whose windows reach it,
+// in place of the transposed convolution by phases (padding, a grouped
+// convolution with s^dims outputs per group, an interleaving copy: M96).
+// TORCH_VK_DW_INPUT_GRAD=0: not, for comparisons. Undefined where it does
+// not apply.
+at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at::IntArrayRef xsize,
+                                at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
+                                int64_t groups) {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_DW_INPUT_GRAD");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  at::ScalarType t = g_in.scalar_type();
+  int64_t s = g_in.dim() - 2, numel = 1, taps = 1;
+  bool strided = false;
+  for (int64_t d = 0; d < s; ++d) {
+    strided = strided || stride[d] > 1;
+    taps *= w.size(2 + d);
+  }
+  for (int64_t v : xsize) numel *= v;
+  if (!on || !strided || s > 3 || w.scalar_type() != t || dwconv_label(t) == nullptr || xsize[1] != groups ||
+      w.size(1) != 1 || w.size(0) % groups != 0 || numel >= (int64_t(1) << 31) ||
+      g_in.numel() >= (int64_t(1) << 31) || w.size(0) * taps >= (int64_t(1) << 31)) {
+    return {};
+  }
+  at::Tensor gx = at::empty(xsize, g_in.options());
+  if (numel == 0) {
+    return gx;
+  }
+  at::Tensor g = g_in.contiguous(), wc = w.contiguous();
+  DwconvParams p = dwconv_params(gx, w.sizes(), stride, symmetric(padding), dilation, groups, g.sizes().slice(2));
+  p.x = gpu_address(g);
+  p.w = gpu_address(wc);
+  p.y = gpu_address_out(gx);
+  p.total = static_cast<uint32_t>(numel);
+  uint32_t ngroups = 0;
+  check(vkt_grid_1d(static_cast<uint64_t>(p.total), &ngroups, &p.gstride));
+  dispatch(std::string("dwconv_") + dwconv_label(t), {0u, 3u}, p, ngroups);
+  return gx;
+}
+
 // Transposed convolution: x [N, Ci, *S], w [Ci, Co/G, *K].
 at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                                   at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef output_padding,
@@ -1121,7 +1166,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
         int64_t full = (g.size(2 + d) - 1) * stride[d] - 2 * padding[d] + dilation[d] * (weight.size(2 + d) - 1) + 1;
         op.push_back(input.size(2 + d) - full);
       }
-      grad_input = conv_transpose_forward(g, weight, std::nullopt, stride, padding, op, dilation, groups);
+      grad_input = depthwise_input_grad(g, weight, input.sizes(), stride, padding, dilation, groups);
+      if (!grad_input.defined()) {
+        grad_input = conv_transpose_forward(g, weight, std::nullopt, stride, padding, op, dilation, groups);
+      }
     }
     if (mask[1]) {
       grad_weight = conv_weight_grad(input, g, weight.sizes(), stride, symmetric(padding), dilation, groups);

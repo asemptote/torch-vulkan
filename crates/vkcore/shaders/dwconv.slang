@@ -14,6 +14,8 @@
 //   apart), then a tree over the lanes.
 //   MODE 2, the weight's gradient of a 2-D convolution with CG >= 1 input
 //   channels per group, in pieces of the batch (see weight_grad_pieces).
+//   MODE 3, the input's gradient of a depthwise convolution (CG = 1): one
+//   invocation per input element (see input_grad).
 // i(o, t) = (od sd - pd + kd dd, oh sh - ph + kh dh, ow sw - pw + kw dw).
 // Taps outside x are skipped, as in the CPU's (oneDNN's) depthwise
 // convolution: an infinite or NaN weight does not reach the outputs whose
@@ -139,6 +141,92 @@ void weight_grad_pieces(uint lane, uint t, uint e, uint piece)
         ((A*)p.w)[(piece * p.cm * CG + e) * taps + t] = part[0];
 }
 
+// MODE 3, the input's gradient of a depthwise convolution (CG = 1), p.x
+// the output's gradient gy [N, C M, Do, Ho, Wo] and p.y the input's, gx
+// [N, C, Di, Hi, Wi], written: one invocation per input element i gathers
+// the outputs whose windows reach it,
+//   gx[n, c, i] = sum_{m, t: i + pd - t dl = o st} w[c M + m, t] gy[n, c M + m, o],
+// in one pass, where the transposed convolution would run a grouped
+// convolution over phases and interleave them with a copy (M96).
+void input_grad(uint i)
+{
+    uint Do = p.osz.x, Ho = p.osz.y, Wo = p.osz.z;
+    uint Di = p.isz.x, Hi = p.isz.y, Wi = p.isz.z;
+    uint KD = p.osz.w, KH = p.isz.w, KW = p.st.w;
+    uint taps = KD * KH * KW, L = Do * Ho * Wo, C = p.cm / p.m;
+    uint r = i;
+    int iw = int(r % Wi);
+    r /= Wi;
+    int ih = int(r % Hi);
+    r /= Hi;
+    int id = int(r % Di);
+    r /= Di;
+    uint c = r % C;
+    uint n = r / C;
+    A acc = A(0);
+    int ed0 = id + p.pd.x, eh0 = ih + p.pd.y, ew0 = iw + p.pd.z;
+    if (p.dl.x == 1u && p.dl.y == 1u && p.dl.z == 1u && ed0 >= 0 && eh0 >= 0 && ew0 >= 0)
+    {
+        // Without dilation, the taps that reach i along a dim are k = k0,
+        // k0 + st, ... with k0 = (i + pd) mod st, from outputs o0, o0 - 1,
+        // ...: one division per dim, not per tap.
+        uint kd0 = uint(ed0) % p.st.x, kh0 = uint(eh0) % p.st.y, kw0 = uint(ew0) % p.st.z;
+        int od0 = int((uint(ed0) - kd0) / p.st.x), oh0 = int((uint(eh0) - kh0) / p.st.y);
+        int ow0 = int((uint(ew0) - kw0) / p.st.z);
+        for (uint m = 0; m < p.m; m++)
+        {
+            uint oc = c * p.m + m;
+            uint gbase = (n * p.cm + oc) * L, wbase = oc * taps;
+            int od = od0;
+            for (uint kd = kd0; kd < KD && od >= 0; kd += p.st.x, od--)
+            {
+                if (od >= int(Do))
+                    continue;
+                int oh = oh0;
+                for (uint kh = kh0; kh < KH && oh >= 0; kh += p.st.y, oh--)
+                {
+                    if (oh >= int(Ho))
+                        continue;
+                    uint grow = gbase + uint(od * int(Ho) + oh) * Wo, wrow = wbase + (kd * KH + kh) * KW;
+                    int ow = ow0;
+                    for (uint kw = kw0; kw < KW && ow >= 0; kw += p.st.z, ow--)
+                    {
+                        if (ow < int(Wo))
+                            acc = mac(acc, ld(p.x[grow + uint(ow)]), ld(p.w[wrow + kw]));
+                    }
+                }
+            }
+        }
+        p.y[i] = st(acc);
+        return;
+    }
+    for (uint m = 0; m < p.m; m++)
+    {
+        uint oc = c * p.m + m;
+        uint gbase = (n * p.cm + oc) * L, t = oc * taps;
+        for (uint kd = 0; kd < KD; kd++)
+        {
+            int ed = id + p.pd.x - int(kd * p.dl.x);
+            uint od = uint(ed) / p.st.x;
+            bool okd = ed >= 0 && od * p.st.x == uint(ed) && od < Do;
+            for (uint kh = 0; kh < KH; kh++)
+            {
+                int eh = ih + p.pd.y - int(kh * p.dl.y);
+                uint oh = uint(eh) / p.st.y;
+                bool okh = okd && eh >= 0 && oh * p.st.y == uint(eh) && oh < Ho;
+                for (uint kw = 0; kw < KW; kw++, t++)
+                {
+                    int ew = iw + p.pd.z - int(kw * p.dl.z);
+                    uint ow = uint(ew) / p.st.z;
+                    if (okh && ew >= 0 && ow * p.st.z == uint(ew) && ow < Wo)
+                        acc = mac(acc, ld(p.x[gbase + (od * Ho + oh) * Wo + ow]), ld(p.w[t]));
+                }
+            }
+        }
+    }
+    p.y[i] = st(acc);
+}
+
 // MODE 1: gw[oc, t] for the workgroup's tap t (x) and output channel oc (y).
 void weight_grad(uint lane, uint t, uint oc)
 {
@@ -187,6 +275,12 @@ void main(uint3 id: SV_DispatchThreadID, uint3 gid: SV_GroupID, uint3 lid: SV_Gr
     if (MODE == 2)
     {
         weight_grad_pieces(lid.x, gid.x, gid.y, gid.z);
+        return;
+    }
+    if (MODE == 3)
+    {
+        for (uint i = id.x; i < p.total; i += p.gstride)
+            input_grad(i);
         return;
     }
     uint Do = p.osz.x, Ho = p.osz.y, Wo = p.osz.z;
