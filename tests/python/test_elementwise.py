@@ -180,6 +180,32 @@ def test_every_float16_widens_as_the_cpu():
         assert got[nan].isnan().all()
 
 
+def test_float16_narrowing_rounds_as_the_cpu():
+    # float32 -> float16 through the cast kernel (_half.slang's f16_bits_rne,
+    # without branches since M122): at, just below and just above every
+    # midpoint between neighbouring float16 values (ties to even), around
+    # the overflow threshold 65520, and for random bit patterns: the CPU's
+    # bits, NaN aside.
+    h = torch.arange(0, 0x7C00, dtype=torch.int32).to(torch.int16).view(torch.float16).float()
+    lo, hi = h[:-1], h[1:]
+    mid = (lo + hi) / 2  # (exact: float16 has 11 significant bits)
+    i32 = torch.int32
+    up = (mid.view(i32) + 1).view(torch.float32)
+    down = (mid.view(i32) - 1).view(torch.float32)
+    edge = torch.tensor([65504.0, 65519.0, 65519.996, 65520.0, 65520.004, 65536.0, 1e10, 2.0 ** -25,
+                         2.0 ** -25 * 1.0000001, 2.0 ** -26, 3 * 2.0 ** -26, 2.0 ** -14 - 2.0 ** -25])
+    rnd = torch.randint(-(1 << 31), 1 << 31, (1 << 20,), dtype=torch.int64,
+                        generator=torch.Generator().manual_seed(122)).to(i32).view(torch.float32)
+    x = torch.cat([h, mid, up, down, edge, rnd])
+    x = torch.cat([x, -x])
+    nan = x.isnan()
+    with on_gpu():
+        got = x.to("vk").half().cpu()
+    want = x.half()
+    assert torch.equal(got.view(torch.int16)[~nan], want.view(torch.int16)[~nan])
+    assert got[nan].isnan().all()
+
+
 def test_casts_keep_denormals():
     # (issue #126) conversions between float types give the CPU's bits for
     # values that are, come from or round to float32 or float16 denormals,
