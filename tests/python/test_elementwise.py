@@ -446,8 +446,10 @@ def test_16bit_vectors_and_strided_agree(dtype):
             want["contiguous"] = want["strided"] = f(x[:n].float(), y[:n].float(), None).to(dtype)
             for case, (a, b) in cases.items():
                 with on_gpu():
-                    got = f(a, b, None)
-                assert torch.equal(got.cpu().view(torch.int16), want[case].view(torch.int16)), (name, n, case)
+                    got = f(a, b, None).cpu()
+                nan = want[case].isnan()  # (NaN's payload is the kernel's: 0x7e00, not the CPU's)
+                assert torch.equal(got.view(torch.int16)[~nan], want[case].view(torch.int16)[~nan]), (name, n, case)
+                assert got[nan].isnan().all(), (name, n, case)
 
 
 _MIXED_OPS = {
