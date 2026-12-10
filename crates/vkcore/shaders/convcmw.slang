@@ -8,8 +8,10 @@
 //     in piece z of g[n, co, oh OW + ow] x[n, oh sh - ph + kh dh, ow sw - pw + kw dw, c]
 //   (x channels last, [N, H, W, C]; zero outside its H x W),
 // the product C = A B of gemmcm.slang over k = N OH OW, with A the output's
-// gradient g [N, Co, OH OW] read in place (OH OW a multiple of 8: each
-// 16-byte piece of 8 positions lies in one sample's row of g) and B
+// gradient g [N, Co, OH OW] read in place (AL: OH OW a multiple of 8, each
+// 16-byte piece of 8 positions in one sample's row of g, one aligned load;
+// otherwise 8 loads of one value, a piece crossing into the next sample's
+// row where a row ends) and B
 // [N OH OW, KH KW C] read from the input's windows in place instead of from
 // im2col columns: each piece of B is 8 channels of one input position under
 // one tap (C a multiple of 8), one aligned load or zeros in the padding.
@@ -52,6 +54,8 @@ struct Params
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
 
+[vk::constant_id(0)] const int AL = 1;  // OH OW a multiple of 8
+
 // gemmcm.slang's tiles
 #define LANES 32
 #define BK 32
@@ -93,7 +97,24 @@ uint4 load_a(uint gm, uint gj, uint khi)
     if (gm >= p.m || gj >= khi)
         return uint4(0u);
     uint nj = gj / p.L, l = gj - nj * p.L;
-    return loadAligned<16>((uint4*)(p.g + (int((nj * p.m + gm) * p.L + l))));
+    uint off = (nj * p.m + gm) * p.L + l;
+    if (AL != 0)
+        return loadAligned<16>((uint4*)(p.g + int(off)));
+    uint v[8];
+    [ForceUnroll]
+    for (uint i = 0; i < 8; i++)
+    {
+        v[i] = 0u;
+        if (gj + i < khi)
+            v[i] = uint(bit_cast<uint16_t>(p.g[off]));
+        off++;
+        if (++l == p.L)
+        {
+            l = 0;
+            off += (p.m - 1) * p.L;  // (the next sample's row of channel gm)
+        }
+    }
+    return uint4(v[0] | (v[1] << 16), v[2] | (v[3] << 16), v[4] | (v[5] << 16), v[6] | (v[7] << 16));
 }
 
 // The 8 values of B at position gj (row of k) from column gq (a multiple of

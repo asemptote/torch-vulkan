@@ -314,9 +314,10 @@ struct ConvcmParams {
   uint64_t x, w, y, bias;
   uint32_t m, n, k, C, H, W, OW, L, KW, sh, sw, dh, dw;
   int32_t ph, pw;
-  uint32_t kr;
+  uint32_t kr, kc, splits;
+  uint64_t ws;
 };
-static_assert(sizeof(ConvcmParams) == 96, "must match shaders/convcm.slang");
+static_assert(sizeof(ConvcmParams) == 112, "must match shaders/convcm.slang");
 
 // Whether 2-D convolutions of 16-bit type t run as shaders/convcm.slang:
 // where the device multiplies that type on cooperative matrices (gemmcm.slang)
@@ -359,11 +360,31 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
       Co * k8 >= kKernelOffsets) {
     return {};
   }
-  int64_t bm = 0, bn = 0;
+  int64_t bm = 0, bn = 0, splits = 1, kc = k8;
   const char* tile = coop_tile(Co, n, k8, bm, bn);
-  // (no tile: too few output positions to fill the GPU, which the columns'
-  // product splits along k: ResNet's 512 channels at 7 x 7 ran 15 % slower here)
-  if (tile == nullptr || ceil_div(n, bn) > kMaxGroups || ceil_div(Co, bm) > kMaxGroups) {
+  if (tile == nullptr) {
+    // Too few output tiles to fill the GPU (ResNet's 512 channels at 7 x 7):
+    // the small tile with k split into pieces, enough for about two
+    // workgroups per SM, of at least 16 blocks of k (M112). Unsplit, this
+    // ran 15 % slower than the columns' product split along k.
+    // (TORCH_VK_CONVCM=nosplit: the columns there, for comparisons)
+    static const bool nosplit = [] {
+      const char* env = std::getenv("TORCH_VK_CONVCM");
+      return env != nullptr && std::string(env) == "nosplit";
+    }();
+    if (nosplit) {
+      return {};
+    }
+    tile = "s";
+    bm = 64;
+    bn = 128;
+    int64_t tiles = ceil_div(Co, bm) * ceil_div(n, bn), units = std::max<int64_t>(vkt_compute_units(), 32);
+    splits = std::clamp<int64_t>(ceil_div(2 * units, tiles), 1, std::max<int64_t>(1, k8 / (16 * 32)));
+    kc = ceil_div(ceil_div(k8, splits), 32) * 32;
+    splits = ceil_div(k8, kc);
+  }
+  if (ceil_div(n, bn) > kMaxGroups || ceil_div(Co, bm) > kMaxGroups || N > kMaxGroups ||
+      N * splits * Co * L >= kKernelOffsets) {
     return {};
   }
   // The input as it is where it is channels last (16-byte loads) or
@@ -421,8 +442,22 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
   p.dw = static_cast<uint32_t>(dilation[1]);
   p.ph = static_cast<int32_t>(pad[0].first);
   p.pw = static_cast<int32_t>(pad[1].first);
-  dispatch(std::string(t == at::kHalf ? "convcm_f16_" : "convcm_bf16_") + tile, {use_bias ? 1u : 0u, last ? 0u : any_c ? 2u : 1u, y_last ? 1u : 0u}, p,
-           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)));
+  p.kc = static_cast<uint32_t>(kc);
+  p.splits = static_cast<uint32_t>(splits);
+  at::Tensor ws = splits > 1 ? at::empty({N * splits, Co, L}, x.options().dtype(at::kFloat)) : at::Tensor();
+  if (splits > 1) {
+    p.ws = gpu_address_out(ws);
+    p.y = 0;
+  }
+  dispatch(std::string(t == at::kHalf ? "convcm_f16_" : "convcm_bf16_") + tile,
+           {use_bias ? 1u : 0u, last ? 0u : any_c ? 2u : 1u, y_last ? 1u : 0u, splits > 1 ? 1u : 0u}, p,
+           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)),
+           static_cast<uint32_t>(splits));
+  if (splits > 1) {
+    // (the pieces added up in a fixed order, the bias added, rounded once)
+    at::Tensor bias3 = use_bias ? b.view({1, Co, 1}).expand({N, Co, L}) : at::Tensor();
+    split_k_finish(ws, splits, y.view({N, Co, L}), use_bias ? &bias3 : nullptr);
+  }
   return y;
 }
 
@@ -441,8 +476,8 @@ static_assert(sizeof(ConvcmwParams) == 88, "must match shaders/convcmw.slang");
 // im2col rows. The sum over the N OH OW output positions is split into
 // pieces enough to fill the GPU, whose float32 sums are added up
 // in a fixed order (a sum over the pieces) and rounded once as they are
-// copied into the weight's layout. Needs C and OH OW multiples of 8, and
-// stride 1.
+// copied into the weight's layout. Needs C a multiple of 8 and stride 1
+// (OH OW not a multiple of 8: g read one value at a time, M112).
 // Returns an undefined tensor where it does not apply.
 at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize,
                                 at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
@@ -459,13 +494,14 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   // (stride 1 only: with a stride, the rows are a quarter as large, and the
   // implicit product was no faster on the L40S: 64 to 128 channels from
   // 56 x 56 at stride 2, 0.122 ms with the rows, 0.132 without)
-  if (C % 8 != 0 || L % 8 != 0 || KH * KW < 2 || k == 0 || stride[0] != 1 || stride[1] != 1 ||
+  if (C % 8 != 0 || KH * KW < 2 || k == 0 || stride[0] != 1 || stride[1] != 1 ||
       x.numel() >= kKernelOffsets || g.numel() >= kKernelOffsets) {
     return {};
   }
   at::Tensor xl = x.permute({0, 2, 3, 1});
   at::Tensor xc = xl.contiguous(), gc = g.contiguous();  // [N, H, W, C], [N, Co, OH, OW]
-  if (gpu_address(xc) % 16 != 0 || gpu_address(gc) % 16 != 0) {
+  bool aligned = L % 8 == 0;  // (else g read one value at a time)
+  if (gpu_address(xc) % 16 != 0 || (aligned && gpu_address(gc) % 16 != 0)) {
     return {};
   }
   // (the small tile for 64 channels or fewer: half the large tile's rows would be empty)
@@ -507,7 +543,8 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   p.dw = static_cast<uint32_t>(dilation[1]);
   p.ph = static_cast<int32_t>(pad[0].first);
   p.pw = static_cast<int32_t>(pad[1].first);
-  dispatch(std::string(t == at::kHalf ? "convcmw_f16_" : "convcmw_bf16_") + (small ? "s" : "l"), {}, p,
+  dispatch(std::string(t == at::kHalf ? "convcmw_f16_" : "convcmw_bf16_") + (small ? "s" : "l"),
+           {aligned ? 1u : 0u}, p,
            static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)),
            static_cast<uint32_t>(splits));
   at::Tensor sum = splits > 1 ? ws.sum(0) : ws[0];  // [Co, KH KW C], float32

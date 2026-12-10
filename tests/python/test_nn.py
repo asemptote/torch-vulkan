@@ -486,6 +486,10 @@ def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
     (4, 3, 64, (40, 36), (7, 7), 2, 3, 1, True, "contiguous"),      # an image's channels (ResNet's stem)
     (2, 5, 24, (13, 17), (3, 3), 1, 1, 1, False, "contiguous"),
     (2, 12, 16, (11, 18), (3, 3), 2, 1, 2, True, "channels_last"),
+    # too few output tiles to fill the GPU: k split into pieces, which
+    # splitk.slang adds up, with the bias, and rounds (M112)
+    (2, 512, 512, (7, 7), (3, 3), 1, 1, 1, False, "contiguous"),   # ResNet's last stage
+    (1, 256, 72, (7, 9), (3, 3), 1, 1, 1, True, "channels_last"),
 ])
 def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, layout):
     # Where 16-bit products run on cooperative matrices, 2-D convolutions
@@ -517,7 +521,8 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     ow = result.shape[-1]
     copy = (layout == "offset" or (layout == "channels_last" and c % 8 != 0)
             or (layout == "contiguous" and c % 8 == 0 and ow < 16))
-    assert count <= 1 + (2 if c % 8 else 1) + copy, count
+    split = c >= 256  # (the pieces' sum: one more launch)
+    assert count <= 1 + (2 if c % 8 else 1) + copy + split, count
     if layout != "contiguous":  # (channels last in, channels last out, as on the CPU)
         assert result.is_contiguous(memory_format=torch.channels_last)
     db = None if b is None else b.double()
@@ -539,11 +544,17 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     (2, 16, 16, (12, 12), (3, 3), 1, 2, 2, "contiguous"),      # dilation 2
     (2, 32, 64, (16, 16), (3, 3), 1, 1, 1, "channels_last"),
     (64, 8, 16, (8, 8), (3, 3), 1, 1, 1, "contiguous"),        # a long sum: several pieces
+    # OH OW not a multiple of 8: g read one value at a time, pieces of 8
+    # positions crossing from one sample's row into the next (M112)
+    (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),
+    (5, 16, 32, (5, 3), (3, 3), 1, 1, 1, "contiguous"),
+    (3, 32, 136, (14, 14), (3, 3), 1, 1, 1, "channels_last"),
+    (64, 8, 16, (7, 7), (3, 3), 1, 1, 1, "contiguous"),        # several pieces, each ending mid-row
 ])
 def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, dil, layout):
     # Where 16-bit products run on cooperative matrices, 2-D weight gradients
-    # with stride 1 and C and OH OW multiples of 8 read g and the input's windows in place
-    # (convcmw.slang, M110), summed in float32 in pieces and rounded once:
+    # with stride 1 and C a multiple of 8 read g and the input's windows in
+    # place (convcmw.slang, M110), summed in float32 in pieces and rounded once:
     # within half an ulp of the format at the sum's magnitude.
     if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
         pytest.skip("no cooperative matrices of this dtype")
