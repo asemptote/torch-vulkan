@@ -224,6 +224,73 @@ def test_conv_depthwise_layouts_and_nonfinite():
         check(got, want, **TOL, equal_nan=True)
 
 
+def few_outputs_case(dims, cin, cout, k, stride, pad, dil, groups, n):
+    """A convolution with few output channels per group and its inputs."""
+    spatial = (19, 17, 9)[:dims]
+    x = make((n, cin) + spatial, torch.float32)
+    ks = k if isinstance(k, tuple) else (k,) * dims
+    w = make((cout, cin // groups) + ks, torch.float32, 1)
+    b = make((cout,), torch.float32, 2)
+    conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
+    return (lambda x, w, b: conv(x, w, b, stride, pad, dil, groups)), x, w, b
+
+
+FEW_OUTPUTS_CASES = [
+    # dims, in_ch, out_ch, kernel, stride, padding, dilation, groups, batch
+    (2, 64, 3, 7, 1, 3, 1, 1, 2), (2, 9, 1, 3, 2, 1, 1, 1, 3), (2, 8, 4, (4, 3), (2, 1), (1, 2), (1, 2), 1, 1),
+    (1, 6, 2, 5, 1, 4, 2, 2, 2), (3, 4, 3, 3, 2, 1, 1, 1, 1), (2, 12, 8, 3, 1, 0, 1, 4, 2),
+]
+
+
+@pytest.mark.parametrize("dims,cin,cout,k,stride,pad,dil,groups,n", FEW_OUTPUTS_CASES)
+def test_conv_few_outputs(dims, cin, cout, k, stride, pad, dil, groups, n):
+    # up to 4 output channels per group (16 on NVIDIA and AMD GPUs): summed
+    # directly by shaders/dwconv.slang (one launch, no im2col columns: M75),
+    # forward and backward. The stride-1 cases are too small for conv4s,
+    # which takes stride-1 convolutions first where it runs (Intel, Arm,
+    # lavapipe): with N * columns under 2048 (convolution.cpp).
+    fn, x, w, b = few_outputs_case(dims, cin, cout, k, stride, pad, dil, groups, n)
+    compare_with_cpu(fn, x, w, b)
+    compare_with_cpu(lambda x, w: fn(x, w, None), x, w)
+    with on_gpu():
+        xv, wv, bv = x.to("vk"), w.to("vk"), b.to("vk")
+        before = tv._native.dispatch_count()
+        fn(xv, wv, bv)
+        assert tv._native.dispatch_count() - before == 1
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16,
+                                   pytest.param(torch.float64, marks=pytest.mark.float64)], ids=str)
+def test_conv_few_outputs_dtypes(dtype):
+    x = make((2, 10, 17, 13), torch.float32)
+    w = make((3, 10, 3, 3), torch.float32, 1)
+    b = make((3,), torch.float32, 2)
+    x, w, b = (t.to(dtype) for t in (x, w, b))
+    want = F.conv2d(x.double(), w.double(), b.double(), 1, 1)
+    with on_gpu():
+        got = F.conv2d(x.to("vk"), w.to("vk"), b.to("vk"), 1, 1)
+    if dtype == torch.float64:
+        check(got, want, rtol=1e-12, atol=1e-12)
+    else:
+        # summed in float32 and rounded once: within one rounding of the exact result
+        check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=1e-2)
+
+
+def test_conv_few_outputs_by_columns():
+    # TORCH_VK_CONV_FEW=0: few output channels by im2col columns and a
+    # product (the route before M75, and still for more channels), in a
+    # subprocess
+    script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
+              "import test_nn as t\n"
+              "for case in t.FEW_OUTPUTS_CASES:\n"
+              "    t.compare_with_cpu(*t.few_outputs_case(*case))\n"
+              "print('ok')\n")
+    out = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, TORCH_VK_CONV_FEW="0"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert out.stdout.strip().splitlines()[-1] == "ok"
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True), (4, 3, True), (8, 2, False)])
 def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):

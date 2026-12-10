@@ -3,8 +3,11 @@
 // Depthwise convolution (one input channel per group, M output channels per
 // group), 1 to 3 spatial dims as D, H, W (size-1 dims for fewer), directly.
 //   MODE 0, forward: one invocation per output,
-//     y[n, c M + m, od, oh, ow] = sum_t w[c M + m, t] x[n, c, i(o, t)] (+ bias)
-//   for the taps t = (kd, kh, kw) in order, the bias added last.
+//     y[n, g M + m, od, oh, ow] = sum_{j, t} w[g M + m, j, t] x[n, g CG + j, i(o, t)] (+ bias)
+//   for the input channels j of the group (CG of them: 1 for a depthwise
+//   convolution; more for a convolution with few output channels, which
+//   this takes too, without im2col columns: docs/log/M75),
+//   and within each the taps t = (kd, kh, kw) in order, the bias added last.
 //   MODE 1, the weight's gradient: one workgroup per (tap, output channel),
 //     gw[c M + m, t] = sum_{n, o} gy[n, c M + m, o] x[n, c, i(o, t)],
 //   each lane summing its share of the positions (n outer, o inner, 64
@@ -32,7 +35,7 @@ struct Params
     uint4 osz;     // 48  Do, Ho, Wo, KD
     uint4 isz;     // 64  Di, Hi, Wi, KH
     uint4 st;      // 80  strides (d, h, w), KW
-    uint4 dl;      // 96  dilations (d, h, w), -
+    uint4 dl;      // 96  dilations (d, h, w), CG (input channels per group; MODE 0)
     int4 pd;       // 112 padding before (d, h, w; negative crops), -
 };
 
@@ -146,26 +149,29 @@ void main(uint3 id: SV_DispatchThreadID, uint3 gid: SV_GroupID, uint3 lid: SV_Gr
         r /= Do;
         uint oc = r % p.cm;
         uint n = r / p.cm;
-        uint xbase = (n * (p.cm / p.m) + oc / p.m) * plane;
-        uint wbase = oc * taps;
+        uint CG = p.dl.w;
+        uint xbase = (n * (p.cm / p.m) + oc / p.m) * CG * plane;
+        uint t = oc * CG * taps;
         int d0 = od * int(p.st.x) - p.pd.x, h0 = oh * int(p.st.y) - p.pd.y, w0 = ow * int(p.st.z) - p.pd.z;
         A acc = A(0);
-        uint t = 0;
-        for (uint kd = 0; kd < KD; kd++)
+        for (uint j = 0; j < CG; j++, xbase += plane)
         {
-            int xd = d0 + int(kd * p.dl.x);
-            bool okd = xd >= 0 && xd < int(Di);
-            for (uint kh = 0; kh < KH; kh++)
+            for (uint kd = 0; kd < KD; kd++)
             {
-                int xh = h0 + int(kh * p.dl.y);
-                bool okh = okd && xh >= 0 && xh < int(Hi);
-                uint row = xbase + uint((xd * int(Hi) + xh) * int(Wi));
-                for (uint kw = 0; kw < KW; kw++)
+                int xd = d0 + int(kd * p.dl.x);
+                bool okd = xd >= 0 && xd < int(Di);
+                for (uint kh = 0; kh < KH; kh++)
                 {
-                    int xw = w0 + int(kw * p.dl.z);
-                    if (okh && xw >= 0 && xw < int(Wi))
-                        acc = mac(acc, ld(p.x[row + uint(xw)]), ld(p.w[wbase + t]));
-                    t++;
+                    int xh = h0 + int(kh * p.dl.y);
+                    bool okh = okd && xh >= 0 && xh < int(Hi);
+                    uint row = xbase + uint((xd * int(Hi) + xh) * int(Wi));
+                    for (uint kw = 0; kw < KW; kw++)
+                    {
+                        int xw = w0 + int(kw * p.dl.z);
+                        if (okh && xw >= 0 && xw < int(Wi))
+                            acc = mac(acc, ld(p.x[row + uint(xw)]), ld(p.w[t]));
+                        t++;
+                    }
                 }
             }
         }
