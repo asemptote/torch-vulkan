@@ -329,6 +329,11 @@ bool use_gemv4(at::ScalarType t);
 // device's cooperative matrices (shaders/gemmcm.slang), accumulating in
 // float32. linalg.cpp.
 bool coop_matmul16(at::ScalarType t);
+// gemmcm.slang's tile (its axis TILE label: l, m or s; BM and BN) for an
+// m x n product over k, as gemm() would choose it; where gemm() would split
+// k, the small tile if its tiles fill the GPU, else null (for kernels with
+// gemmcm's tiles and no split k, such as convcm.slang). linalg.cpp.
+const char* coop_tile(int64_t m, int64_t n, int64_t k, int64_t& bm, int64_t& bn);
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k], b [B, k, n], summed in
 // float32 and rounded once; false where it does not run. linalg.cpp.
 bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c);
