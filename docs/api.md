@@ -21,6 +21,7 @@ a `python-torch` upgrade, install the matching build or rebuild).
 | `is_available()` | `True` if a Vulkan device that torch-vulkan can use was found. |
 | `device_count()` | `1` if a device is available, else `0` (one device for now). |
 | `device_name()` | The device's name, e.g. `"Intel(R) UHD Graphics 620"`. |
+| `physical_devices()` | Every Vulkan device the loader finds, as `(name, kind)` pairs in its order, kind `"discrete"`, `"integrated"`, `"virtual"`, `"cpu"` or `"other"`, without starting torch-vulkan's device. `TORCH_VK_DEVICE` chooses among them. |
 | `synchronize(device=None)` | Waits until all queued GPU work has finished. Reading a value back (`.item()`, `.cpu()`) synchronises by itself. |
 | `memory_stats()` | `{"allocated_bytes", "reserved_bytes", "blocks", "unmapped_bytes"}`: memory held by live tensors, memory held by the caching allocator in total, the number of device memory blocks, and how much of the reserved memory is device memory the host does not map (see [Device memory](#device-memory)). |
 | `empty_cache()` | Returns cached, unused device memory to the driver. |
@@ -268,6 +269,7 @@ release, and a change to one is announced in the release notes.
 | Variable | Effect |
 |---|---|
 | `TORCH_VK_CPU_FALLBACK=1` | Run an op that has no Vulkan kernel for its arguments on the CPU (with a one-time warning, counted in `fallback_counts()`) instead of raising `NotImplementedError`, the default. `0` keeps it off. See [The CPU fallback](#the-cpu-fallback). |
+| `TORCH_VK_DEVICE=i` or `name` | The Vulkan device to run on: an index into `physical_devices()`, or a part of a device's name, case ignored (the first device that has it), such as `nvidia` or `llvmpipe`. A value that matches no device is an error that lists them. By default the first discrete GPU, else the first integrated one, else the first device. One device per process for now (#70). |
 | `TORCH_VK_FP16_ARITHMETIC=1` | Start with float16 arithmetic allowed (`set_fp16_arithmetic(True)`; see [float16 arithmetic](#float16-arithmetic)). |
 | `TORCH_VK_CACHE_DIR=dir` | Directory for the compiled-pipeline cache (default `%LOCALAPPDATA%\torch-vulkan`, else `$XDG_CACHE_HOME/torch-vulkan`, else `~/.cache/torch-vulkan`); set but empty, nothing is kept on disk. It holds one `pipelines-<key>.bin` per build of the kernels and per GPU and driver. Files not used for 30 days, and other builds' or GPUs' files beyond 256 MB in all (least recently used first), are removed when torch-vulkan starts, as is the single `pipelines.bin` of releases up to 0.2. |
 | `TORCH_VK_DISABLE=a,b,...` | Hide device features: `int64`, `float64`, `int16`, `float16`, `int8`, `storage16`, `storage8`, `denorm`, `subgroups`, `coopmat`, `bfloat16`. To work around a driver's bug in one feature, or to test a smaller GPU's code paths on a bigger one. |

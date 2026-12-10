@@ -172,6 +172,82 @@ fn gpu_validation_requested() -> bool {
     std::env::var("TORCH_VK_VALIDATE").is_ok_and(|v| v == "gpu")
 }
 
+/// A Vulkan physical device as `physical_devices` lists it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DeviceInfo {
+    pub name: String,
+    /// "discrete", "integrated", "virtual", "cpu" or "other".
+    pub kind: &'static str,
+}
+
+fn device_kind(t: vk::PhysicalDeviceType) -> &'static str {
+    match t {
+        vk::PhysicalDeviceType::DISCRETE_GPU => "discrete",
+        vk::PhysicalDeviceType::INTEGRATED_GPU => "integrated",
+        vk::PhysicalDeviceType::VIRTUAL_GPU => "virtual",
+        vk::PhysicalDeviceType::CPU => "cpu",
+        _ => "other",
+    }
+}
+
+/// Which of `devices` (in the order the Vulkan loader lists them) to use
+/// (docs/log/M89). `wanted`, from `TORCH_VK_DEVICE`: an index into that
+/// list, or a part of a device's name, case ignored (the first device that
+/// matches). Unset or empty: the first discrete GPU, else the first
+/// integrated one, else the first device.
+pub fn choose_device(devices: &[DeviceInfo], wanted: Option<&str>) -> std::result::Result<usize, String> {
+    if devices.is_empty() {
+        return Err("no Vulkan device found".into());
+    }
+    let listing = || {
+        devices.iter().enumerate().map(|(i, d)| format!("{i}: {} ({})", d.name, d.kind)).collect::<Vec<_>>().join(", ")
+    };
+    match wanted.map(str::trim).filter(|w| !w.is_empty()) {
+        None => {
+            let rank = |d: &DeviceInfo| match d.kind {
+                "discrete" => 0,
+                "integrated" => 1,
+                _ => 2,
+            };
+            Ok((0..devices.len()).min_by_key(|&i| rank(&devices[i])).unwrap_or(0))
+        }
+        Some(w) => {
+            let found = match w.parse::<usize>() {
+                Ok(i) => (i < devices.len()).then_some(i),
+                Err(_) => {
+                    let w = w.to_lowercase();
+                    devices.iter().position(|d| d.name.to_lowercase().contains(&w))
+                }
+            };
+            found.ok_or_else(|| format!("TORCH_VK_DEVICE={w} matches none of the Vulkan devices: {}", listing()))
+        }
+    }
+}
+
+/// Every Vulkan physical device the loader finds, in its order (the order
+/// `TORCH_VK_DEVICE`'s indices count in), from an instance of its own: it
+/// does not start torch-vulkan's device.
+pub fn physical_devices() -> Result<Vec<DeviceInfo>> {
+    unsafe {
+        let entry = ash::Entry::load()?;
+        let app = vk::ApplicationInfo::default().application_name(c"torch-vulkan").api_version(vk::API_VERSION_1_3);
+        let instance = entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)?;
+        let devices = instance.enumerate_physical_devices().map(|list| {
+            list.iter().map(|&pd| device_info(&instance, pd)).collect::<Vec<_>>()
+        });
+        instance.destroy_instance(None);
+        Ok(devices?)
+    }
+}
+
+unsafe fn device_info(instance: &ash::Instance, pd: vk::PhysicalDevice) -> DeviceInfo {
+    let props = instance.get_physical_device_properties(pd);
+    DeviceInfo {
+        name: props.device_name_as_c_str().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        kind: device_kind(props.device_type),
+    }
+}
+
 unsafe extern "system" fn on_validation_message(
     severity: vk::DebugUtilsMessageSeverityFlagsEXT,
     _kind: vk::DebugUtilsMessageTypeFlagsEXT,
@@ -244,14 +320,11 @@ impl Context {
                 None
             };
 
-            // Prefer a discrete GPU, then integrated, then anything.
+            // TORCH_VK_DEVICE's, else a discrete GPU, then integrated, then anything.
             let devices = instance.enumerate_physical_devices()?;
-            let rank = |pd: &vk::PhysicalDevice| match instance.get_physical_device_properties(*pd).device_type {
-                vk::PhysicalDeviceType::DISCRETE_GPU => 0,
-                vk::PhysicalDeviceType::INTEGRATED_GPU => 1,
-                _ => 2,
-            };
-            let physical_device = *devices.iter().min_by_key(|pd| rank(pd)).ok_or("no Vulkan device found")?;
+            let infos: Vec<DeviceInfo> = devices.iter().map(|&pd| device_info(&instance, pd)).collect();
+            let wanted = std::env::var("TORCH_VK_DEVICE").ok();
+            let physical_device = devices[choose_device(&infos, wanted.as_deref())?];
             let props = instance.get_physical_device_properties(physical_device);
             let device_name = props.device_name_as_c_str()?.to_string_lossy().into_owned();
 
@@ -722,4 +795,39 @@ fn intel_xe_cores(vendor: u32, device: u32) -> u32 {
 
 pub fn version_string(v: u32) -> String {
     format!("{}.{}.{}", vk::api_version_major(v), vk::api_version_minor(v), vk::api_version_patch(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn devices() -> Vec<DeviceInfo> {
+        [("llvmpipe (LLVM 19.1.7, 256 bits)", "cpu"), ("Intel(R) UHD Graphics 620", "integrated"), ("NVIDIA L40S", "discrete")]
+            .iter()
+            .map(|&(name, kind)| DeviceInfo { name: name.into(), kind })
+            .collect()
+    }
+
+    #[test]
+    fn choose_device_prefers_discrete_then_integrated() {
+        let d = devices();
+        assert_eq!(choose_device(&d, None), Ok(2));
+        assert_eq!(choose_device(&d, Some(" ")), Ok(2));
+        assert_eq!(choose_device(&d[..2], None), Ok(1));
+        assert_eq!(choose_device(&d[..1], None), Ok(0));
+        assert!(choose_device(&[], None).is_err());
+    }
+
+    #[test]
+    fn choose_device_by_index_or_name() {
+        let d = devices();
+        assert_eq!(choose_device(&d, Some("0")), Ok(0));
+        assert_eq!(choose_device(&d, Some(" 1 ")), Ok(1));
+        assert_eq!(choose_device(&d, Some("llvmpipe")), Ok(0));
+        assert_eq!(choose_device(&d, Some("nvidia")), Ok(2));
+        assert_eq!(choose_device(&d, Some("Graphics")), Ok(1));
+        let err = choose_device(&d, Some("3")).unwrap_err();
+        assert!(err.contains("TORCH_VK_DEVICE=3") && err.contains("2: NVIDIA L40S (discrete)"), "{err}");
+        assert!(choose_device(&d, Some("radeon")).is_err());
+    }
 }

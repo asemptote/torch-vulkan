@@ -18,7 +18,10 @@ pub mod wide_address;
 
 use std::sync::{Arc, Mutex};
 
-pub use context::{last_validation_message, validation_issues, validation_requested, version_string, Capabilities, Context};
+pub use context::{
+    choose_device, last_validation_message, physical_devices, validation_issues, validation_requested, version_string, Capabilities,
+    Context, DeviceInfo,
+};
 pub use kernels::{kernel_subgroup_size, Kernel, KernelCache, PUSH_CONSTANT_BYTES};
 pub use declare::Declared;
 pub use memory::{Allocation, Placement, Pool, PoolStats};
