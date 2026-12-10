@@ -47,3 +47,16 @@ route.
 along the first dimension and along a dimension after size-1 ones (both the
 row route) and into a transposed tensor (the element-wise route), each
 exactly equal to the CPU's.
+
+## dlrm on the L40S
+
+TorchBench's `dlrm` (inference, batch 2048, the #128 harness, latency
+only), before (M63) and after:
+
+| precision | CUDA ms | vk ms before | vk ms after | vk / CUDA after |
+|---|--:|--:|--:|--:|
+| float32 | 1.00 | 473 | 9.25 | 9.2 |
+| bfloat16 | 0.68 | 475 | 8.34 | 12.2 |
+
+It is now within the range of the other models (M63: within about 11x of
+CUDA).
