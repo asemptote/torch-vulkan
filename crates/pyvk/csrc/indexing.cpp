@@ -1933,7 +1933,8 @@ at::Tensor sum_rows_by_sorted_group(const at::Tensor& vals, const at::Tensor& gr
 
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("index_select", &vk::index_select);
   m.impl("embedding_dense_backward", &vk::embedding_dense_backward);
@@ -1989,6 +1990,7 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("isin.Tensor_Tensor_out", &isin_out);
 }
 
-TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("sum_rows_by_key", &vk::sum_rows_by_key_op);
 }

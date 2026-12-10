@@ -163,7 +163,7 @@ struct Conv4sTile {
 constexpr Conv4sTile kConv4sR8N1 = {"r8n1", 16, 64}, kConv4sR4N2 = {"r4n2", 8, 128}, kConv4sR8N2 = {"r8n2", 16, 128};
 
 bool arm_gpu() {
-  static const bool arm = vkt_vendor_id() == 0x13B5;
+  VK_PER_DEVICE(bool, arm, vkt_vendor_id() == 0x13B5);
   return arm;
 }
 
@@ -188,9 +188,9 @@ bool use_conv4s(at::ScalarType t, int64_t kw, bool half_math) {
     const char* env = std::getenv("TORCH_VK_CONV");
     return std::string(env != nullptr ? env : "");
   }();
-  static const bool runs = choice != "im2col" && vkt_kernel_subgroup_size("conv4s_f32_d1_r8n1") == 16;
-  static const bool f16 = runs && has_feature(kFeatureFloat16) && has_feature(kFeatureInt16);
-  static const bool bf16 = runs && has_feature(kFeatureInt16);
+  VK_PER_DEVICE(bool, runs, choice != "im2col" && vkt_kernel_subgroup_size("conv4s_f32_d1_r8n1") == 16);
+  VK_PER_DEVICE(bool, f16, runs && has_feature(kFeatureFloat16) && has_feature(kFeatureInt16));
+  VK_PER_DEVICE(bool, bf16, runs && has_feature(kFeatureInt16));
   bool can = t == at::kFloat ? runs : t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
   if (!can || choice == "direct" || !arm_gpu()) return can;
   return half_math || (t != at::kFloat && kw >= 5);
@@ -1234,7 +1234,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward(
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("convolution_overrideable", &vk::convolution);
   m.impl("convolution_backward_overrideable", &vk::convolution_backward);
 }

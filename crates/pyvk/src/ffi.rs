@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void, CStr, CString};
 
 use vkcore::{Allocation, Declared, Placement};
 
-use crate::{runtime, RUNTIME};
+use crate::{current_device, runtime, started};
 
 thread_local! {
     static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
@@ -40,15 +40,25 @@ pub struct VktAlloc {
     pub size: u64,
     /// 1 if the host maps the memory, 0 if not.
     pub mapped: i32,
+    /// The device ("vk:i") whose memory it is.
+    pub device: u32,
+}
+
+/// What `VktAlloc::handle` points to.
+struct Handle {
+    device: usize,
+    alloc: Allocation,
 }
 
 unsafe fn give(a: Allocation, out: *mut VktAlloc) {
+    let device = current_device();
     *out = VktAlloc {
-        handle: Box::into_raw(Box::new(a)) as *mut c_void,
+        handle: Box::into_raw(Box::new(Handle { device, alloc: a })) as *mut c_void,
         host: a.host_ptr(),
         address: a.address,
         size: a.size,
         mapped: a.mapped as i32,
+        device: device as u32,
     };
 }
 
@@ -119,31 +129,51 @@ pub extern "C" fn vkt_copy(dst: u64, src: u64, n: u64) -> i32 {
     }
 }
 
-/// Returns an allocation to the pool (stream-ordered). Safe after shutdown.
+/// Returns an allocation to its device's pool (stream-ordered). Safe after
+/// shutdown.
 #[no_mangle]
 pub unsafe extern "C" fn vkt_free(handle: *mut c_void) {
     if handle.is_null() {
         return;
     }
-    let alloc = *Box::from_raw(handle as *mut Allocation);
-    if let Some(rt) = RUNTIME.lock().unwrap().as_ref() {
-        rt.free(alloc);
+    let h = *Box::from_raw(handle as *mut Handle);
+    if let Some(rt) = started(h.device) {
+        rt.free(h.alloc);
     }
 }
 
+/// Waits for the current device's queued work.
 #[no_mangle]
 pub extern "C" fn vkt_synchronize() -> i32 {
-    match RUNTIME.lock().unwrap().clone() {
+    match started(current_device()) {
         Some(rt) => status(rt.synchronize()),
         None => 0,
     }
+}
+
+/// How many devices "vk" has (TORCH_VK_DEVICE).
+#[no_mangle]
+pub extern "C" fn vkt_device_count() -> u32 {
+    crate::device_count() as u32
+}
+
+/// This thread's current device.
+#[no_mangle]
+pub extern "C" fn vkt_current_device() -> u32 {
+    current_device() as u32
+}
+
+/// Makes `device` this thread's current device (-1 if there is none).
+#[no_mangle]
+pub extern "C" fn vkt_set_device(device: u32) -> i32 {
+    status(crate::set_current_device(device as usize))
 }
 
 /// Releases cached, unused pool blocks back to the driver (after the queued
 /// work finishes), as torch.vk.empty_cache does.
 #[no_mangle]
 pub extern "C" fn vkt_empty_cache() -> i32 {
-    match RUNTIME.lock().unwrap().clone() {
+    match started(current_device()) {
         Some(rt) => {
             let r = rt.synchronize();
             rt.pool.lock().unwrap().trim();
@@ -157,7 +187,7 @@ pub extern "C" fn vkt_empty_cache() -> i32 {
 /// bytes (0 before the runtime starts).
 #[no_mangle]
 pub unsafe extern "C" fn vkt_memory_stats(allocated: *mut u64, reserved: *mut u64, peak: *mut u64) {
-    let (a, r, p) = match RUNTIME.lock().unwrap().as_ref() {
+    let (a, r, p) = match started(current_device()).as_ref() {
         Some(rt) => {
             let s = rt.pool.lock().unwrap().stats();
             (s.allocated, s.reserved, s.peak)
@@ -172,7 +202,7 @@ pub unsafe extern "C" fn vkt_memory_stats(allocated: *mut u64, reserved: *mut u6
 /// Restarts the peak of the allocated bytes from the bytes allocated now.
 #[no_mangle]
 pub extern "C" fn vkt_reset_memory_peak() {
-    if let Some(rt) = RUNTIME.lock().unwrap().as_ref() {
+    if let Some(rt) = started(current_device()) {
         rt.pool.lock().unwrap().reset_peak();
     }
 }

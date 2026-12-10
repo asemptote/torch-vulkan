@@ -2034,7 +2034,8 @@ at::Tensor& triangle_out(const at::Tensor& self, int64_t diagonal, at::Tensor& o
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("linalg_lu_factor_ex.out", &lu_factor_ex_out);
   m.impl("linalg_lu.out", &linalg_lu_out);

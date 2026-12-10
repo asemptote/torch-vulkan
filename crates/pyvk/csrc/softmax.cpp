@@ -112,7 +112,8 @@ at::Tensor& softmax_backward_out(const at::Tensor& grad_output, const at::Tensor
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_softmax", &vk::softmax<false>);
   m.impl("_softmax.out", &vk::softmax_out<false>);
   m.impl("_log_softmax", &vk::softmax<true>);

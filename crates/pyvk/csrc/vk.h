@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <vector>
 
+#include "device.h"
+
 #if defined(__ANDROID__)
 // Android's libc++ matches exception types by type_info address, and this
 // library (a Rust cdylib, its C++ symbols kept local) has its own copies of
@@ -54,6 +56,7 @@ struct VktAlloc {
   uint64_t address;
   uint64_t size;
   int32_t mapped;
+  uint32_t device;  // (the device "vk:i" whose memory it is)
 };
 const char* vkt_last_error();
 int vkt_alloc(uint64_t nbytes, VktAlloc* out);
@@ -158,8 +161,8 @@ enum Feature : uint32_t {
 };
 
 inline bool has_feature(Feature f) {
-  static const uint32_t caps = vkt_capabilities();
-  return (caps & f) != 0;
+  static DeviceLocal<uint32_t> caps;  // (of the current device)
+  return (caps.get([] { return vkt_capabilities(); }) & f) != 0;
 }
 
 // Per-allocation context stored in each DataPtr: data() is `host + offset`
@@ -170,6 +173,7 @@ struct AllocCtx {
   uint64_t address;
   uint64_t size;
   bool mapped;
+  int device;
 };
 
 // Whether the host maps the memory of vk tensor data pointer `data` (vk
