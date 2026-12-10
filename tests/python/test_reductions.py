@@ -259,4 +259,35 @@ def test_16bit_max_and_argmax_read_their_input_as_it_is(dtype, shape, dim):
         assert torch.equal(mi.cpu(), wmi) and torch.equal(ni.cpu(), wni)
         assert torch.equal(am.cpu(), t.argmax(d)) and torch.equal(an.cpu(), t.argmin(d))
         if t is x:
-            assert launches <= 3  # argreduce and the two stores; widening was a fourth
+            assert launches == 1  # one argreduce, writing both outputs (M73); widening and the stores made four
+
+
+def test_reductions_write_their_result_in_place():
+    # A reduction with one pass writes its result into the output itself
+    # (direct_out): one launch, no copy; outputs it cannot use (a dtype that
+    # differs, a strided out, out overlapping the input) still get a copy.
+    x = make((32, 1000), torch.float32)
+    v = x.to("vk")
+    with on_gpu():
+        for f in (lambda t: t.sum(1), lambda t: t.mean(0), lambda t: t.amax(1), lambda t: t.argmax(1),
+                  lambda t: t.max(1), lambda t: t.var(1)):
+            f(v)
+            before = tv._native.dispatch_count()
+            got = f(v)
+            assert tv._native.dispatch_count() - before <= 2  # (var: its mean, then the sum)
+            want = f(x)
+            for g, w in zip(got if isinstance(got, tuple) else (got,), want if isinstance(want, tuple) else (want,)):
+                check(g, w, rtol=1e-5, atol=1e-5)
+        out = torch.empty(64, device="vk")[::2]  # strided: a copy
+        torch.sum(v, 1, out=out)
+        check(out, x.sum(1), rtol=1e-5, atol=1e-5)
+        z = v[:, :32].clone()
+        torch.sum(z, 1, out=z[0])  # overlapping: a copy
+    check(z[0], x[:, :32].sum(1), rtol=1e-5, atol=1e-5)
+    with on_gpu():
+        before = tv._native.dispatch_count()
+        v.sum(1)
+        assert tv._native.dispatch_count() - before == 1
+        before = tv._native.dispatch_count()
+        v.max(1)
+        assert tv._native.dispatch_count() - before == 1
