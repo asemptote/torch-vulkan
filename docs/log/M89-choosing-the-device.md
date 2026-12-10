@@ -54,9 +54,8 @@ then becomes the order and selection of the visible devices, as
 `choose_device`'s unit tests (cargo test): the default order, indices, names
 and the error's listing. `tests/python/test_device_select.py` checks that
 `physical_devices()` lists the current device, that `vk:1` is an error, and
-runs subprocesses that
-choose it by index, by its name in capitals and by part of its name, and two
-that choose no device. They choose only the device the tests already run
+runs subprocesses that choose the device by index, by its name in capitals
+and by part of its name, and two that choose no device. They choose only the device the tests already run
 on, since other devices the loader lists may not run torch-vulkan.
 
 On a cluster machine with a Tesla M4 and llvmpipe, each device was chosen by
