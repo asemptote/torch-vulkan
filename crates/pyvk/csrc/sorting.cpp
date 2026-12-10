@@ -128,11 +128,11 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending, at::Tensor* val
   // where they measured faster (on NVIDIA and Intel, slower: M130).
   // TORCH_VK_RADIX_TILE=2048 or 4096 chooses (4096 where shared memory
   // allows).
-  static const bool big = [] {
+  VK_PER_DEVICE(bool, big, [] {
     const char* env = std::getenv("TORCH_VK_RADIX_TILE");
     bool want = env != nullptr ? std::atoi(env) == 4096 : vkt_vendor_id() == 0x1002;
     return want && has_feature(kFeatureShared32K);
-  }();
+  }());
   int64_t tile = big ? 4096 : 2048;
   int64_t tiles = (total + tile - 1) / tile;
   at::Tensor counts = at::empty({256 * tiles}, opts.dtype(at::kInt));
