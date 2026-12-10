@@ -184,6 +184,26 @@ def test_accumulating_index_ops(dtype):
             check(got, want)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int64])
+def test_index_add_rows(dtype):
+    # Whole rows into a contiguous tensor (indexing.cpp's accumulate_rows, as
+    # embedding_bag's sums), in index order as the CPU's loop: exactly equal.
+    # The transposed self takes the element-wise route, for comparison.
+    src = sample((3000, 4, 5), dtype, 1)
+    idx = torch.randint(0, 7, (3000,), generator=torch.Generator().manual_seed(2))
+    cases = [
+        (sample((7, 4, 5), dtype), 0, src),
+        (sample((1, 7, 20), dtype), 1, src.reshape(1, 3000, 20)),
+        (sample((5, 4, 7), dtype).transpose(0, 2), 0, src),
+    ]
+    for self_, dim, s in cases:
+        with on_gpu():
+            got = self_.to("vk").index_add(dim, idx.to("vk"), s.to("vk"))
+            red = self_.to("vk").index_reduce(dim, idx.to("vk"), s.to("vk"), "amax", include_self=False)
+        assert torch.equal(got.cpu(), self_.index_add(dim, idx, s))
+        assert torch.equal(red.cpu(), self_.index_reduce(dim, idx, s, "amax", include_self=False))
+
+
 def test_accumulation_order_matches_cpu_sum():
     # Many float32 values into one bin: the CPU adds them in order, and so do we.
     vals = torch.randn(10000) * 1e3

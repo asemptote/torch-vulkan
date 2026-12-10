@@ -956,6 +956,47 @@ bool scatter_accumulate(const at::Tensor& self, int64_t dim, const at::Tensor& i
   return true;
 }
 
+// index_accumulate's rows: out[index[i]] op= source[i] when each is a
+// contiguous row (dim the first of a contiguous out, as embedding_bag's sums
+// and embedding's backward). Sorts the index's k entries, not every element's
+// offset: for k rows of width w, accumulate sorted k * w offsets, and a
+// 100k x 64 index_add took 270 ms, nearly all of it that sort (#167).
+bool accumulate_rows(const at::Tensor& out, int64_t dim, const at::Tensor& index, const at::Tensor& source,
+                     uint32_t op, bool include_self) {
+  if (out.dim() == 0 || !out.is_contiguous() || accum_label(out.scalar_type()) == nullptr ||
+      source.dim() != out.dim() || !storage_fits(out)) {
+    return false;
+  }
+  for (int64_t d = 0; d < dim; ++d) {
+    if (out.size(d) != 1 || source.size(d) != 1) return false;
+  }
+  int64_t k = index.numel();
+  int64_t width = 1;
+  for (int64_t d = dim + 1; d < out.dim(); ++d) {
+    if (source.size(d) != out.size(d)) return false;
+    width *= out.size(d);
+  }
+  if (k != source.size(dim) || k * width >= kKernelOffsets || width <= 1) {
+    return false;
+  }
+  at::Tensor offs = index_offsets({k}, {{index.reshape({k}), out.size(dim), width}}, out.options(), /*wrap=*/false)
+                        .reshape({1, k})
+                        .contiguous();
+  at::Tensor vals = source.to(out.scalar_type()).contiguous();
+  at::Tensor order = sort_rows(offs, false);
+  SegReduceParams p{};
+  p.dst = gpu_address_out(out);
+  p.offs = gpu_address(offs);
+  p.vals = gpu_address(vals);
+  p.order = gpu_address(order);
+  p.n = static_cast<uint32_t>(k);
+  p.width = static_cast<uint32_t>(width);
+  uint32_t groups = 0;
+  check(vkt_grid_1d(static_cast<uint64_t>(k * width), &groups, &p.stride));
+  dispatch(std::string("segreduce_") + accum_label(out.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
+  return true;
+}
+
 // out = self, then out[index[i] along dim] op= source[i along dim] (index_add, index_reduce).
 bool index_accumulate(const at::Tensor& self, int64_t dim, const at::Tensor& index, const at::Tensor& source,
                       uint32_t op, bool include_self, at::Tensor& out) {
@@ -970,6 +1011,9 @@ bool index_accumulate(const at::Tensor& self, int64_t dim, const at::Tensor& ind
     out.copy_(self);
   }
   if (source.numel() == 0) {
+    return true;
+  }
+  if (accumulate_rows(out, dim, index, source, op, include_self)) {
     return true;
   }
   at::Tensor dst_view = restride_without(out, source.sizes(), dim);
