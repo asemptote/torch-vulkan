@@ -6,28 +6,34 @@
 
 uint16_t f16_bits_rne(float f)
 {
-    // Without branches (M81): both the normal and the subnormal result are
-    // computed and one is selected, so a kernel's loops stay free of
-    // divergent control flow. The bits are the branching version's.
     uint x = bit_cast<uint>(f);
     uint sign = (x >> 16) & 0x8000u;
     uint ax = x & 0x7fffffffu;
+    if (ax >= 0x7f800000u)
+        return uint16_t(sign | (ax > 0x7f800000u ? 0x7e00u : 0x7c00u));  // NaN, inf
+    if (ax >= 0x477ff000u)
+        return uint16_t(sign | 0x7c00u);  // >= 65520 rounds to inf
     uint e = ax >> 23;
-    bool normal = ax >= 0x38800000u;
-    // normal half: q = (e - 112) 2^10 + mant 2^-13, remainder in 13 bits;
-    // subnormal (or zero): units of 2^-24, shift 126 - e (14 to 24; 25 and
-    // above round to zero, and 25 gives that without an oversized shift)
-    uint mant = ax & 0x7fffffu;
-    uint sh = select(normal, 13u, min(126u - min(e, 126u), 25u));
-    uint mm = select(normal, mant, mant | 0x800000u);
-    uint q = (mm >> sh) + select(normal, (e - 112u) << 10, 0u);
-    uint rem = mm & ((1u << sh) - 1u);
-    uint halfway = 1u << (sh - 1u);
-    // round to nearest even (as uint arithmetic: || and && would branch); a
-    // carry into the exponent is still correct
-    q += select(rem > halfway, 1u, 0u) | (select(rem == halfway, 1u, 0u) & q & 1u);
-    q = select(ax >= 0x477ff000u, 0x7c00u, q);  // >= 65520 rounds to inf
-    q = select(ax > 0x7f800000u, 0x7e00u, q);   // NaN (inf: 0x7c00 above)
+    uint q, rem, halfway;
+    if (ax >= 0x38800000u)
+    {  // normal half
+        uint mant = ax & 0x7fffffu;
+        q = ((e - 112u) << 10) | (mant >> 13);
+        rem = mant & 0x1fffu;
+        halfway = 0x1000u;
+    }
+    else
+    {  // subnormal half (or zero): units of 2^-24
+        if (e < 102u)
+            return uint16_t(sign);
+        uint mant = (ax & 0x7fffffu) | 0x800000u;
+        uint s = 126u - e;
+        q = mant >> s;
+        rem = mant & ((1u << s) - 1u);
+        halfway = 1u << (s - 1u);
+    }
+    if (rem > halfway || (rem == halfway && (q & 1u) != 0u))
+        q += 1u;  // a carry into the exponent is still correct
     return uint16_t(sign | q);
 }
 
@@ -42,7 +48,8 @@ half to_half(float f)
 // normal float32, and so is m * 2^-24.
 float f32_from_f16_bits(uint h)
 {
-    // (without branches, M81: both results computed, one selected)
+    // (without branches, M81: both results computed, one selected; a
+    // select in place of the branches halved float16 batch norm on the L40S)
     uint sign = (h & 0x8000u) << 16;
     uint e = (h >> 10) & 0x1fu;
     uint m = h & 0x3ffu;
