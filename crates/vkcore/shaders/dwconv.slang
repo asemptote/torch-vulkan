@@ -6,7 +6,7 @@
 //     y[n, g M + m, od, oh, ow] = sum_{j, t} w[g M + m, j, t] x[n, g CG + j, i(o, t)] (+ bias)
 //   for the input channels j of the group (CG of them: 1 for a depthwise
 //   convolution; more for a convolution with few output channels, which
-//   this takes too, without im2col columns: docs/log/M73),
+//   this takes too, without im2col columns: docs/log/M75),
 //   and within each the taps t = (kd, kh, kw) in order, the bias added last.
 //   MODE 1, the weight's gradient: one workgroup per (tap, output channel),
 //     gw[c M + m, t] = sum_{n, o} gy[n, c M + m, o] x[n, c, i(o, t)],

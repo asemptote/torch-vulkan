@@ -1,4 +1,4 @@
-# Convolutions with few output channels, summed directly (M73)
+# Convolutions with few output channels, summed directly (M75)
 
 Issue #128 (the model benchmarks, M63). After dlrm (M65), the slowest model
 against CUDA was TorchBench's `pytorch_stargan`: 62.4 ms on vk for CUDA's

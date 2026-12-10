@@ -360,7 +360,7 @@ at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std
 // order) instead of im2col columns and a product: there, columns Cg K times
 // the input's size are written and read again for a product of only Cog
 // rows (StarGAN's last convolution, 64 channels to 3 by 7 x 7 taps, took 24
-// ms on an L40S for CUDA's 0.9: docs/log/M73). 16 on NVIDIA and AMD GPUs,
+// ms on an L40S for CUDA's 0.9: docs/log/M75). 16 on NVIDIA and AMD GPUs,
 // where it was measured faster up to 16 (and mostly beyond); 4 elsewhere,
 // where it is not measured but the products' tiles of 16 rows would be
 // three-quarters empty. TORCH_VK_CONV_FEW=n sets it (0: never).

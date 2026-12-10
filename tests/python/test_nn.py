@@ -245,7 +245,7 @@ FEW_OUTPUTS_CASES = [
 @pytest.mark.parametrize("dims,cin,cout,k,stride,pad,dil,groups,n", FEW_OUTPUTS_CASES)
 def test_conv_few_outputs(dims, cin, cout, k, stride, pad, dil, groups, n):
     # up to 4 output channels per group (16 on NVIDIA and AMD GPUs): summed
-    # directly by shaders/dwconv.slang (one launch, no im2col columns: M73),
+    # directly by shaders/dwconv.slang (one launch, no im2col columns: M75),
     # forward and backward (sizes too small for conv4s, which takes stride-1
     # convolutions first on Intel and Arm GPUs)
     fn, x, w, b = few_outputs_case(dims, cin, cout, k, stride, pad, dil, groups, n)
@@ -277,7 +277,7 @@ def test_conv_few_outputs_dtypes(dtype):
 
 def test_conv_few_outputs_by_columns():
     # TORCH_VK_CONV_FEW=0: few output channels by im2col columns and a
-    # product (the route before M73, and still for more channels), in a
+    # product (the route before M75, and still for more channels), in a
     # subprocess
     script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
               "import test_nn as t\n"
