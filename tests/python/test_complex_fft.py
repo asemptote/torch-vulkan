@@ -205,3 +205,30 @@ def test_irfft_long_rows(dtype):
         want = torch.fft.irfft(x.to(torch.complex128), n=n).to(got.dtype)
         tol = 2e-6 if dtype == torch.complex64 else 1e-13
         check(got, want, rtol=0, atol=tol * want.abs().max().item())
+
+
+@pytest.mark.parametrize("dtype", COMPLEX)
+@pytest.mark.parametrize("n", [3, 6, 7, 9, 10, 15, 25, 35, 49, 60, 105, 343, 360, 1000, 1001, 1536, 2000, 2016])
+@pytest.mark.parametrize("batch", [1, 5, 700])
+def test_fft_mixed_radix(dtype, n, batch):
+    # lengths 2^a 3^b 5^c 7^d in shared memory (fft.slang FFT_MIXED; complex128
+    # from 1024 and 1001 = 7 11 13 by Bluestein): one or several rows per
+    # workgroup, a partial last block of rows
+    x = make_complex((batch, n), dtype, 11)
+    with on_gpu():
+        got = torch.fft.fft(x.to("vk"))
+        back = torch.fft.ifft(got)
+    check(got, torch.fft.fft(x), **fft_tol(dtype, n))
+    check(back, x, **fft_tol(dtype, n))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("n", [12, 90, 1000, 1050])
+def test_real_transforms_mixed_radix(dtype, n):
+    # even lengths at half length (6, 45, 500, 525: mixed radix)
+    x = make((4, n), dtype, 3)
+    with on_gpu():
+        spec = torch.fft.rfft(x.to("vk"))
+        back = torch.fft.irfft(spec, n)
+    check(spec, torch.fft.rfft(x), **fft_tol(dtype, n))
+    check(back, x, **fft_tol(dtype, n))
