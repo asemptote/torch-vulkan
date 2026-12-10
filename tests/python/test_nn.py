@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _util import MAX_NUMEL, check, make, on_gpu
+from _util import HAS_FLOAT64, MAX_NUMEL, check, make, on_gpu
 
 import torch_vulkan as tv
 
@@ -314,6 +314,64 @@ def test_batch_norm_with_update_16bit(dtype, params):
             torch.testing.assert_close(g.cpu().to(e.dtype), e, **tol)
         check(vrm, rm, **tol)
         check(vrv, rv, **tol)
+
+
+def _strided(t):
+    # t's values in a strided view (every other element of a larger tensor)
+    big = torch.zeros(2 * t.numel(), dtype=t.dtype, device=t.device)
+    v = big[::2]
+    v.copy_(t)
+    return v
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64], ids=str)
+@pytest.mark.parametrize("params", ["same", "float32", "none"])
+@pytest.mark.parametrize("training", [False, True], ids=["eval", "train"])
+def test_batch_norm_channel_arithmetic_in_one_launch(dtype, params, training):
+    # Batch norm's per-channel arithmetic (scale, shift, saved and running
+    # statistics) in one launch (bnparams.slang, #161): the bits of the
+    # element-wise route it replaces, which strided parameters still take.
+    if dtype == torch.float64 and not HAS_FLOAT64:
+        pytest.skip("no float64")
+    if dtype in _HALF16 and not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    if params == "float32" and dtype in (torch.float32, torch.float64):
+        pytest.skip("not a mixed case")
+    if params == "none" and not training:
+        pytest.skip("eval needs running statistics")
+    pdt = dtype if params != "float32" else torch.float32
+    c = 7
+    x = (make((5, c, 6, 3), torch.float32) * 2 + 3).to(dtype).to("vk")
+    w, b = make((c,), torch.float32, 1).to(pdt), make((c,), torch.float32, 2).to(pdt)
+    rm, rv = (make((c,), torch.float32, 3) * 3).to(pdt), (make((c,), torch.float32, 4).abs() + 0.5).to(pdt)
+    for keep_w, keep_b, keep_stats in [(True, True, True), (True, False, True), (False, True, False),
+                                       (False, False, True)]:
+        if not keep_stats and not training:
+            continue
+        if params == "none":
+            keep_w = keep_b = False
+        outs = []
+        for route in (lambda t: t.to("vk"), lambda t: _strided(t.to("vk"))):
+            ww, bb = (route(w) if keep_w else None), (route(b) if keep_b else None)
+            vrm, vrv = (route(rm), route(rv)) if keep_stats else (None, None)
+            with on_gpu():
+                tv.synchronize()
+                before = tv._native.dispatch_count()
+                r = torch.ops.aten._native_batch_norm_legit(x, ww, bb, vrm, vrv, training, 0.1, 1e-5) \
+                    if keep_stats else torch.ops.aten._native_batch_norm_legit(x, ww, bb, training, 0.1, 1e-5)
+                tv.synchronize()
+                n = tv._native.dispatch_count() - before
+            outs.append(([t.cpu() for t in r] + ([vrm.cpu(), vrv.cpu()] if keep_stats else []), n))
+        (fused, nf), (wide, nw) = outs
+        for g, e in zip(fused, wide):
+            assert g.dtype == e.dtype
+            assert torch.equal(g.view(-1), e.view(-1)) or (g.isnan() == e.isnan()).all() and torch.equal(
+                g[~g.isnan()], e[~e.isnan()])
+        # (eval: the per-channel launch and the output's; training: the
+        # moments' too)
+        assert nf <= (3 if training else 2), (nf, nw)
+        if keep_w or keep_b or keep_stats:  # (else nothing strided: both fused)
+            assert nf < nw, (nf, nw)
 
 
 # (dtype: the capabilities bit of its 16-bit kernels, 4 float16, 2 int16 storage)

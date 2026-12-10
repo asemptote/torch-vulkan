@@ -16,7 +16,10 @@
 //             plane rotations are appended to the log; a pass stops before an
 //             iteration that would overflow it (state: 0 l, 1 iterations of
 //             l, 2 rotations logged, 3 done, 4 failed, 5 scaled) and the host
-//             runs ROT, then QL again.
+//             runs ROT, then QL again. With or without LOG, a pass does at
+//             most cap rotations' worth of iterations (at least one
+//             iteration), so that no dispatch runs long; the host calls
+//             again until state 3 is set.
 //   ROT       Z^T <- the logged rotations applied to rows i, i + 1 of Z^T,
 //             one thread per column of Z^T (a row of Z): coalesced, with the
 //             row a chain of rotations shares kept in a register. Grid
@@ -54,7 +57,7 @@ struct Params
     R* logcs;
     int* state;
     uint n;
-    uint cap;    // rotations per matrix in the log
+    uint cap;    // rotations per matrix per QL pass (with LOG, the log's size)
     uint groups; // ROT: workgroups along x
     uint pad;
 };
@@ -151,7 +154,7 @@ void ql(uint t, uint z)
     {
         int* logi = p.logi + z * p.cap;
         R* logcs = p.logcs + z * 2 * p.cap;
-        int n = int(un), nlog = 0;
+        int n = int(un), nlog = 0, work = 0;
         int l = st[0], iter = st[1];
         R eps = epsilon(), tiny = min_normal();
         // T scaled to largest |entry| 1 on the first pass (as LAPACK's
@@ -194,8 +197,14 @@ void ql(uint t, uint z)
                 iter = 0;
                 continue;
             }
-            if (LOG != 0 && nlog + (m - l) > int(p.cap))
-                break;  // the log is full: the host applies it and calls again
+            // (a pass's budget: at most cap rotations, at least one
+            // iteration's; then the host applies the log, if any, and calls
+            // again. It bounds the dispatch's time as well as the log: a
+            // single thread's QL of n = 1000 took about 2 s on Intel's
+            // HD 530, long enough for i915 to reset the GPU, #118.)
+            if (work > 0 && work + (m - l) > int(p.cap))
+                break;
+            work += m - l;
             if (iter >= 60)
             {
                 st[4] = 1;  // no convergence (LAPACK's info > 0)

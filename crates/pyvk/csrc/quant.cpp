@@ -250,8 +250,101 @@ at::Tensor dyn_quant_pack_4bit_weight(const at::Tensor& weights, const at::Tenso
   return at::cat(parts, 0);
 }
 
-at::Tensor dyn_quant_matmul_4bit(const at::Tensor& inp, const at::Tensor& packed_weights, int64_t block_size,
+// KleidiAI's layout of packed 4-bit weights: what the CPU's
+// _dyn_quant_pack_4bit_weight makes on Arm CPUs with dot products, where
+// PyTorch is built with KleidiAI (64-bit Termux's is; #104). A uint8 tensor,
+// where the reference layout is float32. KleidiAI f68e4fe (PyTorch 2.15's):
+// kai_rhs_pack_nxk_qsi4cxp_qs4cxs1s0 for channelwise weights (float32
+// scales) and kai_rhs_pack_nxk_qsi4c32p_qsu4c32s1s0 for groupwise ones
+// (bfloat16 scales), both with nr = 8, kr = 16, sr = 2 (the ukernels
+// kai_kernels.cpp packs for): blocks of 8 output rows, each the rows' 4-bit
+// values interleaved, then per-row sums, scales and the bias (zeros
+// without one).
+int64_t kleidi_packed_bytes(int64_t n, int64_t k, int64_t bl) {
+  int64_t blocks = (n + 7) / 8;
+  if (bl == k) {
+    int64_t k32 = (k + 31) / 32 * 32;
+    return blocks * 8 * (k32 / 2 + 12);
+  }
+  return blocks * 8 * ((bl / 2 + 2) * (k / bl) + 8);
+}
+
+// The reference layout (float32: the weights' bytes, the scales, the bias)
+// of KleidiAI-packed weights, rearranged on the GPU: each 4-bit value's
+// byte and nibble in KleidiAI's layout is a function of its (row, k), the
+// inverse of the packing routines' loops. Read through the bytes as int32
+// words, so that no 8-bit storage is needed. The bias is always present
+// (KleidiAI stores zeros where there was none): adding it changes nothing
+// but a -0.0 to 0.0.
+at::Tensor kleidi_to_reference(const at::Tensor& packed, int64_t n, int64_t k, int64_t bl) {
+  auto opts = packed.options().dtype(at::kInt);
+  at::Tensor words = packed.contiguous().view(at::kInt);  // (sizes are multiples of 4 bytes)
+  at::Tensor row = at::arange(n, opts).view({n, 1});
+  at::Tensor col = at::arange(k, opts).view({1, k});
+  at::Tensor blk = at::floor_divide(row, 8), lane = at::remainder(row, 8);
+  // The byte at offsets `off` (int32), as int32 values 0..255.
+  auto bytes_at = [&](const at::Tensor& off) {
+    at::Tensor w = words.index_select(0, at::floor_divide(off, 4).reshape({-1})).view(off.sizes());
+    at::Tensor shift = at::mul(at::remainder(off, 4), 8);
+    return at::bitwise_and(at::bitwise_right_shift(w, shift), 255);
+  };
+  // The int32 word at 4-aligned offsets `off`, as float32.
+  auto float_at = [&](const at::Tensor& off) {
+    return words.index_select(0, at::floor_divide(off, 4).reshape({-1})).view(off.sizes()).view(at::kFloat);
+  };
+  at::Tensor nib, scales, bias;
+  if (bl == k) {
+    int64_t k32 = (k + 31) / 32 * 32, stride = 8 * (k32 / 2 + 12);
+    // byte (k0, k0 + 16) at ((t / 8) * 8 + lane) * 8 + t % 8 of the row's
+    // block, t = 16 (k / 32) + k % 16; the low nibble for k % 32 < 16
+    at::Tensor r = at::remainder(col, 32);
+    at::Tensor t = at::add(at::mul(at::floor_divide(col, 32), 16), at::remainder(r, 16));
+    at::Tensor off = at::add(at::mul(blk, stride),
+                             at::add(at::mul(at::add(at::mul(at::floor_divide(t, 8), 8), lane), 8), at::remainder(t, 8)));
+    at::Tensor b = bytes_at(off);
+    // (stored as the signed value: the unsigned one ^ 8)
+    nib = at::bitwise_xor(at::bitwise_and(at::where(at::ge(r, 16), at::bitwise_right_shift(b, 4), b), 15), 8);
+    at::Tensor base = at::add(at::mul(blk, stride), 4 * k32 + 32).view({n});
+    scales = at::mul(float_at(at::add(base, at::mul(lane.view({n}), 4))), 16.0f);  // (stored as scale / 16)
+    bias = float_at(at::add(at::add(base, 32), at::mul(lane.view({n}), 4)));
+  } else {
+    int64_t nb = k / bl, per_block = 8 * (bl / 2) + 16, stride = nb * per_block + 64;
+    // a uint16 per (32-value chunk c, segment s of 8 values, lane, pair w):
+    // nibbles (k0, k0 + 16, k0 + 1, k0 + 17) from the lowest bits
+    at::Tensor qb = at::floor_divide(col, bl), kk = at::remainder(col, bl);
+    at::Tensor r = at::remainder(kk, 32), u = at::remainder(r, 16);
+    at::Tensor in_block = at::add(at::add(at::mul(at::floor_divide(kk, 32), 128), at::mul(at::floor_divide(u, 8), 64)),
+                                  at::add(at::mul(lane, 8), at::add(at::mul(at::floor_divide(at::remainder(u, 8), 2), 2),
+                                                                    at::remainder(u, 2))));
+    at::Tensor off = at::add(at::add(at::mul(blk, stride), at::mul(qb, per_block)), in_block);
+    at::Tensor b = bytes_at(off);
+    nib = at::bitwise_xor(at::bitwise_and(at::where(at::ge(r, 16), at::bitwise_right_shift(b, 4), b), 15), 8);
+    // bfloat16 scales after each block's values: (lane, block) -> float32 bits
+    at::Tensor qcol = at::arange(nb, opts).view({1, nb});
+    at::Tensor soff = at::add(at::add(at::mul(blk, stride), at::mul(qcol, per_block)), at::add(at::mul(lane, 2), 8 * (bl / 2)));
+    at::Tensor bits = at::bitwise_or(bytes_at(soff), at::bitwise_left_shift(bytes_at(at::add(soff, 1)), 8));
+    scales = at::bitwise_left_shift(bits, 16).view(at::kFloat);
+    bias = float_at(at::add(at::add(at::mul(blk, stride), nb * per_block + 32), at::mul(lane, 4)).view({n}));
+  }
+  // the reference bytes: k even in the low nibble
+  at::Tensor pairs = nib.view({n, k / 2, 2});
+  at::Tensor wbytes = at::bitwise_or(pairs.select(2, 0), at::bitwise_left_shift(pairs.select(2, 1), 4));
+  return at::cat({wbytes.reshape({-1}).to(at::kFloat), scales.reshape({-1}), bias.reshape({-1})}, 0);
+}
+
+at::Tensor dyn_quant_matmul_4bit(const at::Tensor& inp, const at::Tensor& packed_in, int64_t block_size,
                                  int64_t in_features, int64_t out_features) {
+  // KleidiAI's layout (uint8; the reference layout is float32): rearranged
+  // into the reference layout first
+  at::Tensor packed_weights = packed_in;
+  if (packed_in.scalar_type() == at::kByte && is_vk(packed_in) && is_vk(inp) && in_features % 2 == 0 &&
+      (block_size == in_features || (!(block_size % 32) && !(in_features % block_size)))) {
+    TORCH_CHECK(packed_in.numel() == kleidi_packed_bytes(out_features, in_features, block_size),
+                "_dyn_quant_matmul_4bit: uint8 packed weights (KleidiAI's layout) of ", packed_in.numel(),
+                " bytes, expected ", kleidi_packed_bytes(out_features, in_features, block_size), " for ",
+                out_features, " x ", in_features, " in blocks of ", block_size);
+    packed_weights = kleidi_to_reference(packed_in, out_features, in_features, block_size);
+  }
   // (ATen/native/LinearAlgebra.cpp _dyn_quant_matmul_4bit_cpu)
   auto M = inp.size(0);
   TORCH_CHECK(inp.dtype() == at::kFloat || (inp.dtype() == at::kBFloat16 && block_size == in_features),
