@@ -227,6 +227,15 @@ fn device_name() -> PyResult<String> {
     Ok(py_runtime()?.ctx.device_name.clone())
 }
 
+/// Every Vulkan device the loader finds, as (name, kind) in its order,
+/// without starting torch-vulkan's device (`TORCH_VK_DEVICE` counts in it).
+#[pyfunction]
+fn physical_devices() -> PyResult<Vec<(String, String)>> {
+    vkcore::physical_devices()
+        .map(|list| list.into_iter().map(|d| (d.name, d.kind.to_string())).collect())
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+}
+
 /// Kernels dispatched so far (for profiling: launches per op).
 #[pyfunction]
 fn dispatch_count() -> PyResult<u64> {
@@ -369,6 +378,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(barrier_mode, m)?)?;
     m.add_function(wrap_pyfunction!(set_barrier_mode, m)?)?;
     m.add_function(wrap_pyfunction!(device_name, m)?)?;
+    m.add_function(wrap_pyfunction!(physical_devices, m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_count, m)?)?;
     m.add_function(wrap_pyfunction!(record_fallback, m)?)?;
     m.add_function(wrap_pyfunction!(cpu_fallback_enabled, m)?)?;
