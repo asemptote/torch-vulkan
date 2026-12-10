@@ -340,6 +340,40 @@ def test_conv_few_outputs_by_columns():
     assert out.stdout.strip().splitlines()[-1] == "ok"
 
 
+@pytest.mark.parametrize("dims,cin,cout,n,size,bias", [
+    (2, 16, 12, 3, (9, 7), True), (2, 40, 8, 2, (6, 6), False), (1, 8, 12, 4, (33,), True),
+    (3, 6, 10, 2, (3, 4, 5), False), (2, 5, 16, 1, (1, 1), True)])
+def test_conv_pointwise(dims, cin, cout, n, size, bias):
+    # 1 x 1, stride 1, no padding, one group, 8 to 16 output channels: one
+    # batched product reading x in place (M93), forward and backward (the
+    # input gradient is such a convolution where the input has 8 to 16
+    # channels)
+    x = make((n, cin) + size, torch.float32)
+    w = make((cout, cin) + (1,) * dims, torch.float32, 1)
+    b = make((cout,), torch.float32, 2)
+    conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
+    if bias:
+        compare_with_cpu(lambda x, w, b: conv(x, w, b), x, w, b)
+    else:
+        compare_with_cpu(lambda x, w: conv(x, w), x, w)
+    # a non-contiguous input
+    xt = make((n,) + size + (cin,), torch.float32).movedim(-1, 1)
+    compare_with_cpu(lambda x, w: conv(x, w), xt, w)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16,
+                                   pytest.param(torch.float64, marks=pytest.mark.float64)], ids=str)
+def test_conv_pointwise_dtypes(dtype):
+    x, w, b = make((3, 24, 10, 9), dtype), make((16, 24, 1, 1), dtype, 1), make((16,), dtype, 2)
+    want = F.conv2d(x.double(), w.double(), b.double())
+    with on_gpu():
+        got = F.conv2d(x.to("vk"), w.to("vk"), b.to("vk"))
+    if dtype == torch.float64:
+        check(got, want, rtol=1e-12, atol=1e-12)
+    else:
+        check(got, want.to(dtype), rtol=2 * torch.finfo(dtype).eps, atol=3e-2)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True), (4, 3, True), (8, 2, False)])
 def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
