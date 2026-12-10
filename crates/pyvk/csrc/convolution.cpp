@@ -477,7 +477,7 @@ static_assert(sizeof(ConvcmwParams) == 88, "must match shaders/convcmw.slang");
 // pieces enough to fill the GPU, whose float32 sums are added up
 // in a fixed order (a sum over the pieces) and rounded once as they are
 // copied into the weight's layout. Needs C a multiple of 8 and stride 1
-// (OH OW not a multiple of 8: g read one value at a time, M112).
+// (OH OW not a multiple of 8, at least 64: g read one value at a time, M112).
 // Returns an undefined tensor where it does not apply.
 at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize,
                                 at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
@@ -500,7 +500,15 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   }
   at::Tensor xl = x.permute({0, 2, 3, 1});
   at::Tensor xc = xl.contiguous(), gc = g.contiguous();  // [N, H, W, C], [N, Co, OH, OW]
-  bool aligned = L % 8 == 0;  // (else g read one value at a time)
+  // (OH OW not a multiple of 8: g read one value at a time, which for
+  // ResNet's 14 x 14 outputs took 0.190 ms against the rows' 0.215 on the
+  // L40S, but for its 7 x 7 ones 0.214 against 0.185: not for fewer than 64
+  // positions, whose pieces of 8 cross from one sample's row into the next
+  // too often)
+  bool aligned = L % 8 == 0;
+  if (!aligned && L < 64) {
+    return {};
+  }
   if (gpu_address(xc) % 16 != 0 || (aligned && gpu_address(gc) % 16 != 0)) {
     return {};
   }

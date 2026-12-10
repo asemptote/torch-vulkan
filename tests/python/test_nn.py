@@ -544,12 +544,13 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     (2, 16, 16, (12, 12), (3, 3), 1, 2, 2, "contiguous"),      # dilation 2
     (2, 32, 64, (16, 16), (3, 3), 1, 1, 1, "channels_last"),
     (64, 8, 16, (8, 8), (3, 3), 1, 1, 1, "contiguous"),        # a long sum: several pieces
-    # OH OW not a multiple of 8: g read one value at a time, pieces of 8
-    # positions crossing from one sample's row into the next (M112)
-    (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),
-    (5, 16, 32, (5, 3), (3, 3), 1, 1, 1, "contiguous"),
+    # OH OW not a multiple of 8 (64 or more): g read one value at a time,
+    # pieces of 8 positions crossing from one sample's row into the next (M112)
+    (2, 64, 64, (11, 9), (3, 3), 1, 1, 1, "contiguous"),
+    (5, 16, 32, (13, 5), (3, 3), 1, 1, 1, "contiguous"),
     (3, 32, 136, (14, 14), (3, 3), 1, 1, 1, "channels_last"),
-    (64, 8, 16, (7, 7), (3, 3), 1, 1, 1, "contiguous"),        # several pieces, each ending mid-row
+    (64, 8, 16, (9, 9), (3, 3), 1, 1, 1, "contiguous"),        # several pieces, each ending mid-row
+    (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),        # fewer than 64 positions: the rows
 ])
 def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, dil, layout):
     # Where 16-bit products run on cooperative matrices, 2-D weight gradients
