@@ -18,6 +18,10 @@ authors = [{ name = "Asem Wardak" }]
 Repository = "https://github.com/asemptote/torch-vulkan"
 Issues = "https://github.com/asemptote/torch-vulkan/issues"
 
+# torch.compile(model, backend="vk_graphs"): python/torch_vulkan/_compile.py
+[project.entry-points.torch_dynamo_backends]
+vk_graphs = "torch_vulkan._compile:vk_graphs"
+
 [project.optional-dependencies]
 test = ["pytest", "numpy"]
 

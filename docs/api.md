@@ -329,4 +329,11 @@ Read by `benchmarks/*.py` and `tests/python`, not by the library.
 
 The default Inductor backend has no code generator for `"vk"`;
 `torch.compile(model, backend="eager")` and `backend="aot_eager"` work, without
-fusion. A fusing backend is planned for 0.3.0.
+fusion. `backend="vk_graphs"` captures each graph Dynamo produces into a
+[graph](#graphs) and replays it, as `mode="reduce-overhead"` does on CUDA:
+no fusion either, but no host cost per kernel, which is most of the time of
+small models and per-token decoding steps. It replays inference only
+(`torch.no_grad()` or `torch.inference_mode()`, or inputs that need no
+gradient); graphs that need gradients, draw random numbers or read values
+back to the host run eagerly. Parameters are used in place; other inputs are
+copied in, and copied back where the graph changes them. A fusing backend is planned for 0.3.0.

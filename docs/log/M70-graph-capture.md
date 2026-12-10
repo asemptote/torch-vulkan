@@ -99,6 +99,22 @@ capturing, with an error that says so, and `torch_vulkan.graph` abandons the
 capture when the block raises. The device error word is created before the
 capture starts, because creating it needs a synchronise.
 
+## torch.compile(backend="vk_graphs")
+
+`python/torch_vulkan/_compile.py`, registered through the
+`torch_dynamo_backends` entry point. For each input signature (shapes,
+strides, dtypes, non-tensor arguments, and the addresses of parameters and
+other inputs Dynamo marks static), a Dynamo graph runs eagerly once, as the
+warm-up, then is captured on copies of its non-static inputs. A later call
+copies its inputs in, replays, copies back the inputs the graph changes in
+place (found by their version counters moving during the warm-up), and
+returns copies of the outputs, so that a caller keeping an output does not
+see it overwritten by the next replay. Graphs that need gradients, draw
+random numbers (the generator moved during the warm-up), or fail to capture
+run eagerly from then on, as `backend="eager"`. Training through graphs
+needs AOT autograd's forward and backward graphs captured separately, and
+graph-safe random offsets: both later steps.
+
 ## Limitations
 
 - **Random numbers repeat.** Random kernels take their seed and offset as
