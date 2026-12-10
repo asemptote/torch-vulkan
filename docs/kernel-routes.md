@@ -75,10 +75,11 @@ take the forward routes above. Phases were measured on the Mali-G57,
 HD 530, lavapipe and L40S (M46). The weight gradient is im2col columns
 and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
 (`TORCH_VK_DWCONV=0`: the columns); in float16 and bfloat16 where `convcm`
-runs, for stride 1, C a multiple of 8 and OH OW a multiple of 8 or at
-least 64, `convcmw`: the same implicit product with the sum over positions
-in pieces, added up in float32 and rounded once (M110, M112). Convolution products stay in float32 at every
-`float32_matmul_precision`.
+runs, `convcmw`: the same implicit product with the sum over positions in
+pieces, added up in float32 and rounded once, for OH OW a multiple of 8 or
+at least 64 and either stride 1 with C a multiple of 8 or C not one (each
+value read on its own, e.g. ResNet's stem) (M110, M112). Convolution
+products stay in float32 at every `float32_matmul_precision`.
 
 ## FFT
 
