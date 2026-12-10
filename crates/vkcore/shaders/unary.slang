@@ -61,8 +61,8 @@ T apply(T x)
     case UNARY_TRUNC: return trunc(x);
     case UNARY_ROUND: return m_round_even(x);
     case UNARY_FRAC: return x - trunc(x);
-    case UNARY_EXP: return m_exp(x);
-    case UNARY_LOG: return m_log(x);
+    case UNARY_EXP: return m_exp_cr(x);  // (correctly rounded, #54)
+    case UNARY_LOG: return m_log_cr(x);
     case UNARY_SIN: return m_sin(x);
     case UNARY_COS: return m_cos(x);
     case UNARY_TANH: return m_tanh(x);
@@ -88,9 +88,10 @@ T apply(T x)
     case UNARY_DIGAMMA: return m_digamma(x);
     case UNARY_SINC: return m_sinc(x);
     // (activations as the CPU's formulas, #54: x / (1 + e^-x), and mish's
-    // log1p(e^x), which overflows to x * tanh(inf) = x as the CPU's does)
-    case UNARY_SILU: return m_div(x, T(1) + m_exp(-x));
-    case UNARY_MISH: return x * m_tanh(m_log1p(m_exp(x)));
+    // log1p(e^x), which overflows to x * tanh(inf) = x as the CPU's does;
+    // with the exp and log ops' correctly rounded e^x and ln x)
+    case UNARY_SILU: return m_div(x, T(1) + m_exp_cr(-x));
+    case UNARY_MISH: return x * m_tanh(m_log1p(m_exp_cr(x)));
     case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf(x * LIT(0.7071067811865476)));
     case UNARY_GELU_TANH: {
         T inner = LIT(0.7978845608028654) * (x + LIT(0.044715) * (x * x * x));  // (the CPU's order)
@@ -99,7 +100,7 @@ T apply(T x)
     case UNARY_LOG_SIGMOID: return -m_softplus(-x);
     case UNARY_SOFTPLUS: {  // beta = alpha, threshold = beta
         T b = T(alpha()), bx = b * x;
-        return bx > T(beta()) ? x : m_div(m_log1p(m_exp(bx)), b);  // (the CPU's formula)
+        return bx > T(beta()) ? x : m_div(m_log1p(m_exp_cr(bx)), b);  // (the CPU's formula)
     }
     case UNARY_ELU:  // alpha, scale = beta, input_scale = gamma
         return x > T(0) ? T(beta()) * x : T(beta()) * T(alpha()) * m_expm1(x * T(gamma()));
@@ -107,7 +108,7 @@ T apply(T x)
         if (isnan(x)) return x;  // explicit: float64 comparisons with NaN are not trusted to be false
         T z = x;
         if (T(gamma()) != T(0)) z = z < T(alpha()) ? T(alpha()) : (z > T(1) - T(alpha()) ? T(1) - T(alpha()) : z);  // NaN stays
-        return m_log(m_div(z, T(1) - z));
+        return m_log_cr(m_div(z, T(1) - z));
     }
     case UNARY_HARDTANH:
         // (NaN tested first: NVIDIA's compiler turns these selects into

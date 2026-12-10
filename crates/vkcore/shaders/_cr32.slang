@@ -1,0 +1,337 @@
+// Correctly rounded float32 e^x and ln x (#54, docs/log/M141), on any GPU:
+// no float64, no FMA (the shaders are compiled with -fp-mode precise, so the
+// error-free transformations of _math32.slang are not reassociated), and
+// float32 addition and multiplication are correctly rounded in Vulkan.
+//
+// Each has a fast path in double-float arithmetic (hi + lo, about 2^-47
+// relative) followed by Ziv's rounding test: the result is returned if the
+// value plus or minus the error bound rounds to the same float. Otherwise
+// (about 1 input in 2^19) a slow path redoes the evaluation in triple-float
+// arithmetic (about 2^-66) and rounds that. tests/python/test_cr32.py and
+// tools/dev/cr32_check.py check every float32 input against a reference
+// rounded from float64 (and mpmath where float64 is not enough).
+//
+// The constants (2^(j/64), ln of the reciprocal table, ln 2, 1/k, 1/k!) are
+// tools/dev/cr32_tables.py's, as float bits.
+
+#pragma once
+#include "_cr32_tables.slang"
+
+float cr32_f(uint b) { return bit_cast<float>(b); }
+float2 cr32_f2(uint a, uint b) { return float2(bit_cast<float>(a), bit_cast<float>(b)); }
+float3 cr32_f3(uint a, uint b, uint c) { return float3(bit_cast<float>(a), bit_cast<float>(b), bit_cast<float>(c)); }
+
+// ---------------------------------------------------------------- double-float
+
+// a + b exactly, for |a| >= |b| (or a == 0)
+float2 cr32_fast_two_sum(float a, float b)
+{
+    float s = a + b;
+    return float2(s, b - (s - a));
+}
+
+float2 ff_add(float2 a, float2 b)
+{
+    float2 s = two_sum32(a.x, b.x);
+    float2 t = two_sum32(a.y, b.y);
+    s.y += t.x;
+    s = cr32_fast_two_sum(s.x, s.y);
+    s.y += t.y;
+    return cr32_fast_two_sum(s.x, s.y);
+}
+
+float2 ff_mul(float2 a, float2 b)
+{
+    float2 p = two_prod32(a.x, b.x);
+    p.y += a.x * b.y + a.y * b.x;
+    return cr32_fast_two_sum(p.x, p.y);
+}
+
+// ---------------------------------------------------------------- triple-float
+
+// a + b + c (exactly) as hi + mid + lo
+float3 tf_renorm(float a, float b, float c)
+{
+    float2 t = two_sum32(b, c);
+    float2 u = two_sum32(a, t.x);
+    float2 v = two_sum32(u.y, t.y);
+    float2 w = two_sum32(u.x, v.x);
+    return float3(w.x, w.y, v.y);
+}
+
+float3 tf_add(float3 a, float3 b)
+{
+    float2 s = two_sum32(a.x, b.x);
+    float2 t = two_sum32(a.y, b.y);
+    float2 m = two_sum32(s.y, t.x);
+    float lo = ((a.z + b.z) + t.y) + m.y;
+    return tf_renorm(s.x, m.x, lo);
+}
+
+float3 tf_mul(float3 a, float3 b)
+{
+    float2 p00 = two_prod32(a.x, b.x);
+    float2 p01 = two_prod32(a.x, b.y);
+    float2 p10 = two_prod32(a.y, b.x);
+    float lo = ((a.x * b.z + a.z * b.x) + a.y * b.y) + (p01.y + p10.y);
+    float2 m = two_sum32(p01.x, p10.x);
+    float2 m2 = two_sum32(m.x, p00.y);
+    lo += m.y + m2.y;
+    return tf_renorm(p00.x, m2.x, lo);
+}
+
+float3 tf_of(float2 a) { return float3(a.x, a.y, 0.0f); }
+
+// 1/k (k = 1..16) and 1/k! (k = 0..8) from the tables
+float3 cr32_inv_k(int k) { return cr32_f3(CR32_INV_K[3 * k - 3], CR32_INV_K[3 * k - 2], CR32_INV_K[3 * k - 1]); }
+float3 cr32_inv_fact(int k) { return cr32_f3(CR32_INV_FACT[3 * k], CR32_INV_FACT[3 * k + 1], CR32_INV_FACT[3 * k + 2]); }
+
+// ---------------------------------------------------------------- rounding
+
+// hi + mid + lo rounded to the nearest float, for a slow path's exact-enough
+// value: (mid, lo) renormalised so |lo| <= ulp(mid)/2, hi + mid then rounds
+// as the whole sum does unless it is exactly halfway between two floats,
+// where lo's sign decides (hi + mid - a halfway point is a nonzero multiple
+// of ulp(mid) otherwise, more than lo can move it).
+float cr32_round3(float hi, float mid, float lo)
+{
+    float2 ml = two_sum32(mid, lo);
+    float2 s = two_sum32(hi, ml.x);
+    lo = ml.y;
+    if (s.y == 0.0f) return s.x;
+    uint b = bit_cast<uint>(s.x);
+    bool away = (s.y > 0.0f) == (s.x > 0.0f);  // s.y points away from 0
+    float nb = bit_cast<float>(away ? b + 1u : b - 1u);  // s.x's neighbour on s.y's side
+    if (nb - s.x == 2.0f * s.y && lo != 0.0f && (lo > 0.0f) == (s.y > 0.0f))
+        return nb;  // halfway, and lo is past it
+    return s.x;
+}
+
+// y 2^e rounded to the nearest float, subnormals included. Fast path (eps >
+// 0): y = hi + mid within eps y of the exact value, ok = false where that
+// bound does not decide the rounding. Slow path (eps = 0): y = hi + mid + lo
+// taken as exact.
+float cr32_round(float3 y, int e, float eps, out bool ok)
+{
+    ok = true;
+    if (y.x >= 2.0f)
+    {
+        y *= 0.5f;
+        e += 1;
+    }
+    else if (y.x < 1.0f)
+    {
+        y *= 2.0f;
+        e -= 1;
+    }
+    if (e >= -125)
+    {
+        float c;
+        if (eps > 0.0f)
+        {
+            // Ziv's test: hi + (mid +- eps) round alike (each sum rounds once,
+            // and rounding is monotonic, so every value in between does too)
+            c = y.x + (y.y + eps);
+            if (c != y.x + (y.y - eps))
+            {
+                ok = false;
+                return c;
+            }
+        }
+        else
+            c = cr32_round3(y.x, y.y, y.z);
+        if (e > 127) return f32_inf();
+        return c * bit_cast<float>(uint(e + 127) << 23);  // (exact: the result is normal)
+    }
+    // Results under 2^-125 are multiples of 2^-149: Y = y 2^(e + 149) (< 2^24)
+    // rounded to an integer by the exact distance to the half.
+    float s = bit_cast<float>(uint(e + 149 + 127) << 23);
+    float yh = y.x * s, yl = y.y * s, yz = y.z * s;
+    float n = floor(yh + 0.5f);
+    float2 f = two_sum32(yh - n, yl);  // (yh - n is exact)
+    float sgn = f.x < 0.0f ? -1.0f : 1.0f;
+    float d = ((abs(f.x) - 0.5f) + sgn * f.y) + sgn * yz;  // |f| - 1/2, its sign exact
+    if (eps > 0.0f && abs(d) <= eps * yh + 1e-30f)
+        ok = false;
+    if (d > 0.0f)
+        n += sgn;
+    // n 2^-149 as (n 2^-23) 2^-126: no subnormal constant (some drivers flush those)
+    return (n * 1.1920928955078125e-7f) * bit_cast<float>(0x00800000u);
+}
+
+// ---------------------------------------------------------------- e^x
+
+// x = k ln2/64 + r: r as hi + lo (fast path) or hi + mid + lo (slow path)
+float2 cr32_exp_reduce(float x, float kf, out float3 rt, bool slow)
+{
+    float c1 = cr32_f(CR32_EXP_C[0]), c2 = cr32_f(CR32_EXP_C[1]);
+    float c3 = cr32_f(CR32_EXP_C[2]), c4 = cr32_f(CR32_EXP_C[3]);
+    float a = x - kf * c1;  // exact: k c1 has 24 bits for |k| < 2^14, and is near x
+    float2 p2 = two_prod32(kf, c2);
+    rt = float3(0.0f, 0.0f, 0.0f);
+    if (slow)
+    {
+        float2 p3 = two_prod32(kf, c3);
+        rt = tf_add(float3(a, 0.0f, 0.0f), float3(-p2.x, -p2.y, 0.0f));
+        rt = tf_add(rt, float3(-p3.x, -p3.y, -(kf * c4)));
+        return float2(rt.x, rt.y);
+    }
+    float2 s = two_sum32(a, -p2.x);
+    return two_sum32(s.x, (s.y - p2.y) - kf * c3);
+}
+
+float cr32_exp_slow(float x, float kf, int j, int e)
+{
+    float3 r;
+    cr32_exp_reduce(x, kf, r, true);
+    // exp(r) by Horner, |r| < 0.0055: 1/8!..1/6! in float, 1/5! and 1/4! in
+    // double-float, the rest in triple-float
+    float v = cr32_f(CR32_INV_FACT[18]) + r.x * (cr32_f(CR32_INV_FACT[21]) + r.x * cr32_f(CR32_INV_FACT[24]));
+    float2 r2 = r.xy;
+    float2 w = ff_add(cr32_inv_fact(5).xy, ff_mul(r2, float2(v, 0.0f)));
+    w = ff_add(cr32_inv_fact(4).xy, ff_mul(r2, w));
+    float3 wt = tf_add(cr32_inv_fact(3), tf_mul(r, tf_of(w)));
+    wt = tf_add(cr32_inv_fact(2), tf_mul(r, wt));
+    wt = tf_add(float3(1.0f, 0.0f, 0.0f), tf_mul(r, wt));
+    wt = tf_add(float3(1.0f, 0.0f, 0.0f), tf_mul(r, wt));
+    float3 t = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
+    float3 y = tf_mul(t, wt);
+    bool ok;
+    return cr32_round(y, e, 0.0f, ok);
+}
+
+float exp_cr32(float x)
+{
+    if (isnan(x)) return x + x;
+    if (x > 88.72283172607421875f) return f32_inf();  // (0x42b17217: the largest x below MAX's rounding boundary)
+    if (x < -103.972076416015625f) return 0.0f;     // (0xc2cff1b4: the smallest x rounding up to 2^-149)
+    if (abs(x) < 2.98023223876953125e-8f) return 1.0f;  // |x| < 2^-25
+    float kf = floor(x * cr32_f(CR32_EXP_INV) + 0.5f);
+    int k = int(kf);
+    int j = k & 63, e = k >> 6;  // k = 64 e + j
+    float3 unused;
+    float2 r = cr32_exp_reduce(x, kf, unused, false);
+    // e^r - 1 = r + r^2 (1/2 + t), t = r/6 + r^2/24 + ... in float
+    float rh = r.x;
+    float t = rh * (cr32_f(CR32_INV_FACT[9]) + rh * (cr32_f(CR32_INV_FACT[12]) + rh * (cr32_f(CR32_INV_FACT[15])
+                                                                                       + rh * cr32_f(CR32_INV_FACT[18]))));
+    float2 q = ff_add(r, ff_mul(ff_mul(r, r), two_sum32(0.5f, t)));
+    // y = T (1 + q) = T + T q, T = 2^(j/64) to 2^-48
+    float2 tj = cr32_f2(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1]);
+    float2 tq = ff_mul(tj, q);
+    float2 y = two_sum32(tj.x, tq.x);
+    y = cr32_fast_two_sum(y.x, (y.y + tq.y) + tj.y);
+    bool ok;
+    float res = cr32_round(float3(y.x, y.y, 0.0f), e, 2.273736754e-13f, ok);  // 2^-42
+    return ok ? res : cr32_exp_slow(x, kf, j, e);
+}
+
+// ---------------------------------------------------------------- ln x
+
+// ln(1 + z) for z = hi + lo (exact), |z| < 2^-6 (fast: double-float, about
+// 2^-47 relative to z; slow: triple-float)
+float2 cr32_log1p_fast(float2 z)
+{
+    // ln(1 + z) = z + z^2 u, u = -1/2 + z/3 - z^2/4 + ...: 1/5 .. 1/10 in
+    // float, 1/4 .. 1/2 in double-float
+    float zh = z.x;
+    float v = cr32_f(CR32_INV_K[12]) + zh * (-cr32_f(CR32_INV_K[15]) + zh * (cr32_f(CR32_INV_K[18]) + zh * (
+                  -cr32_f(CR32_INV_K[21]) + zh * (cr32_f(CR32_INV_K[24]) - zh * cr32_f(CR32_INV_K[27])))));
+    float2 w = ff_add(-cr32_inv_k(4).xy, ff_mul(z, float2(v, 0.0f)));
+    w = ff_add(cr32_inv_k(3).xy, ff_mul(z, w));
+    w = ff_add(float2(-0.5f, 0.0f), ff_mul(z, w));
+    return ff_add(z, ff_mul(ff_mul(z, z), w));
+}
+
+float3 cr32_log1p_slow(float2 z)
+{
+    float zh = z.x;
+    // 1/9 .. 1/14 in float, 1/5 .. 1/8 in double-float, 1/2 .. 1/4 in triple
+    float v = 0.0f;
+    [ForceUnroll]
+    for (int k = 14; k >= 9; k--)
+    {
+        float c = cr32_f(CR32_INV_K[3 * k - 3]);
+        v = ((k & 1) != 0 ? c : -c) + zh * v;
+    }
+    float2 w = float2(v, 0.0f);
+    [ForceUnroll]
+    for (int k = 8; k >= 5; k--)
+    {
+        float2 c = cr32_inv_k(k).xy;
+        w = ff_add((k & 1) != 0 ? c : -c, ff_mul(z, w));
+    }
+    float3 zt = tf_of(z);
+    float3 wt = tf_of(w);
+    wt = tf_add(-cr32_inv_k(4), tf_mul(zt, wt));
+    wt = tf_add(cr32_inv_k(3), tf_mul(zt, wt));
+    wt = tf_add(float3(-0.5f, 0.0f, 0.0f), tf_mul(zt, wt));
+    return tf_add(zt, tf_mul(tf_mul(zt, zt), wt));
+}
+
+// e ln 2 (|e| < 2^8): e ln2_1 exact (16 bits), the rest by exact products
+float3 cr32_e_ln2(float ef)
+{
+    float a = ef * cr32_f(CR32_LN2[0]);
+    float2 b = two_prod32(ef, cr32_f(CR32_LN2[1]));
+    float2 c = two_prod32(ef, cr32_f(CR32_LN2[2]));
+    float3 s = tf_add(float3(a, 0.0f, 0.0f), float3(b.x, b.y, 0.0f));
+    return tf_add(s, float3(c.x, c.y, ef * cr32_f(CR32_LN2[3])));
+}
+
+// the rounding test for a result s = hi + lo within eps |s| (any magnitude)
+float cr32_round_any(float2 s, float eps, out bool ok)
+{
+    float b = bit_cast<float>(bit_cast<uint>(s.x) & 0x7f800000u) * eps;  // 2^floor(log2 |hi|) eps
+    float c = s.x + (s.y + b);
+    ok = c == s.x + (s.y - b);
+    return c;
+}
+
+float log_cr32(float x)
+{
+    uint u = bit_cast<uint>(x);
+    if (u >= 0x7f800000u) return x + x;  // +inf, NaN (and negatives below)
+    if ((u & 0x7fffffffu) == 0u) return -f32_inf();
+    if ((u >> 31) != 0u) return f32_nan();
+    if (u == 0x3f800000u) return 0.0f;
+    int e = int(u >> 23);
+    uint mant = u & 0x7fffffu;
+    if (e == 0)  // subnormal: normalised on the bits
+    {
+        int shift = 23 - firstbithigh(mant);
+        mant = (mant << uint(shift)) & 0x7fffffu;
+        e = 1 - shift;
+    }
+    e -= 127;
+    bool ok;
+    // near 1 (|x - 1| < 2^-6): ln(1 + z), z = x - 1 exact
+    if (u > 0x3f7c0000u && u < 0x3f820000u)
+    {
+        float2 z = float2(x - 1.0f, 0.0f);
+        float res = cr32_round_any(cr32_log1p_fast(z), 2.273736754e-13f, ok);  // 2^-42
+        if (ok) return res;
+        float3 s = cr32_log1p_slow(z);
+        return cr32_round3(s.x, s.y, s.z);
+    }
+    // m in [0.75, 1.5) (halved from [1.5, 2)), c ~ 1/m from the bin of m's
+    // top 7 bits; ln x = e ln 2 - ln c + ln(1 + z), z = m c - 1 exact
+    uint i = mant >> 16;
+    float m = bit_cast<float>(mant | 0x3f800000u);
+    if (i >= 64u)
+    {
+        m *= 0.5f;
+        e += 1;
+    }
+    float c = cr32_f(CR32_LOG_T[4 * i]);
+    float2 p = two_prod32(m, c);
+    float2 z = two_sum32(p.x - 1.0f, p.y);  // (p.x - 1 exact: p.x is within 2^-7 of 1)
+    float3 lt = cr32_f3(CR32_LOG_T[4 * i + 1], CR32_LOG_T[4 * i + 2], CR32_LOG_T[4 * i + 3]);
+    float ef = float(e);
+    float3 el2 = cr32_e_ln2(ef);
+    float2 s = ff_add(ff_add(el2.xy, lt.xy), cr32_log1p_fast(z));
+    float res = cr32_round_any(s, 2.273736754e-13f, ok);  // 2^-42
+    if (ok) return res;
+    float3 st = tf_add(tf_add(el2, lt), cr32_log1p_slow(z));
+    return cr32_round3(st.x, st.y, st.z);
+}

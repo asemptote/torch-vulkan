@@ -19,6 +19,7 @@
 #if defined(T_f32) || defined(FMATH_F32)
 #include "_wide.slang"
 #include "_math32.slang"
+#include "_cr32.slang"
 
 typedef float FT;  // the scalar type of these functions
 
@@ -36,6 +37,10 @@ float m_exp(float x) { return exp32(x); }
 float m_exp2(float x) { return exp2(x); }
 float m_expm1(float x) { return expm1_32(x); }
 float m_log(float x) { return log32(x); }
+// the unary ops exp and log: correctly rounded (_cr32.slang, #54); m_exp and
+// m_log stay the faster ~1 ulp versions inside other functions
+float m_exp_cr(float x) { return exp_cr32(x); }
+float m_log_cr(float x) { return log_cr32(x); }
 float m_log2(float x) { return log2(x); }
 float m_log10(float x) { return m_log(x) * M_INV_LN10; }
 float m_log1p(float x) { return log1p32(x); }
@@ -137,7 +142,7 @@ float m_tanh(float x)
 }
 
 // 1 / (1 + e^-x), the division correctly rounded, as the CPU's (#54).
-float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + exp32(-x)); }
+float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + exp_cr32(-x)); }  // (the exp op's e^-x, #54)
 
 // Cephes' sinhf and coshf; e^|x| / 2 as (e^(|x|/2) / 2) e^(|x|/2) where e^|x| overflows.
 float m_sinh(float x)
@@ -427,6 +432,8 @@ double m_exp(double x) { return exp64(x); }
 double m_exp2(double x) { return exp2_64(x); }
 double m_expm1(double x) { return expm1_64(x); }
 double m_log(double x) { return log64(x); }
+double m_exp_cr(double x) { return exp64(x); }
+double m_log_cr(double x) { return log64(x); }
 double m_log2(double x) { return log2_64(x); }
 double m_log10(double x) { return log10_64(x); }
 double m_log1p(double x) { return log1p64(x); }
