@@ -126,9 +126,14 @@ T st(float f)
 #endif
 }
 
+// The pointer whose address is w (low word first). An OpBitcast from the
+// uint2 itself: slang's casts (even bit_cast<T*>(w)) go through a 64-bit
+// integer, which would make every attention kernel need shaderInt64 (#164).
+// On AMD, push_pointers.rs makes this cast to an 8- or 16-bit pointer an
+// OpConvertUToPtr again (M58).
 T* as_ptr(uint2 w)
 {
-    return (T*)(uint64_t(w.x) | (uint64_t(w.y) << 32));
+    return spirv_asm { result:$$T* = OpBitcast $w };
 }
 
 // Stages a 16-deep slice (depth d0..d0+15 of `depth`) of 64 rows (n valid,

@@ -231,6 +231,39 @@ def test_forced_math():
     assert out.stdout.strip().splitlines()[-1] == str(MATH)
 
 
+def test_fused_without_int64():
+    # a device without shaderInt64 (TORCH_VK_DISABLE=int64, as Mali's GPUs)
+    # runs the fused kernels, forward and backward, in every dtype (#164).
+    # (Not on AMD: its driver reads pointers to 8- and 16-bit data correctly
+    # only when they are made from 64-bit integers, M58, so without them the
+    # math path's bool mask, and 16-bit tensors, lose the device.)
+    if "AMD" in tv.device_name():
+        pytest.skip("AMD needs shaderInt64 for 8- and 16-bit pointers (M58)")
+    script = ("import torch, torch_vulkan\n"
+              "import torch.nn.functional as F\n"
+              "from torch.nn.attention import SDPBackend, sdpa_kernel\n"
+              f"for dt in {[str(d) for d in DTYPES]}:\n"
+              "    dt = getattr(torch, dt.split('.')[1])\n"
+              "    g = torch.Generator().manual_seed(0)\n"
+              "    q, k, v = (torch.randn(1, 2, 70, 64, generator=g).to('vk', dt).requires_grad_() for _ in range(3))\n"
+              "    outs = []\n"
+              "    for be in (SDPBackend.OVERRIDEABLE, SDPBackend.MATH):\n"
+              "        with sdpa_kernel([be]):\n"
+              "            o = F.scaled_dot_product_attention(q, k, v, is_causal=True)\n"
+              "        o.float().sum().backward()\n"
+              "        outs.append([o.detach().float().cpu()] + [x.grad.float().cpu() for x in (q, k, v)])\n"
+              "        for x in (q, k, v): x.grad = None\n"
+              "    print(dt, max(((a - b).abs().max() / b.abs().max()).item() for a, b in zip(*outs)))\n")
+    out = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, TORCH_VK_DISABLE="int64"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    lines = out.stdout.strip().splitlines()
+    assert len(lines) == len(DTYPES), out.stdout
+    for line, dt in zip(lines, DTYPES):
+        # (the largest difference from the math path on vk, relative to the largest value)
+        assert float(line.split()[1]) <= GRAD_TOL[dt]["rtol"], line
+
+
 def test_fused_long_sequence_memory():
     # 4 heads of 2048 x 2048 scores take 64 MiB in float32 on the math path;
     # the fused kernel's working memory is its output and logsumexp (2 MiB)
