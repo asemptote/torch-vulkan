@@ -7,7 +7,8 @@
 //   fft.slang's LOCAL_MAX, radix-r passes (shaders/fft_radix.slang, r <= 128)
 //   beyond, with twiddles exp(-2 pi i t / n) computed on the host in float64;
 // - n = 2^a 3^b 5^c 7^d up to LOCAL_MAX: mixed-radix Stockham passes in
-//   shared memory (fft.slang FFT_MIXED, M86);
+//   shared memory (fft.slang FFT_MIXED, M86); longer such n as two shorter
+//   transforms (the four-step FFT, M87);
 // - any other n: Bluestein's algorithm, a convolution with the chirp
 //   w_k = exp(-+ i pi k^2 / n) done with power-of-two FFTs of length >= 2n - 1.
 // r2c and c2r of even length run at half length (fft.slang FFT_R2C /
@@ -344,6 +345,66 @@ at::Tensor fft_mixed(const at::Tensor& x, int64_t batch, int64_t n, uint32_t rad
   return out;
 }
 
+// Whether n has no prime factor above 7.
+bool smooth(int64_t n) {
+  for (int64_t r : {2, 3, 5, 7}) {
+    while (n % r == 0) {
+      n /= r;
+    }
+  }
+  return n == 1;
+}
+
+// w^(j k mod n) for j < n2, k < n1 ([n2, n1]), w = exp(-+2 pi i / n):
+// fft_four_step's twiddles, computed in float64.
+at::Tensor four_step_twiddles(int64_t n, int64_t n1, at::ScalarType dtype, bool inverse) {
+  static std::map<std::tuple<int64_t, int64_t, at::ScalarType, bool>, at::Tensor> cache;
+  std::lock_guard<std::mutex> lock(g_cache_mutex);
+  auto key = std::make_tuple(n, n1, dtype, inverse);
+  auto it = cache.find(key);
+  if (it != cache.end()) {
+    return it->second;
+  }
+  int64_t n2 = n / n1;
+  at::Tensor host = at::empty({n2, n1}, at::kComplexDouble);
+  auto* w = host.data_ptr<c10::complex<double>>();
+  double sign = inverse ? 2.0 : -2.0;
+  for (int64_t j = 0; j < n2; ++j) {
+    for (int64_t k = 0; k < n1; ++k) {
+      double angle = sign * kPi * static_cast<double>((j * k) % n) / static_cast<double>(n);
+      w[j * n1 + k] = {std::cos(angle), std::sin(angle)};
+    }
+  }
+  at::Tensor table = to_device(host, dtype);
+  cache.emplace(key, table);
+  return table;
+}
+
+at::Tensor fft_rows(const at::Tensor& x, bool inverse);
+
+// Unnormalized FFT of contiguous rows x [batch, n], n = n1 n2 (smooth, longer
+// than shared memory holds), as transforms of the shorter lengths (the
+// four-step FFT): with x[n2 j1 + j2],
+//   X[k1 + n1 k2] = sum_j2 W_n2^(j2 k2) w^(j2 k1) sum_j1 x[n2 j1 + j2] W_n1^(j1 k1),
+// as transposing copies, rows of n1, the twiddles, rows of n2 and a last
+// transposing copy (each length by fft_rows: one launch where it fits in
+// shared memory). n1 is n's largest divisor up to sqrt(n).
+at::Tensor fft_four_step(const at::Tensor& x, int64_t batch, int64_t n, bool inverse) {
+  int64_t n1 = 1;
+  for (int64_t d = 2; d * d <= n; ++d) {
+    if (n % d == 0) {
+      n1 = d;
+    }
+  }
+  int64_t n2 = n / n1;
+  at::Tensor a = x.view({batch, n1, n2}).transpose(1, 2).contiguous().view({batch * n2, n1});
+  a = fft_rows(a, inverse).view({batch, n2, n1});
+  a.mul_(four_step_twiddles(n, n1, x.scalar_type(), inverse));
+  a = a.transpose(1, 2).contiguous().view({batch * n1, n2});
+  a = fft_rows(a, inverse).view({batch, n1, n2});
+  return a.transpose(1, 2).contiguous().view({batch, n});
+}
+
 // Unnormalized FFT of contiguous rows x [batch, n].
 at::Tensor fft_rows(const at::Tensor& x, bool inverse) {
   int64_t batch = x.size(0), n = x.size(1);
@@ -352,11 +413,14 @@ at::Tensor fft_rows(const at::Tensor& x, bool inverse) {
   }
   // Lengths with only the factors 2, 3, 5 and 7 that fit in shared memory:
   // one launch of mixed-radix passes (M86), in place of Bluestein's three
-  // transforms of twice the length or more.
+  // transforms of twice the length or more; longer ones as two shorter
+  // transforms (fft_four_step, M87).
   if (n <= (x.scalar_type() == at::kComplexFloat ? 2048 : 1024)) {
     if (uint32_t radices = mixed_radices(n)) {
       return fft_mixed(x, batch, n, radices, inverse);
     }
+  } else if (smooth(n)) {
+    return fft_four_step(x, batch, n, inverse);
   }
   int64_t m = 1;
   while (m < 2 * n - 1) {

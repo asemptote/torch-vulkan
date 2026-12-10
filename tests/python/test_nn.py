@@ -443,6 +443,31 @@ def test_conv_backward_16bit_cooperative_matrices(dtype, groups, n, stride, tran
         err = ((got.double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
         assert err <= 0.5, float(err)
 
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("n,cin,cout,groups,stride,pad,dil", [
+    (5, 32, 32, 8, 1, 1, 1), (7, 32, 32, 8, 2, 1, 1), (3, 64, 64, 8, 1, 2, 2), (6, 16, 32, 16, 1, 1, 1),
+    (4, 24, 24, 24, 2, 1, 1), (1, 32, 32, 8, 1, 0, 1)])
+def test_conv_grouped_weight_grad(dtype, n, cin, cout, groups, stride, pad, dil):
+    # grouped and depthwise 2-D weight gradients summed directly in pieces of
+    # the batch (dwconv.slang MODE 2, M92): 4 and 8 channels per group, a
+    # channel multiplier of 2, stride, padding and dilation, one sample and
+    # batches split unevenly; against the CPU in float64
+    x = make((n, cin, 15, 13), torch.float32, 1)
+    w = make((cout, cin // groups, 3, 3), torch.float32, 2)
+    xr, wr = x.to(dtype).double(), w.to(dtype).double()
+    y = F.conv2d(xr, wr, None, stride, pad, dil, groups)
+    gy = make(tuple(y.shape), torch.float32, 3).to(dtype)
+    want = torch.ops.aten.convolution_backward(gy.double(), xr, wr, None, [stride] * 2, [pad] * 2, [dil] * 2, False,
+                                               [0, 0], groups, [False, True, False])[1]
+    with on_gpu():
+        got = torch.ops.aten.convolution_backward(gy.to("vk"), x.to(dtype).to("vk"), w.to(dtype).to("vk"), None,
+                                                  [stride] * 2, [pad] * 2, [dil] * 2, False, [0, 0], groups,
+                                                  [False, True, False])[1]
+    scale = want.abs().max().item()
+    tol = 1e-5 if dtype == torch.float32 else 1e-2
+    torch.testing.assert_close(got.cpu().double() / scale, want / scale, atol=tol, rtol=0)
+
 @pytest.mark.float64
 def test_conv_float64():
     x, w = make((2, 3, 10, 10), torch.float64), make((4, 3, 3, 3), torch.float64, 1)
