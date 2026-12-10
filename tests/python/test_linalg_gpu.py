@@ -202,7 +202,8 @@ def test_eigh_tridiagonal(dtype, shape):
 @pytest.mark.parametrize("dtype,n", [(torch.float64, 520), (torch.float32, 1030)])
 def test_eigh_tridiagonal_large(dtype, n):
     # divide and conquer (with TORCH_VK_EIGH_QL, past shaders/tridiag.slang's
-    # QL_SHARED, QL iterating on d and e in global memory: #118)
+    # QL_SHARED, QL iterating on d and e in global memory, in passes of
+    # bounded work: #118)
     a = make((n, n), dtype, 2)
     h = hermitian(a, False)
     with on_gpu():
@@ -356,9 +357,9 @@ def test_matrix_exp(dtype):
 
 
 @pytest.mark.parametrize("switch,sel", [
-    # (not test_eigh_tridiagonal_large: QL past n ~ 1000 loses the device on
-    # the HD 530, #118)
-    ("TORCH_VK_EIGH_QL", "(test_eigh_tridiagonal or test_eigh_blocked_scaled) and not large"),
+    # (test_eigh_tridiagonal_large: QL in passes of bounded work, since one
+    # dispatch of n ~ 1000 lost the device on the HD 530, #118)
+    ("TORCH_VK_EIGH_QL", "test_eigh_tridiagonal or test_eigh_blocked_scaled"),
     ("TORCH_VK_SVD_JACOBI", "test_svd_bidiagonal"),
 ], ids=["eigh_ql", "svd_jacobi"])
 def test_forced_routes(switch, sel):

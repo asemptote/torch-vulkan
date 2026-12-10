@@ -39,7 +39,10 @@
 #                where the SDK's validation layer is in ~/opt (HW_VALIDATE=0:
 #                without);
 #   long         (intel) TORCH_VK_LONG_TESTS=1 test_long_submissions.py;
-#   smoke        tools/release_smoke.py, with the CPU fallback off.
+#   smoke        tools/release_smoke.py, with the CPU fallback off;
+#   speed        (intel, nvidia) benchmarks/regression.py --compare: no case
+#                more than 1.5x slower than the GPU's stored baseline
+#                (benchmarks/results/regression/; passes where there is none).
 # Logs: $HW_LOGS (default a new directory under /tmp), one file per machine.
 #
 # Settings (environment, or tools/cluster/cluster.env: see
@@ -66,7 +69,7 @@ icd() {
 # check NAME COMMAND...: runs the command (output to .hw-check/NAME.log) and
 # prints its result line; the detail is the output's last line matching
 # DETAIL (a regex).
-DETAIL='passed|failed|error|SMOKE|FAST PATHS'
+DETAIL='passed|failed|error|SMOKE|FAST PATHS|speed|baseline'
 check() {
   local name=$1 log=.hw-check/$1.log status detail
   shift
@@ -203,6 +206,9 @@ not products_in_pieces and not int_pointer_kernels and not (wide_kernels and not
     TORCH_VK_LONG_TESTS=1 check long "$py" -m pytest -q -rs -p no:cacheprovider tests/python/test_long_submissions.py
   fi
   check smoke "$py" tools/release_smoke.py
+  if [ "$KIND" = intel ] || [ "$KIND" = nvidia ]; then
+    check speed "$py" benchmarks/regression.py --compare
+  fi
 }
 
 if [ -n "${HW_RUN:-}" ]; then  # (the PBS job)
@@ -375,7 +381,7 @@ fi
 wait "${pids[@]}"
 
 # The table: one row per machine, one column per check.
-COLS=("fast paths" tests long smoke)
+COLS=("fast paths" tests long smoke speed)
 declare -A cell device
 fail=0
 for k in "${KINDS[@]}"; do
@@ -391,13 +397,14 @@ for k in "${KINDS[@]}"; do
     cut -c1-100))"; fail=1; }
 done
 echo
-echo "| machine | device | fast paths | tests/python | long submissions | release smoke |"
-echo "|---|---|---|---|---|---|"
+echo "| machine | device | fast paths | tests/python | long submissions | release smoke | speed |"
+echo "|---|---|---|---|---|---|---|"
 for k in "${KINDS[@]}"; do
   row="| $k | ${device[$k]:-?} |"
   for c in "${COLS[@]}"; do
     v=${cell[$k,$c]:-}
-    if [ -z "$v" ] && { [ "$c" != long ] || [ "$k" = intel ]; }; then v="not run"; fail=1; fi
+    if [ -z "$v" ] && { [ "$c" != long ] || [ "$k" = intel ]; } &&
+      { [ "$c" != speed ] || [ "$k" = intel ] || [ "$k" = nvidia ]; }; then v="not run"; fail=1; fi
     row+=" ${v:--} |"
   done
   echo "$row"

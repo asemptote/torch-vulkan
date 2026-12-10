@@ -926,7 +926,7 @@ static FT _igamc_helper_continued_fraction(FT a, FT x) {
   return ans * ax;
 }
 
-FT calc_igammac(FT a, FT x) {
+static FT _calc_igammac_general(FT a, FT x) {
   
   FT absxma_a;
 
@@ -937,30 +937,7 @@ FT calc_igammac(FT a, FT x) {
 
   
   
-  if ((x < 0) || (a < 0)) {
-    
-    return m_nan();
-  }
-  else if (a == 0) {
-    if (x > 0) {
-      return LIT(0.0);
-    }
-    else {
-      return m_nan();
-    }
-  }
-  else if (x == 0) {
-    return LIT(1.0);
-  }
-  else if (isinf(a)) {
-    if (isinf(x)) {
-      return m_nan();
-    }
-    return LIT(1.0);
-  }
-  else if (isinf(x)) {
-    return LIT(0.0);
-  }
+  
 
   absxma_a = abs(x - a) / a;
   if ((a > SMALL) && (a < LARGE) && (absxma_a < SMALLRATIO)) {
@@ -996,7 +973,17 @@ FT calc_igammac(FT a, FT x) {
   }
 }
 
-FT calc_igamma(FT a, FT x) {
+FT calc_igammac(FT a, FT x) {
+  // (ATen's special cases, selected after the general part: #151)
+  FT r = _calc_igammac_general(a, x);
+  r = isinf(x) ? LIT(0.0) : r;
+  r = isinf(a) ? (isinf(x) ? m_nan() : LIT(1.0)) : r;
+  r = x == 0 ? LIT(1.0) : r;
+  r = a == 0 ? (x > 0 ? LIT(0.0) : m_nan()) : r;
+  return (x < 0) || (a < 0) ? m_nan() : r;
+}
+
+static FT _calc_igamma_general(FT a, FT x) {
   
   FT absxma_a;
   const FT SMALL = LIT(20.0);
@@ -1007,30 +994,7 @@ FT calc_igamma(FT a, FT x) {
   
   
   
-  if ((x < 0) || (a < 0)) {
-    
-    return m_nan();
-  }
-  else if (a == 0) {
-    if (x > 0) {
-      return LIT(1.0);
-    }
-    else {
-      return m_nan();
-    }
-  }
-  else if (x == 0) {
-    return LIT(0.0); 
-  }
-  else if (isinf(a)) {
-    if (isinf(x)) {
-      return m_nan();
-    }
-    return LIT(0.0);
-  }
-  else if (isinf(x)) {
-    return LIT(1.0);
-  }
+  
 
   
   absxma_a = abs(x - a) / a;
@@ -1042,10 +1006,20 @@ FT calc_igamma(FT a, FT x) {
   }
 
   if ((x > LIT(1.0)) && (x > a)) {
-    return LIT(1.0) - calc_igammac(a, x);
+    return LIT(1.0) - _calc_igammac_general(a, x);
   }
 
   return _igam_helper_series(a, x);
+}
+
+FT calc_igamma(FT a, FT x) {
+  // (ATen's special cases, selected after the general part: #151)
+  FT r = _calc_igamma_general(a, x);
+  r = isinf(x) ? LIT(1.0) : r;
+  r = isinf(a) ? (isinf(x) ? m_nan() : LIT(0.0)) : r;
+  r = x == 0 ? LIT(0.0) : r;
+  r = a == 0 ? (x > 0 ? LIT(1.0) : m_nan()) : r;
+  return (x < 0) || (a < 0) ? m_nan() : r;
 }
 
 FT airy_ai_forward(FT x) {
