@@ -311,22 +311,19 @@ DwconvParams dwconv_params(const at::Tensor& x, at::IntArrayRef wsize, at::IntAr
     p.dl[e] = d < 0 ? 1 : static_cast<uint32_t>(dilation[d]);
     p.pd[e] = d < 0 ? 0 : static_cast<int32_t>(pad[d].first);
   }
+  p.dl[3] = static_cast<uint32_t>(wsize[1]);  // (CG: input channels per group)
   return p;
 }
 
-// A depthwise convolution (one input channel per group: x [N, G, *S], w
-// [G M, 1, *K]) by shaders/dwconv.slang: one launch, x read in place
-// (taps outside it skipped; negative padding crops), each output's taps
-// summed in order in T (float32 for 16-bit types, rounded once), the bias
-// added last. Returns an undefined tensor where it does not apply.
-at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+// shaders/dwconv.slang's forward (MODE 0) for x [N, G CG, *S], w [G M, CG,
+// *K]: one launch, x read in place (taps outside it skipped; negative
+// padding crops), each output's input channels and taps summed in order in
+// T (float32 for 16-bit types, rounded once), the bias added last.
+at::Tensor dwconv_forward(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
                           at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
   at::ScalarType t = x_in.scalar_type();
   bool use_bias = bias.has_value() && bias->defined();
-  if (w.scalar_type() != t || (use_bias && bias->scalar_type() != t) || !dwconv_ok(x_in, w.sizes(), groups, out)) {
-    return {};
-  }
   at::Tensor x = x_in.contiguous(), wc = w.contiguous();
   std::vector<int64_t> out_shape = {x.size(0), w.size(0)};
   out_shape.insert(out_shape.end(), out.begin(), out.end());
@@ -342,6 +339,57 @@ at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std
   check(vkt_grid_1d(static_cast<uint64_t>(p.total), &ngroups, &p.gstride));
   dispatch(std::string("dwconv_") + dwconv_label(t), {use_bias ? 1u : 0u, 0u}, p, ngroups);
   return y;
+}
+
+// A depthwise convolution (one input channel per group: x [N, G, *S], w
+// [G M, 1, *K]) by shaders/dwconv.slang (dwconv_forward). Returns an
+// undefined tensor where it does not apply.
+at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+                          at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                          at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
+  at::ScalarType t = x_in.scalar_type();
+  bool use_bias = bias.has_value() && bias->defined();
+  if (w.scalar_type() != t || (use_bias && bias->scalar_type() != t) || !dwconv_ok(x_in, w.sizes(), groups, out)) {
+    return {};
+  }
+  return dwconv_forward(x_in, w, bias, stride, pad, dilation, groups, out);
+}
+
+// Output channels per group up to which a convolution is summed directly by
+// shaders/dwconv.slang (each output its group's input channels and taps in
+// order) instead of im2col columns and a product: there, columns Cg K times
+// the input's size are written and read again for a product of only Cog
+// rows (StarGAN's last convolution, 64 channels to 3 by 7 x 7 taps, took 24
+// ms on an L40S for CUDA's 0.9: docs/log/M73). 16 on NVIDIA and AMD GPUs,
+// where it was measured faster up to 16 (and mostly beyond); 4 elsewhere,
+// where it is not measured but the products' tiles of 16 rows would be
+// three-quarters empty. TORCH_VK_CONV_FEW=n sets it (0: never).
+int64_t few_outputs_limit() {
+  static const int64_t limit = [] {
+    const char* env = std::getenv("TORCH_VK_CONV_FEW");
+    if (env != nullptr) return int64_t(std::atoll(env));
+    uint32_t vendor = vkt_vendor_id();
+    return vendor == 0x10DE || vendor == 0x1002 ? int64_t(16) : int64_t(4);
+  }();
+  return limit;
+}
+
+// A convolution with few output channels per group (x [N, C, *S], w [Co,
+// C/G, *K], Co/G <= few_outputs_limit()) by shaders/dwconv.slang
+// (dwconv_forward). Returns an undefined tensor where it does not apply.
+at::Tensor conv_few_outputs(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+                            at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                            at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
+  at::ScalarType t = x_in.scalar_type();
+  bool use_bias = bias.has_value() && bias->defined();
+  int64_t s = x_in.dim() - 2, Co = w.size(0), L = 1;
+  for (int64_t d = 0; d < s; ++d) L *= out[d];
+  if (Co / groups > few_outputs_limit() || dwconv_label(t) == nullptr || w.scalar_type() != t ||
+      (use_bias && bias->scalar_type() != t) || x_in.size(0) * Co * L >= (int64_t(1) << 31) ||
+      x_in.numel() >= (int64_t(1) << 31) || w.numel() >= (int64_t(1) << 31)) {
+    return {};
+  }
+  return dwconv_forward(x_in, w, bias, stride, pad, dilation, groups, out);
 }
 
 // The weight's gradient of a depthwise convolution (x [N, G, *S], g [N, G M,
@@ -391,6 +439,9 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     return y;
   }
   if (at::Tensor y = conv_direct(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
+    return y;
+  }
+  if (at::Tensor y = conv_few_outputs(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
     return y;
   }
   bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
