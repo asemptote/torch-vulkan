@@ -28,7 +28,7 @@
 // keeps both the k-first stores and the compute loop's reads of a row free
 // of shared-memory bank conflicts (S <= 32 and CN a multiple of S). (Row-
 // major staging of that layout read one value per 32-byte sector: on an
-// AMD iGPU [8, 4096] x [4096, 4096] took 28 ms, 1.2 by rows; M120.)
+// AMD iGPU [8, 4096] x [4096, 4096] took 28 ms, 2.1 with KM; M121.)
 //
 // Split k (SPLIT = 1): workgroup z = batch * splits + s sums only k in
 // [s kc, (s + 1) kc) (p.kc, a multiple of 32) and stores its sums, unscaled,
