@@ -110,6 +110,7 @@ fn main() {
             "csrc/autocast.cpp",
             "csrc/attention.cpp",
             "csrc/vision.cpp",
+            "csrc/rnn.cpp",
     ];
     let mut build = cc::Build::new();
     build
