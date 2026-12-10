@@ -477,6 +477,51 @@ at::Tensor conv_depthwise_weight_grad(const at::Tensor& x_in, const at::Tensor& 
   return gw;
 }
 
+// Whether 1 x 1 convolutions take conv_pointwise (TORCH_VK_POINTWISE=0: not,
+// for comparisons).
+bool pointwise_on() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_POINTWISE");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  return on;
+}
+
+// A 1 x 1 convolution with stride 1, no padding and 8 to 16 output channels
+// (MobileNet's narrow projections, and the input gradients of its
+// expansions, which conv_forward runs as such convolutions):
+// y[n] = W [Co, C] @ x[n] [C, L], one batched product reading x in place,
+// the bias as its beta, in place of the few-outputs kernel, which sums all C
+// channels in each thread (M93). With more output channels the positions
+// layout's single product is faster; with fewer, the few-outputs kernel.
+// Undefined where it does not apply.
+at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+                          at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                          int64_t groups) {
+  int64_t s = x.dim() - 2;
+  at::ScalarType t = x.scalar_type();
+  bool half = t == at::kHalf || t == at::kBFloat16;
+  int64_t Co = w.size(0);
+  if (!pointwise_on() || groups != 1 || Co < 8 || Co > 16 || s < 1 || !at::isFloatingType(t) ||
+      w.scalar_type() != t || (half && !coop_matmul16(t)) ||
+      (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
+    return {};
+  }
+  for (int64_t d = 0; d < s; ++d) {
+    if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return {};
+  }
+  int64_t N = x.size(0), C = x.size(1), L = 1;
+  for (int64_t d = 0; d < s; ++d) L *= x.size(2 + d);
+  at::Tensor xm = x.contiguous().view({N, C, L});
+  at::Tensor wm = w.reshape({1, Co, C}).expand({N, Co, C});
+  at::Tensor y = bias.has_value() && bias->defined()
+                     ? at::baddbmm(bias->view({1, Co, 1}).expand({N, Co, L}), wm, xm)
+                     : at::bmm(wm, xm);
+  std::vector<int64_t> shape = x.sizes().vec();
+  shape[1] = Co;
+  return y.view(shape);
+}
+
 // Input channels per group (and output channels per group) up to which a
 // grouped 2-D convolution's weight gradient is summed directly
 // (conv_grouped_weight_grad), not by im2col columns and a batched product
@@ -550,6 +595,9 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     return y;
   }
   if (at::Tensor y = conv_direct(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
+    return y;
+  }
+  if (at::Tensor y = conv_pointwise(x, w, bias, stride, pad, groups); y.defined()) {
     return y;
   }
   if (at::Tensor y = conv_few_outputs(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
