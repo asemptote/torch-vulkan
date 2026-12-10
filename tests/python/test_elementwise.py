@@ -160,6 +160,26 @@ def test_casts(src, dst):
     check(got, x.to(dst))
 
 
+def test_every_float16_widens_as_the_cpu():
+    # Every float16 bit pattern, widened to float32 by the cast kernel and
+    # read by a 16-bit element-wise kernel (_half.slang's f32_from_f16_bits,
+    # without branches since M81): the CPU's values, denormals, infinities
+    # and signed zeros included; NaN stays NaN.
+    h = torch.arange(-(1 << 15), 1 << 15, dtype=torch.int32).to(torch.int16).view(torch.float16)
+    nan = h.isnan()
+    with on_gpu():
+        wide = h.to("vk").float().cpu()
+    want = h.float()
+    assert torch.equal(wide.view(torch.int32)[~nan], want.view(torch.int32)[~nan])
+    assert wide[nan].isnan().all()
+    if tv._native.capabilities() & 4:  # (16-bit float16 kernels)
+        with on_gpu():
+            got = (h.to("vk") * 0.5).cpu()
+        want = (h.float() * 0.5).to(torch.float16)
+        assert torch.equal(got.view(torch.int16)[~nan], want.view(torch.int16)[~nan])
+        assert got[nan].isnan().all()
+
+
 def test_casts_keep_denormals():
     # (issue #126) conversions between float types give the CPU's bits for
     # values that are, come from or round to float32 or float16 denormals,
