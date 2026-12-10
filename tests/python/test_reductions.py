@@ -173,3 +173,34 @@ def test_column_reductions_per_thread_mode(dtype):
         with on_gpu():
             got = v.var(0)
         check(got, x.var(0), **red_tol(dtype, 3000))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape,dim", [((5, 300, 4), 1), ((7, 1000), 1), ((1000, 7), 0), ((3, 4, 5), 2)])
+def test_16bit_max_and_argmax_read_their_input_as_it_is(dtype, shape, dim):
+    # max/min/argmax/argmin along a dimension read float16 and bfloat16 in
+    # one argreduce launch (its 16-bit variants), with no widening copy first,
+    # and agree with the CPU on ties, NaN and infinities.
+    x = make(shape, torch.float32).mul(3).round().to(dtype)
+    flat = x.view(-1)
+    flat[::37] = float("nan")
+    flat[5::41] = float("inf")
+    flat[9::43] = -float("inf")
+    for t in (x, x.transpose(0, -1)):  # contiguous and strided
+        d = dim if t is x else (len(shape) - 1 - dim if dim in (0, len(shape) - 1) else dim)
+        v = t.to("vk")
+        with on_gpu():
+            before = tv._native.dispatch_count()
+            mv, mi = v.max(d)
+            launches = tv._native.dispatch_count() - before
+            nv, ni = v.min(d, keepdim=True)
+            am, an = v.argmax(d), v.argmin(d)
+        wmv, wmi = t.max(d)
+        wnv, wni = t.min(d, keepdim=True)
+        assert mv.dtype == dtype and nv.dtype == dtype
+        torch.testing.assert_close(mv.cpu(), wmv, equal_nan=True, rtol=0, atol=0)
+        torch.testing.assert_close(nv.cpu(), wnv, equal_nan=True, rtol=0, atol=0)
+        assert torch.equal(mi.cpu(), wmi) and torch.equal(ni.cpu(), wni)
+        assert torch.equal(am.cpu(), t.argmax(d)) and torch.equal(an.cpu(), t.argmin(d))
+        if t is x:
+            assert launches <= 3  # argreduce and the two stores; widening was a fourth

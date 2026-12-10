@@ -275,7 +275,10 @@ std::pair<at::Tensor, at::Tensor> run_argreduce(const at::Tensor& self, const Pl
   Dims outer = plan.outer, red = plan.red;
   int64_t n_red = plan.n_red;
   bool level0 = true;
-  std::string kernel = std::string("argreduce_") + dtype_label(self.scalar_type());
+  // (16-bit floats: argreduce.slang's f16 and bf16, which read them as they are)
+  std::string kernel = std::string("argreduce_") + (at::isReducedFloatingType(self.scalar_type())
+                                                          ? storage_label(self.scalar_type())
+                                                          : dtype_label(self.scalar_type()));
   while (true) {
     // (one thread per output for many outputs of a few elements: see run_reduce)
     bool per_thread = level0 && plan.n_out >= 256 && n_red <= 32;
@@ -310,8 +313,9 @@ std::pair<at::Tensor, at::Tensor> run_argreduce(const at::Tensor& self, const Pl
 }
 
 // float16 / bfloat16 inputs widened to float32 on the GPU, for the kernels
-// without 16-bit variants (argreduce.slang). reduce.slang reads them as
-// they are (reduce_label), accumulating in float32 as the CPU does.
+// without 16-bit variants (scan.slang). reduce.slang and argreduce.slang
+// read them as they are (reduce_label), accumulating in float32 as the CPU
+// does.
 at::Tensor widen_half(const at::Tensor& t) {
   at::ScalarType st = t.scalar_type();
   if (!is_vk(t) || (st != at::kHalf && st != at::kBFloat16) || storage_label(st) == nullptr) {
@@ -581,9 +585,11 @@ at::Tensor& full_max_min_out(const at::Tensor& self, at::Tensor& out) {
   return out;
 }
 
-// (argreduce.slang has no 16-bit variants: widen_half first)
+// (16-bit floats where the device has their storage: argreduce.slang's
+// 16-bit variants)
 bool arg_reducible(const at::Tensor& self) {
-  return reducible(self, /*allow_bool=*/false) && !at::isReducedFloatingType(self.scalar_type());
+  return reducible(self, /*allow_bool=*/false) &&
+         (!at::isReducedFloatingType(self.scalar_type()) || storage_label(self.scalar_type()) != nullptr);
 }
 
 // The max (Op 0) or min of a 1-D tensor too long for one reduction (2^31
@@ -645,7 +651,7 @@ std::tuple<at::Tensor&, at::Tensor&> max_min_dim_out(const at::Tensor& self, int
     indices.copy_(r->second.view(shape));
     return {values, indices};
   }
-  at::Tensor src = widen_half(self);
+  const at::Tensor& src = self;
   if (!arg_reducible(src) || !is_vk(values) || !is_vk(indices) || self.dim() == 0 ||
       !plan_reduce(src, dims, keepdim, plan, /*memory_order=*/false)) {
     on_cpu(Op == 0 ? "aten::max" : "aten::min", Op == 0 ? "dim_max" : "dim_min", self, dim, keepdim, values, indices);
@@ -672,7 +678,7 @@ at::Tensor& argmax_argmin_out(const at::Tensor& self, std::optional<int64_t> dim
     out.copy_(r->second.view(shape));
     return out;
   }
-  at::Tensor src = widen_half(self);
+  const at::Tensor& src = self;
   bool ok = arg_reducible(src) && is_vk(out) &&
             plan_reduce(src, dim.has_value() ? at::OptionalIntArrayRef(dims) : std::nullopt, keepdim, plan,
                         /*memory_order=*/false);
