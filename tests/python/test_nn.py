@@ -406,6 +406,60 @@ def test_batch_norm_channel_arithmetic_in_one_launch(dtype, params, training):
             assert nf < nw, (nf, nw)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16, torch.float64], ids=str)
+@pytest.mark.parametrize("params", ["same", "float32", "none"])
+def test_batch_norm_backward_channel_arithmetic_in_one_launch(dtype, params):
+    # Batch norm's training backward: the statistics and per-channel values
+    # (grad_weight, grad_bias and the input gradient's coefficients) in one
+    # launch (normgrad.slang's FINISH, #161), with the bits of the separate
+    # launches, which a strided weight still takes.
+    if dtype == torch.float64 and not HAS_FLOAT64:
+        pytest.skip("no float64")
+    if dtype in _HALF16 and not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    if params == "float32" and dtype in (torch.float32, torch.float64):
+        pytest.skip("not a mixed case")
+    pdt = dtype if params != "float32" else torch.float32
+    c = 7
+    x = (make((5, c, 6, 3), torch.float32) * 2 + 3).to(dtype).to("vk")
+    gy = make((5, c, 6, 3), torch.float32, 5).to(dtype).to("vk")
+    w, b = make((c,), torch.float32, 1).to(pdt).to("vk"), make((c,), torch.float32, 2).to(pdt).to("vk")
+    rm, rv = torch.zeros(c, dtype=pdt, device="vk"), torch.ones(c, dtype=pdt, device="vk")
+    keep = params != "none"
+    _, smean, sinvstd = torch.ops.aten.native_batch_norm(x, w if keep else None, b if keep else None, rm, rv, True,
+                                                         0.1, 1e-5)
+    outs = []
+    for route in (lambda t: t, _strided):
+        ww = route(w) if keep else None
+        with on_gpu():
+            tv.synchronize()
+            before = tv._native.dispatch_count()
+            r = torch.ops.aten.native_batch_norm_backward(gy, x, ww, rm, rv, smean, sinvstd, True, 1e-5,
+                                                          [True, True, True])
+            tv.synchronize()
+            n = tv._native.dispatch_count() - before
+        outs.append(([t.cpu() for t in r], n))
+    (fused, nf), (wide, nw) = outs
+    for g, e in zip(fused, wide):
+        assert g.dtype == e.dtype
+        assert torch.equal(g, e)
+    assert fused[1].dtype == pdt and fused[2].dtype == pdt
+    # (the per-channel launch and the input gradient's)
+    assert nf <= 2, (nf, nw)
+    if keep:
+        assert nf < nw, (nf, nw)
+    # and against the CPU, from its own forward statistics
+    cw, cb = (w.cpu(), b.cpu()) if keep else (None, None)
+    crm, crv = torch.zeros(c, dtype=pdt), torch.ones(c, dtype=pdt)
+    _, cm, ci = torch.ops.aten.native_batch_norm(x.cpu(), cw, cb, crm, crv, True, 0.1, 1e-5)
+    e = torch.ops.aten.native_batch_norm_backward(gy.cpu(), x.cpu(), cw, crm, crv, cm, ci, True, 1e-5,
+                                                  [True, True, True])
+    tol = dict(atol=1e-2, rtol=1e-2) if dtype in _HALF16 else {}
+    for g, ee in zip(fused, e):
+        if ee is not None:
+            torch.testing.assert_close(g, ee, **tol)
+
+
 # (dtype: the capabilities bit of its 16-bit kernels, 4 float16, 2 int16 storage)
 _HALF16 = {torch.float16: 4, torch.bfloat16: 2}
 _C, _N = 6, 40
