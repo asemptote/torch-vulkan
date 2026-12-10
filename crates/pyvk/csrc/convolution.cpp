@@ -950,6 +950,46 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight, const 
 
 // grad_weight of a plain convolution: [Co, C/G, *K] = sum over N, L of
 // grad_output x columns.
+// The weight's gradient of a 1 x 1 convolution with stride 1, no padding
+// and one group: sum_n g[n] [Co, L] @ x[n]^T [L, C], a batched product
+// reading g and x in place (x transposed by its strides) and a sum over the
+// batch, in place of the transposing copies of both into [Co, N L] and
+// [N L, C] for one product (M94). In 16-bit, where 16-bit products run on
+// cooperative matrices, the products and their sum are in float32, rounded
+// once (coop_bmm_sum). Only while the per-sample
+// products ([N, Co, C]) are at most half the size of g and x: past that,
+// writing and summing them costs more than the copies (ResNeXt's last
+// stages). TORCH_VK_POINTWISE_GW=0: not, for comparisons. Undefined where it
+// does not apply.
+at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize,
+                                 at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                                 int64_t groups) {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_POINTWISE_GW");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  at::ScalarType t = x.scalar_type();
+  int64_t s = x.dim() - 2, N = x.size(0), C = x.size(1), Co = g.size(1), L = 1;
+  bool half = t == at::kHalf || t == at::kBFloat16;
+  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t))) ||
+      g.scalar_type() != t) {
+    return {};
+  }
+  for (int64_t d = 0; d < s; ++d) {
+    if (wsize[2 + d] != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return {};
+    L *= x.size(2 + d);
+  }
+  if (2 * Co * C > L * (C + Co)) {
+    return {};
+  }
+  at::Tensor xm = x.contiguous().view({N, C, L}), gm = g.contiguous().view({N, Co, L});
+  if (half) {
+    at::Tensor gw = at::empty({Co, C}, x.options());
+    return coop_bmm_sum(gm, xm.transpose(1, 2), gw) ? gw.view(wsize) : at::Tensor();
+  }
+  return at::bmm(gm, xm.transpose(1, 2)).sum(0).view(wsize);
+}
+
 at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize, at::IntArrayRef stride,
                             const std::vector<std::pair<int64_t, int64_t>>& pad, at::IntArrayRef dilation,
                             int64_t groups) {
@@ -969,6 +1009,9 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     if (at::Tensor gw = conv_depthwise_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
       return gw;
     }
+  }
+  if (at::Tensor gw = pointwise_weight_grad(x, g, wsize, stride, pad, groups); gw.defined()) {
+    return gw;
   }
   if (N > 1 && N * L * C * Kp >= kKernelOffsets) {
     // (columns past 32-bit offsets: the sum over pieces of the batch, as conv_forward)

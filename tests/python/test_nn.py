@@ -340,6 +340,45 @@ def test_conv_few_outputs_by_columns():
     assert out.stdout.strip().splitlines()[-1] == "ok"
 
 
+@pytest.mark.parametrize("dims,cin,cout,n,size", [
+    (2, 16, 24, 3, (9, 7)), (2, 40, 3, 2, (6, 6)), (1, 8, 12, 4, (33,)), (3, 6, 10, 2, (3, 4, 5))])
+def test_conv_pointwise_weight_grad(dims, cin, cout, n, size):
+    # 1 x 1, stride 1, no padding, one group: the weight's gradient as a
+    # batched product of g and x read in place, summed over the batch (M94)
+    x = make((n, cin) + size, torch.float32)
+    w = make((cout, cin) + (1,) * dims, torch.float32, 1)
+    conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
+    compare_with_cpu(lambda x, w: conv(x, w), x, w)
+    xt = make((n,) + size + (cin,), torch.float32).movedim(-1, 1)  # non-contiguous
+    compare_with_cpu(lambda x, w: conv(x, w), xt, w)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("n,cin,cout,size", [(3, 16, 24, (9, 7)), (8, 24, 16, (64, 64)), (2, 13, 10, (5, 11))])
+def test_conv_pointwise_weight_grad_16bit(dtype, n, cin, cout, size):
+    # where 16-bit products run on cooperative matrices: each sample's
+    # product and the sum over the batch in float32, rounded once (M94)
+    x, g = make((n, cin) + size, dtype), make((n, cout) + size, dtype, 2)
+    w = make((cout, cin, 1, 1), dtype, 1)
+    args = ([0], [1, 1], [0, 0], [1, 1], False, [0, 0], 1, [False, True, False])
+    want = torch.ops.aten.convolution_backward(g.double(), x.double(), w.double(), *args)[1]
+    with on_gpu():
+        got = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), *args)[1]
+    check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=1e-2)
+
+
+@pytest.mark.float64
+def test_conv_pointwise_weight_grad_float64():
+    x, w = make((3, 12, 8, 5), torch.float64), make((20, 12, 1, 1), torch.float64, 1)
+    g = make((3, 20, 8, 5), torch.float64, 2)
+    want = torch.ops.aten.convolution_backward(g, x, w, [0], [1, 1], [0, 0], [1, 1], False, [0, 0], 1,
+                                               [False, True, False])[1]
+    with on_gpu():
+        got = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), [0], [1, 1], [0, 0], [1, 1],
+                                                  False, [0, 0], 1, [False, True, False])[1]
+    check(got, want, rtol=1e-12, atol=1e-12)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True), (4, 3, True), (8, 2, False)])
 def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
