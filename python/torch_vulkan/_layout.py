@@ -87,8 +87,23 @@ FOLLOW_INPUT = {f"{kind}_pad{d}d_backward": 1 for kind in ("reflection", "replic
 CONTIGUOUS = {"grid_sampler_3d"}
 
 
+def _vk_device_index(args, kwargs):
+    """The index of the first vk tensor's device among an op's arguments."""
+    for x in (*args, *kwargs.values()):
+        if isinstance(x, torch.Tensor):
+            if x.device.type == "vk":
+                return x.device.index
+        elif isinstance(x, (list, tuple)):
+            for y in x:
+                if isinstance(y, torch.Tensor) and y.device.type == "vk":
+                    return y.device.index
+    return None
+
+
 def with_layout(op, kernel):
     """`kernel` (implementing OpOverload `op`) with outputs laid out as FakeTensor predicts."""
+
+    from . import _native
 
     @functools.wraps(kernel)
     def wrapped(*args, **kwargs):
@@ -96,7 +111,20 @@ def with_layout(op, kernel):
         # in the caller (e.g. torch._refs' TorchRefsMode) must not see the
         # ops it is made of, as they would not see a C++ kernel's.
         with torch._C.DisableTorchFunction():
+            if several_devices:
+                # (with its tensors' device current, as C++ kernels:
+                # csrc/device.h)
+                device = _vk_device_index(args, kwargs)
+                if device is not None and device != _native.current_device():
+                    previous = _native.current_device()
+                    _native.set_device(device)
+                    try:
+                        return _laid_out(*args, **kwargs)
+                    finally:
+                        _native.set_device(previous)
             return _laid_out(*args, **kwargs)
+
+    several_devices = _native.device_count() > 1
 
     follow = FOLLOW_INPUT.get(op._schema.name.split("::", 1)[1])
     contiguous = op._schema.name.split("::", 1)[1] in CONTIGUOUS

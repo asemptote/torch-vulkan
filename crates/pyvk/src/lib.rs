@@ -6,21 +6,72 @@
 
 mod ffi;
 
-use std::sync::{Arc, Mutex};
+use std::cell::Cell;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pyo3::exceptions::{PyIndexError, PyRuntimeError};
 use pyo3::prelude::*;
 use vkcore::Runtime;
 
-pub(crate) static RUNTIME: Mutex<Option<Arc<Runtime>>> = Mutex::new(None);
+/// The runtime of each device "vk:i" (docs/log/M150), created on first use.
+pub(crate) static RUNTIMES: Mutex<Vec<Option<Arc<Runtime>>>> = Mutex::new(Vec::new());
 
-/// The process-wide runtime, created on first use.
-pub(crate) fn runtime() -> Result<Arc<Runtime>, String> {
-    let mut slot = RUNTIME.lock().unwrap();
-    if slot.is_none() {
-        *slot = Some(Arc::new(Runtime::new().map_err(|e| e.to_string())?));
+thread_local! {
+    /// This thread's current device (the device guard's; csrc/backend.cpp).
+    static CURRENT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many devices "vk" has: the entries of `TORCH_VK_DEVICE` (1 unset).
+pub(crate) fn device_count() -> usize {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(vkcore::visible_device_count)
+}
+
+pub(crate) fn current_device() -> usize {
+    CURRENT.with(Cell::get)
+}
+
+/// Makes `device` this thread's current device.
+pub(crate) fn set_current_device(device: usize) -> Result<(), String> {
+    if device >= device_count() {
+        return Err(no_such_device(device));
     }
-    Ok(slot.as_ref().unwrap().clone())
+    CURRENT.with(|c| c.set(device));
+    Ok(())
+}
+
+fn no_such_device(device: usize) -> String {
+    let n = device_count();
+    format!(
+        "vk:{device} does not exist: there {} {n} device{} (TORCH_VK_DEVICE lists the devices, as in TORCH_VK_DEVICE=0,1)",
+        if n == 1 { "is" } else { "are" },
+        if n == 1 { "" } else { "s" }
+    )
+}
+
+/// The runtime of device `device`, created on first use.
+pub(crate) fn runtime_on(device: usize) -> Result<Arc<Runtime>, String> {
+    if device >= device_count() {
+        return Err(no_such_device(device));
+    }
+    let mut slots = RUNTIMES.lock().unwrap();
+    if slots.len() <= device {
+        slots.resize(device + 1, None);
+    }
+    if slots[device].is_none() {
+        slots[device] = Some(Arc::new(Runtime::new_on(device).map_err(|e| e.to_string())?));
+    }
+    Ok(slots[device].as_ref().unwrap().clone())
+}
+
+/// The runtime of this thread's current device, created on first use.
+pub(crate) fn runtime() -> Result<Arc<Runtime>, String> {
+    runtime_on(current_device())
+}
+
+/// The runtime of `device` if it has started.
+pub(crate) fn started(device: usize) -> Option<Arc<Runtime>> {
+    RUNTIMES.lock().unwrap().get(device).cloned().flatten()
 }
 
 fn py_runtime() -> PyResult<Arc<Runtime>> {
@@ -64,8 +115,9 @@ fn opcodes() -> std::collections::HashMap<String, u32> {
         .collect()
 }
 
-/// Waits until all queued GPU work has finished; raises IndexError if a
-/// kernel met an out-of-range index since the last check.
+/// Waits until all queued GPU work of the current device has finished;
+/// raises IndexError if a kernel met an out-of-range index since the last
+/// check.
 #[pyfunction]
 fn synchronize() -> PyResult<()> {
     py_runtime()?.synchronize().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -73,6 +125,30 @@ fn synchronize() -> PyResult<()> {
         return Err(PyIndexError::new_err("torch_vulkan: index out of range in an earlier indexing kernel"));
     }
     Ok(())
+}
+
+/// How many devices "vk" has (TORCH_VK_DEVICE's entries; 1 unset).
+#[pyfunction(name = "device_count")]
+fn py_device_count() -> usize {
+    device_count()
+}
+
+/// This thread's current device.
+#[pyfunction(name = "current_device")]
+fn py_current_device() -> usize {
+    current_device()
+}
+
+/// Makes `device` this thread's current device.
+#[pyfunction(name = "set_device")]
+fn py_set_device(device: usize) -> PyResult<()> {
+    set_current_device(device).map_err(PyRuntimeError::new_err)
+}
+
+/// The devices whose runtime has started.
+#[pyfunction]
+fn started_devices() -> Vec<usize> {
+    RUNTIMES.lock().unwrap().iter().enumerate().filter(|(_, r)| r.is_some()).map(|(i, _)| i).collect()
 }
 
 /// Counts (and warns about, once) an op that ran on the CPU; false with the
@@ -352,8 +428,7 @@ fn graph_replay(id: u64) -> PyResult<()> {
 /// after shutdown.
 #[pyfunction]
 fn graph_release(id: u64) -> PyResult<()> {
-    let rt = RUNTIME.lock().unwrap().clone();
-    match rt {
+    match started(current_device()) {
         Some(rt) => rt.release_graph(id).map_err(rt_err),
         None => Ok(()),
     }
@@ -377,17 +452,21 @@ fn shutdown() {
         vkt_clear_fft_caches();
         vkt_release_device_error_word();
     }
-    let rt = RUNTIME.lock().unwrap().take();
-    if let Some(rt) = &rt {
+    let all = std::mem::take(&mut *RUNTIMES.lock().unwrap());
+    for rt in all.iter().flatten() {
         let _ = rt.synchronize();
     }
-    drop(rt);
+    drop(all);
 }
 
 #[pymodule]
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     unsafe { vkt_register_backend() };
     m.add_function(wrap_pyfunction!(synchronize, m)?)?;
+    m.add_function(wrap_pyfunction!(py_device_count, m)?)?;
+    m.add_function(wrap_pyfunction!(py_current_device, m)?)?;
+    m.add_function(wrap_pyfunction!(py_set_device, m)?)?;
+    m.add_function(wrap_pyfunction!(started_devices, m)?)?;
     m.add_function(wrap_pyfunction!(barrier_stats, m)?)?;
     m.add_function(wrap_pyfunction!(queue_stats, m)?)?;
     m.add_function(wrap_pyfunction!(read_log_mark, m)?)?;

@@ -955,7 +955,8 @@ at::Tensor& cumulative_out(const at::Tensor& self, int64_t dim, std::optional<at
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("sum.IntList_out", &sum_out);
   m.impl("mean.out", &mean_out);

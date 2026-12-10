@@ -231,7 +231,7 @@ has no `slangc`, so it uses kernels compiled elsewhere, such as a release's
 import torch_vulkan
 
 torch_vulkan.is_available()     # a usable Vulkan device was found
-torch_vulkan.device_count()     # 1 (one device for now)
+torch_vulkan.device_count()     # 1, or the devices TORCH_VK_DEVICE lists ("0,1")
 torch_vulkan.device_name()      # e.g. "Intel(R) UHD Graphics 620"
 torch_vulkan.synchronize()      # wait for queued GPU work
 torch_vulkan.memory_stats()     # {"allocated_bytes", "reserved_bytes", "blocks"}

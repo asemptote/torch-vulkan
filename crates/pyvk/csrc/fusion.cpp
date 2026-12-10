@@ -110,6 +110,7 @@ TORCH_LIBRARY_FRAGMENT(torch_vulkan, m) {
   m.def("fused_elementwise(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype) -> Tensor[]");
 }
 
-TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("fused_elementwise", &vk::fused_elementwise);
 }

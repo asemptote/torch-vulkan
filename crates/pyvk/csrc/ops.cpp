@@ -1081,12 +1081,12 @@ std::string out_name(const char* aten_name, const char* overload) {
 }
 
 template <size_t... I>
-void register_unary(torch::Library& m, std::index_sequence<I...>) {
+void register_unary(DeviceLibrary& m, std::index_sequence<I...>) {
   (m.impl(out_name(kUnary[I].name, "out").c_str(), &unary_out<I>), ...);
 }
 
 template <size_t... I>
-void register_compare(torch::Library& m, std::index_sequence<I...>) {
+void register_compare(DeviceLibrary& m, std::index_sequence<I...>) {
   (m.impl(out_name(kCompare[I], "Tensor_out").c_str(), &compare_out<I>), ...);
   (m.impl(out_name(kCompare[I], "Scalar_out").c_str(), &compare_scalar_out<I>), ...);
 }
@@ -1095,7 +1095,8 @@ void register_compare(torch::Library& m, std::index_sequence<I...>) {
 
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   register_unary(m, std::make_index_sequence<std::size(kUnary)>());
   m.impl("relu", &relu);

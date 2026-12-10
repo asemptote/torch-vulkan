@@ -446,7 +446,8 @@ TORCH_LIBRARY(torch_vulkan, m) {
   m.def("sum_rows_by_key(Tensor keys, Tensor vals, int num_rows) -> Tensor");
 }
 
-TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("max_pool_forward", &vk::max_pool_forward);
   m.impl("max_pool_backward", &vk::max_pool_backward);
   m.impl("avg_pool_forward", &vk::avg_pool_forward);

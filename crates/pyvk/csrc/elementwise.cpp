@@ -941,7 +941,8 @@ at::Tensor& round_decimals_out(const at::Tensor& self, int64_t decimals, at::Ten
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("gelu.out", &gelu_out);
   m.impl("softplus.out", &softplus_out);
