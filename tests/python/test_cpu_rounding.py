@@ -69,6 +69,48 @@ def test_log1p_float32_accuracy():
     assert rel.max().item() < 0.52, rel.max().item()
 
 
+def test_pow_float32_as_the_cpu():
+    # (#54) x ** -0.5 and x ** -2 as the CPU's rsqrt and 1 / (x * x); x ** 2
+    # and x ** 3 as its products; other integer exponents rounded once, as the
+    # CPU's pow (SLEEF, MKL: within about half an ulp), against float64's
+    # power rounded to float32 (correctly rounded but in vanishingly rare
+    # double roundings).
+    g = torch.Generator().manual_seed(3)
+    x = torch.empty(1 << 16).uniform_(-4, 4, generator=g)
+    vx = x.to("vk")
+    with on_gpu():
+        got = {e: (vx ** e).cpu() for e in (-0.5, -2, 2, 3, 4, 5, 7, -3, -4, 16)}
+    a = x.abs()
+    with on_gpu():
+        got[-0.5] = (vx.abs() ** -0.5).cpu()
+    assert_bitwise(got[-0.5], torch.rsqrt(a))
+    assert_bitwise(got[-2], torch.reciprocal(x * x))
+    assert_bitwise(got[2], x * x)
+    assert_bitwise(got[3], x * x * x)
+    for e in (4, 5, 7, -3, -4, 16):
+        want = (x.double() ** e).float()
+        normal = ~((want != 0) & (want.abs() < torch.finfo(torch.float32).tiny))  # (subnormal: see ipow32)
+        assert_bitwise(got[e][normal], want[normal])
+
+
+def test_activations_as_the_cpus_formulas():
+    # (#54) sigmoid 1 / (1 + e^-x), silu x / (1 + e^-x), softplus
+    # log1p(e^(b x)) / b and mish x tanh(log1p(e^x)), as the CPU computes them,
+    # the divisions correctly rounded: bitwise against those formulas with
+    # vk's own exp, log1p and tanh (the CPU's are SLEEF's or MKL's).
+    g = torch.Generator().manual_seed(4)
+    x = torch.cat([torch.empty(1 << 15).uniform_(-30, 30, generator=g), torch.tensor([0.0, -0.0, 100.0, -100.0])])
+    vx = x.to("vk")
+    with on_gpu():
+        e_neg = torch.exp(-vx).cpu()
+        sp2 = torch.log1p(torch.exp(vx * 2.0)).cpu()
+        mish_t = torch.tanh(torch.log1p(torch.exp(vx))).cpu()
+        got = [torch.sigmoid(vx), F.silu(vx), F.softplus(vx, 2.0, 20.0), F.mish(vx)]
+    want = [torch.reciprocal(1 + e_neg), x / (1 + e_neg), torch.where(x * 2.0 > 20.0, x, sp2 / 2.0), x * mish_t]
+    for g_, w in zip(got, want):
+        assert_bitwise(g_, w)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_scatter_reduce_mean_bitwise(dtype):
     if dtype == torch.float64 and not HAS_FLOAT64:

@@ -905,6 +905,15 @@ at::Tensor& pow_scalar_out(const at::Tensor& self, const at::Scalar& exponent, a
       out.scalar_type() == self.scalar_type() && is_vk(self) && is_vk(out)) {
     return at::sqrt_out(out, self);  // (the CPU's x ** 0.5 is its sqrt)
   }
+  if (at::isFloatingType(self.scalar_type()) && !exponent.isComplex() &&
+      (exponent.toDouble() == -0.5 || exponent.toDouble() == -2.0) && out.scalar_type() == self.scalar_type() &&
+      is_vk(self) && is_vk(out)) {
+    // (the CPU's x ** -0.5 is its rsqrt, 1 / sqrt(x), and x ** -2 is 1 / (x * x): #54)
+    at::Tensor r = exponent.toDouble() == -0.5 ? at::rsqrt(self) : at::reciprocal(at::mul(self, self));
+    at::native::resize_output(out, r.sizes());
+    out.copy_(r);
+    return out;
+  }
   if (self.is_complex() && out.scalar_type() == self.scalar_type() && is_vk(self) && is_vk(out) &&
       (exponent.equal(2.0) || exponent.equal(3.0) || exponent.equal(-2.0))) {
     // (the CPU's complex x ** 2, 3 and -2 are products, which keep infinities
