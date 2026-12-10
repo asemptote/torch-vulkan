@@ -113,10 +113,25 @@ float ld(T v)
 #endif
 }
 
+// float -> float16 bits, round to nearest even, as _half.slang's
+// f16_bits_rne but without branches (#144, M95): selects between the three
+// results. Halves that come out subnormal are float32 sums with 0.5 (the
+// addition rounds to nearest even at 2^-24, float16's last subnormal bit);
+// normal ones are the bits rebiased with a rounding bias of 0xfff plus the
+// last kept bit; past 65520 and for infinities, inf, and NaN 0x7e00.
+uint16_t f16_bits_rne_sel(float f)
+{
+    uint x = asuint(f), sign = (x >> 16) & 0x8000u, ax = x & 0x7fffffffu;
+    uint big = select(ax > 0x7f800000u, 0x7e00u, 0x7c00u);
+    uint sub = asuint(asfloat(ax) + 0.5f) - 0x3f000000u;
+    uint normal = (ax + 0xc8000fffu + ((ax >> 13) & 1u)) >> 13;
+    return uint16_t(sign | select(ax >= 0x47800000u, big, select(ax < 0x38800000u, sub, normal)));
+}
+
 T st(float f)
 {
 #if defined(T_f16)
-    return f16_bits_rne(f);
+    return f16_bits_rne_sel(f);
 #elif defined(T_bf16)
     if (isnan(f))
         return uint16_t(0x7fc0);
