@@ -12,6 +12,8 @@
 //     gw[c M + m, t] = sum_{n, o} gy[n, c M + m, o] x[n, c, i(o, t)],
 //   each lane summing its share of the positions (n outer, o inner, 64
 //   apart), then a tree over the lanes.
+//   MODE 2, the weight's gradient of a 2-D convolution with CG >= 1 input
+//   channels per group, in pieces of the batch (see weight_grad_pieces).
 // i(o, t) = (od sd - pd + kd dd, oh sh - ph + kh dh, ow sw - pw + kw dw).
 // Taps outside x are skipped, as in the CPU's (oneDNN's) depthwise
 // convolution: an infinite or NaN weight does not reach the outputs whose
@@ -36,7 +38,7 @@ struct Params
     uint4 isz;     // 64  Di, Hi, Wi, KH
     uint4 st;      // 80  strides (d, h, w), KW
     uint4 dl;      // 96  dilations (d, h, w), CG (input channels per group; MODE 0)
-    int4 pd;       // 112 padding before (d, h, w; negative crops), -
+    int4 pd;       // 112 padding before (d, h, w; negative crops), P (MODE 2)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -89,6 +91,54 @@ A mac(A acc, A a, A b)
 
 groupshared A part[WG];
 
+// MODE 2, the weight's gradient of a 2-D grouped or depthwise convolution
+// in P (pd.w) pieces of the batch (M92): one workgroup per (tap t (x),
+// weight row e = oc CG + j (y), piece (z)),
+//   out[(piece C M CG + e) taps + t]
+//     = sum_{n in the piece, o} gy[n, oc, o] x[n, (oc / M) CG + j, i(o, t)]
+// in A (the host sums the pieces and rounds once), each lane's positions
+// 64 apart with (oh, ow) stepped without a division per element.
+void weight_grad_pieces(uint lane, uint t, uint e, uint piece)
+{
+    uint Ho = p.osz.y, Wo = p.osz.z, Hi = p.isz.y, Wi = p.isz.z;
+    uint KH = p.isz.w, KW = p.st.w, CG = p.dl.w;
+    uint L = Ho * Wo, plane = Hi * Wi, Cx = (p.cm / p.m) * CG, taps = KH * KW;
+    uint oc = e / CG, j = e - oc * CG, c = (oc / p.m) * CG + j;
+    int kh = int(t / KW), kw = int(t - uint(kh) * KW);
+    int eh = kh * int(p.dl.y) - p.pd.y, ew = kw * int(p.dl.z) - p.pd.z;
+    uint P = uint(p.pd.w), kc = (p.total + P - 1) / P;
+    uint n0 = piece * kc, n1 = min(p.total, n0 + kc);
+    uint doh = WG / Wo, dow = WG - doh * Wo;
+    uint oh0 = lane / Wo, ow0 = lane - oh0 * Wo;
+    A acc = A(0);
+    for (uint n = n0; n < n1; n++)
+    {
+        uint xbase = (n * Cx + c) * plane, gbase = (n * p.cm + oc) * L;
+        uint oh = oh0, ow = ow0;
+        for (uint o = lane; o < L; o += WG)
+        {
+            int xh = int(oh * p.st.y) + eh, xw = int(ow * p.st.z) + ew;
+            if (xh >= 0 && xh < int(Hi) && xw >= 0 && xw < int(Wi))
+                acc = mac(acc, ld(p.y[gbase + o]), ld(p.x[xbase + uint(xh * int(Wi) + xw)]));
+            ow += dow;
+            oh += doh;
+            uint wrap = select(ow >= Wo, 1u, 0u);
+            ow -= wrap * Wo;
+            oh += wrap;
+        }
+    }
+    part[lane] = acc;
+    GroupMemoryBarrierWithGroupSync();
+    for (uint h = WG / 2; h > 0; h /= 2)
+    {
+        if (lane < h)
+            part[lane] = part[lane] + part[lane + h];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (lane == 0)
+        ((A*)p.w)[(piece * p.cm * CG + e) * taps + t] = part[0];
+}
+
 // MODE 1: gw[oc, t] for the workgroup's tap t (x) and output channel oc (y).
 void weight_grad(uint lane, uint t, uint oc)
 {
@@ -132,6 +182,11 @@ void main(uint3 id: SV_DispatchThreadID, uint3 gid: SV_GroupID, uint3 lid: SV_Gr
     if (MODE == 1)
     {
         weight_grad(lid.x, gid.x, gid.y);
+        return;
+    }
+    if (MODE == 2)
+    {
+        weight_grad_pieces(lid.x, gid.x, gid.y, gid.z);
         return;
     }
     uint Do = p.osz.x, Ho = p.osz.y, Wo = p.osz.z;

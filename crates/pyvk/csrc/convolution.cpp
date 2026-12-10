@@ -418,6 +418,58 @@ at::Tensor conv_depthwise_weight_grad(const at::Tensor& x_in, const at::Tensor& 
   return gw;
 }
 
+// Input channels per group (and output channels per group) up to which a
+// grouped 2-D convolution's weight gradient is summed directly
+// (conv_grouped_weight_grad), not by im2col columns and a batched product
+// [Cog, N L] @ [N L, Cg K] per group, whose tiles are mostly empty for few
+// channels per group (M92).
+int64_t grouped_weight_grad_limit() {
+  static const int64_t limit = [] {
+    const char* env = std::getenv("TORCH_VK_GW_DIRECT");
+    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(8);
+  }();
+  return limit;
+}
+
+// The weight gradient of a 2-D grouped or depthwise convolution (x [N, G Cg,
+// H, W], w [G Cog, Cg, KH, KW], Cg and Cog up to grouped_weight_grad_limit())
+// by shaders/dwconv.slang's MODE 2: a workgroup per (tap, weight row, piece
+// of the batch), enough pieces for 2048 workgroups or more, the pieces summed
+// in A (float32 for 16-bit types) and rounded once (M92). Undefined where it
+// does not apply.
+at::Tensor conv_grouped_weight_grad(const at::Tensor& x_in, const at::Tensor& g_in, at::IntArrayRef wsize,
+                                    at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                                    at::IntArrayRef dilation, int64_t groups) {
+  at::ScalarType t = x_in.scalar_type();
+  if (x_in.dim() != 4 || !at::isFloatingType(t) || g_in.scalar_type() != t || dwconv_label(t) == nullptr ||
+      groups < 2) {
+    return {};
+  }
+  int64_t N = x_in.size(0), Co = wsize[0], Cg = wsize[1], taps = wsize[2] * wsize[3];
+  int64_t limit = grouped_weight_grad_limit();
+  if (Cg > limit || Co / groups > limit || Co * Cg > 65535 || taps > 65535 || x_in.size(1) != groups * Cg ||
+      x_in.numel() >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31)) {
+    return {};
+  }
+  at::Tensor x = x_in.contiguous(), g = g_in.contiguous();
+  int64_t blocks = taps * Co * Cg;
+  int64_t pieces = std::clamp<int64_t>((2048 + blocks - 1) / blocks, 1, std::min<int64_t>(N, 65535));
+  at::ScalarType acc = (t == at::kHalf || t == at::kBFloat16) ? at::kFloat : t;
+  std::vector<int64_t> psize = {pieces};
+  psize.insert(psize.end(), wsize.begin(), wsize.end());
+  at::Tensor parts = at::empty(psize, x.options().dtype(acc));
+  DwconvParams p = dwconv_params(x, wsize, stride, pad, dilation, groups, g.sizes().slice(2));
+  p.x = gpu_address(x);
+  p.w = gpu_address_out(parts);
+  p.y = gpu_address(g);
+  p.total = static_cast<uint32_t>(N);
+  p.pd[3] = static_cast<int32_t>(pieces);
+  dispatch(std::string("dwconv_") + dwconv_label(t), {0u, 2u}, p, static_cast<uint32_t>(taps),
+           static_cast<uint32_t>(Co * Cg), static_cast<uint32_t>(pieces));
+  at::Tensor gw = pieces > 1 ? parts.sum(0) : parts.select(0, 0);
+  return gw.to(t);
+}
+
 // Plain convolution: x [N, C, *S], w [Co, C/G, *K], symmetric or asymmetric
 // zero padding pad[d] = (lo, hi).
 at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
@@ -845,6 +897,9 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   int64_t Cg = C / groups, Cog = Co / groups;
   if (N == 0 || L == 0) {
     return at::zeros(wsize, x.options());
+  }
+  if (at::Tensor gw = conv_grouped_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
+    return gw;
   }
   if (Cg == 1) {
     if (at::Tensor gw = conv_depthwise_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
