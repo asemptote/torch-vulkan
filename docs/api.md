@@ -32,6 +32,8 @@ a `python-torch` upgrade, install the matching build or rebuild).
 | `initial_seed()` | The seed the generator started from. |
 | `get_rng_state(device="vk")` / `set_rng_state(state, device="vk")` | The generator's state (seed and offset) as a `uint8` tensor, and restoring it. |
 | `set_fp16_arithmetic(enabled)` / `get_fp16_arithmetic()` | Lets float16 matrix products and convolutions multiply and add in float16 instead of float32 (off by default; see [float16 arithmetic](#float16-arithmetic)). Applies to calls made after it. |
+| `VkGraph()`, `graph(g)` | Captures a fixed-shape step once and replays it as one command, like `torch.cuda.CUDAGraph` and `torch.cuda.graph`; see [Graphs](#graphs). |
+| `is_current_stream_capturing()` | Whether a graph capture is in progress. |
 
 `torch.accelerator`'s memory functions work for `"vk"` too:
 `memory_allocated()`, `memory_reserved()`, `max_memory_allocated()` (the
@@ -91,6 +93,35 @@ submitted on its own, once earlier untimed kernels have finished
 kernel running for 20 s) is detected and raises an error, and every later
 call fails as on a lost device. The variables are developer switches
 (below); the defaults cost no measurable throughput (docs/log/M59).
+
+## Graphs
+
+A step that runs the same kernels on tensors of the same shapes every time
+(an RNN's time step, a decoder's per-token step, a training step) can be
+captured once and replayed, as with CUDA graphs: a replay submits the
+recorded commands again, without the host's per-kernel cost.
+
+```python
+g = torch.vk.VkGraph()
+step(static_x)                  # warm up eagerly first
+with torch.vk.graph(g):
+    static_y = step(static_x)
+for x in inputs:
+    static_x.copy_(x)           # update inputs in place
+    g.replay()                  # static_y now holds step(x)
+```
+
+- Replays read and write the memory the capture used: keep inputs and
+  outputs alive and update inputs in place. Memory allocated during the
+  capture stays the graph's until `g.reset()` (or the graph is freed).
+- Nothing inside the capture may wait for the GPU: `.item()`, `.cpu()`,
+  copies from the CPU, ops with data-dependent output shapes and
+  `synchronize()` raise, and the capture is abandoned.
+- Random ops repeat the same numbers on every replay; a warning says so.
+- A graph's commands always run in one submission: keep a graph well under
+  a second of GPU time (Windows cancels a submission after 2 s).
+
+Design and limitations: docs/log/M80.
 
 ## Dtypes
 
@@ -298,4 +329,11 @@ Read by `benchmarks/*.py` and `tests/python`, not by the library.
 
 The default Inductor backend has no code generator for `"vk"`;
 `torch.compile(model, backend="eager")` and `backend="aot_eager"` work, without
-fusion. A fusing backend is planned for 0.3.0.
+fusion. `backend="vk_graphs"` captures each graph Dynamo produces into a
+[graph](#graphs) and replays it, as `mode="reduce-overhead"` does on CUDA:
+no fusion either, but no host cost per kernel, which is most of the time of
+small models and per-token decoding steps. It replays inference only
+(`torch.no_grad()` or `torch.inference_mode()`, or inputs that need no
+gradient); graphs that need gradients, draw random numbers or read values
+back to the host run eagerly. Parameters are used in place; other inputs are
+copied in, and copied back where the graph changes them. A fusing backend is planned for 0.3.0.

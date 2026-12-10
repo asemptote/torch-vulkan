@@ -45,6 +45,7 @@ extern "C" {
     fn vkt_exact_float32_products(enter: i32);
     fn vkt_set_fp16_arithmetic(enabled: i32);
     fn vkt_fp16_arithmetic() -> i32;
+    fn vkt_prepare_capture();
 }
 
 /// Waits until all queued GPU work has finished; raises IndexError if a
@@ -280,6 +281,69 @@ fn fallback_counts() -> Vec<(String, u64)> {
         .collect()
 }
 
+fn rt_err(e: Box<dyn std::error::Error>) -> PyErr {
+    PyRuntimeError::new_err(e.to_string())
+}
+
+/// Starts capturing a graph (torch_vulkan.VkGraph; docs/log/M80): queued
+/// work is submitted, then commands are recorded for the graph instead of
+/// run. Returns the graph's id.
+#[pyfunction]
+fn graph_begin_capture() -> PyResult<u64> {
+    let rt = py_runtime()?;
+    // (lazily created device state that a capture could not create: it
+    // synchronizes)
+    unsafe { vkt_prepare_capture() };
+    rt.synchronize().map_err(rt_err)?;
+    rt.begin_capture().map_err(rt_err)
+}
+
+/// Ends the capture in progress; returns its graph's id.
+#[pyfunction]
+fn graph_end_capture() -> PyResult<u64> {
+    py_runtime()?.end_capture().map_err(rt_err)
+}
+
+/// Abandons the capture in progress, if any.
+#[pyfunction]
+fn graph_abort_capture() -> PyResult<()> {
+    py_runtime()?.abort_capture();
+    Ok(())
+}
+
+/// The id of the graph being captured, or None.
+#[pyfunction]
+fn graph_capturing() -> PyResult<Option<u64>> {
+    Ok(py_runtime()?.stream.lock().unwrap().capturing())
+}
+
+/// Queues graph `id` again.
+#[pyfunction]
+fn graph_replay(id: u64) -> PyResult<()> {
+    py_runtime()?.replay(id).map_err(rt_err)
+}
+
+/// Releases graph `id` (its command buffers and pinned memory). A no-op
+/// after shutdown.
+#[pyfunction]
+fn graph_release(id: u64) -> PyResult<()> {
+    let rt = RUNTIME.lock().unwrap().clone();
+    match rt {
+        Some(rt) => rt.release_graph(id).map_err(rt_err),
+        None => Ok(()),
+    }
+}
+
+/// (command buffers of graph `id`, bytes of freed graph memory held, pinned
+/// allocations) for tests.
+#[pyfunction]
+fn graph_info(id: u64) -> PyResult<(Option<usize>, u64, usize)> {
+    let rt = py_runtime()?;
+    let (held, pins) = rt.pool.lock().unwrap().graph_memory();
+    let size = rt.stream.lock().unwrap().graph_size(id);
+    Ok((size, held, pins))
+}
+
 /// Finishes queued work and destroys the runtime (saving the pipeline cache).
 #[pyfunction]
 fn shutdown() {
@@ -327,5 +391,12 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(last_validation_message, m)?)?;
     m.add_function(wrap_pyfunction!(fallback_counts, m)?)?;
     m.add_function(wrap_pyfunction!(shutdown, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_begin_capture, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_end_capture, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_abort_capture, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_capturing, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_replay, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_release, m)?)?;
+    m.add_function(wrap_pyfunction!(graph_info, m)?)?;
     Ok(())
 }
