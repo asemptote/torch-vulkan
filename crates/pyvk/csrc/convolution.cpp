@@ -761,7 +761,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
   // gradients' products in 16-bit storage, accumulated in float32 and rounded
   // once, as the forward's; elsewhere half_via_float widens them to float32)
   at::ScalarType t = input.scalar_type();
-  bool t16 = (t == at::kHalf || t == at::kBFloat16) && coop_matmul16(t) && std::getenv("TV_BW_OLD") == nullptr &&  // TEMP A/B
+  bool t16 = (t == at::kHalf || t == at::kBFloat16) && coop_matmul16(t) &&
              grad_output.scalar_type() == t && conv_ok(input, weight, true);
   if (!(conv_ok(input, weight) || t16) || !is_vk(grad_output)) {
     std::vector<int64_t> bias_sizes = {transposed ? weight.size(1) * groups : weight.size(0)};
