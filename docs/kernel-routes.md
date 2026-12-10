@@ -110,7 +110,9 @@ as a reference for tests; it is not a route.
 | `eigh`, `eigvalsh` | Jacobi (`factor`); tridiagonal reduction (`latrd`) then implicit QL (`tridiag`) or divide and conquer (`stedc`, leaves of at most 32 by QL) | n < 4: Jacobi; 4 <= n < 64: reduction and QL; n >= 64: reduction and divide and conquer. Jacobi again if QL does not converge | `TORCH_VK_EIGH_QL=1`: QL from n = 4 up | n < 4 on the UHD 620 (M19); 64 and 32 not stated (M26 measured the H100 NVL, L40S and UHD 620 at larger sizes) |
 | `svd` | one-sided Jacobi (`factor`); bidiagonalisation, divide and conquer on the Golub-Kahan tridiagonal, then orthonormalisation (Newton-Schulz, or Householder QR when far from orthonormal) | the smaller dim < 32: Jacobi; else bidiagonalisation, Jacobi if it fails | `TORCH_VK_SVD_JACOBI=1` | 32 not stated (M28 measured the H100 NVL and L40S at n = 1024 and 4096) |
 
-LU, QR, Cholesky, triangular solves and `eig` have one route each.
+| Triangular solves (`solve_triangular`, `lu_solve`, `solve`, `cholesky_solve`, ...) | one dispatch per 64 x 64 diagonal block (`trsv`); block inverses (`factor`) and products | n > 64 and at most 64 right-hand sides: `trsv`; else inverses and products | `TORCH_VK_TRSV_COLS=n` (`0`: inverses and products always) | L40S, HD 530 (M131) |
+
+LU, QR, Cholesky and `eig` have one route each.
 
 ## Attention
 
@@ -146,7 +148,7 @@ cover each route by shape.
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
 `TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_EIGH_QL`,
-`TORCH_VK_SVD_JACOBI`), `test_addressing.py` (`TORCH_VK_WIDE_ADDRESSES`) and
+`TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_addressing.py` (`TORCH_VK_WIDE_ADDRESSES`) and
 `test_fp16_arithmetic.py`. A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
 cooperative matrices), and the tests skip elsewhere. The routes chosen by
