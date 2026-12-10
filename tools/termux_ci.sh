@@ -67,9 +67,7 @@ EOF
         # - lavapipe on aarch64 flushes subnormals to 0 (float32 and float64);
         # - this CPU, the tests' reference, differs from x86's for NaN and inf
         #   quantised to integers, and gives 0 for torch.dot of two
-        #   conjugated complex vectors;
-        # - PyTorch's aarch64 CPU packs _dyn_quant_matmul_4bit's weights in
-        #   KleidiAI's layout, which vk does not read.
+        #   conjugated complex vectors.
         python -m pytest -q -p no:cacheprovider python \
             --deselect python/test_math64.py::test_float64_math_accuracy[exp] \
             --deselect python/test_math64.py::test_float64_math_accuracy[exp2] \
@@ -77,8 +75,7 @@ EOF
             --deselect python/test_cpu_rounding.py::test_sqrt_float64_correctly_rounded \
             --deselect python/test_fallback_ops.py::test_fake_quantize_cachemask_ops \
             --deselect python/test_fallback_ops.py::test_quantized_per_tensor \
-            --deselect python/test_cpu_rounding.py::test_conjugates_inside_a_dispatch_mode \
-            --deselect python/test_quant.py::test_dyn_quant_matmul_4bit_exact
+            --deselect python/test_cpu_rounding.py::test_conjugates_inside_a_dispatch_mode
         ;;
     *) echo "32-bit: lavapipe's shaders fault here; the GPU run is on a phone" ;;
     esac
