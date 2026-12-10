@@ -31,12 +31,20 @@ random float32 values, every float32 from 2^-25 to 2^17 in steps of 7
 A float32 subnormal input flushed to zero by the GPU still gives the right
 result, because such values round to float16 zero anyway.
 
-Only attention uses it. `_half.slang`'s version stays as it is for the other
-kernels, where nothing showed it to be slow.
+Only attention uses it, and only at head dims above 128, where the small
+loops stay loops. Up to 128 they are unrolled, and there the selects were
+slower than the branches on the L40S: float16 causal at head dim 128 went
+from 1.93 to 2.00 ms in two runs. `_half.slang`'s version stays as it is
+for the other kernels, where nothing showed it to be slow.
+
+Unrolling at head dim 256 as well (`UNROLL` up to 256) was 4 % (float16)
+to 18 % (float32 causal) faster than this on the L40S. #144 measured it as
+2.4× slower on the H100, so it is left off until the H100 can be measured
+again.
 
 ## Tests
 
-`test_fused_float16_rounding` (head dims 64 and 256) uses q = 0, so every
+`test_fused_float16_rounding` (head dims 64 and 256: both roundings) uses q = 0, so every
 weight is 1/2 and each output is (v0 + v1) / 2: exact in float32, then
 rounded. It compares the bits with PyTorch's rounding over subnormal,
 normal and near-overflow values, ties included. The attention tests pass on
@@ -45,15 +53,17 @@ the L40S: 76 passed.
 ## Measured
 
 Forward ms, 1 × 16 heads × 2048 × 2048 (causal: grouped-query 32/8 heads),
-main against this branch, two runs each. The second round is shown; the
-first was noisier.
+main against this branch.
 
-L40S:
+L40S (the final build: the new rounding at head dim 256 only):
 
 | head dim | | float16 old | float16 new | bfloat16 |
 |---|---|--:|--:|--:|
-| 64 | | 0.94 | 0.94 | 0.91 |
-| 128 | | 1.77 | 1.76 | 1.69 |
-| 128 | causal | 1.93 | 2.00 | 1.87 |
-| 256 | | 3.62 | 3.27 | 3.06 |
-| 256 | causal | 4.00 | 3.84 | 3.55 |
+| 64 | | 0.94 | 0.93 | 0.91 |
+| 128 | | 1.77 | 1.77 | 1.68 |
+| 128 | causal | 1.96 | 1.98 | 1.87 |
+| 256 | | 3.61 | 3.24 | 3.06 |
+| 256 | causal | 3.99 | 3.64 | 3.53 |
+
+float32 and bfloat16 do not change. The H100 run was still queued when this
+was written.

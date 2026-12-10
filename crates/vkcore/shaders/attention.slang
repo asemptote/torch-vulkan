@@ -119,6 +119,8 @@ float ld(T v)
 // addition rounds to nearest even at 2^-24, float16's last subnormal bit);
 // normal ones are the bits rebiased with a rounding bias of 0xfff plus the
 // last kept bit; past 65520 and for infinities, inf, and NaN 0x7e00.
+// Used where the small loops stay loops (D > 128): with them unrolled, at
+// D <= 128, _half.slang's branches measured faster on the L40S.
 uint16_t f16_bits_rne_sel(float f)
 {
     uint x = asuint(f), sign = (x >> 16) & 0x8000u, ax = x & 0x7fffffffu;
@@ -130,8 +132,10 @@ uint16_t f16_bits_rne_sel(float f)
 
 T st(float f)
 {
-#if defined(T_f16)
+#if defined(T_f16) && D > 128
     return f16_bits_rne_sel(f);
+#elif defined(T_f16)
+    return f16_bits_rne(f);
 #elif defined(T_bf16)
     if (isnan(f))
         return uint16_t(0x7fc0);
