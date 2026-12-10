@@ -5,9 +5,11 @@
 // built from existing kernels (aminmax, var_mean, std_mean, nansum, trace).
 //
 // The primitive is sort_rows (vk.h): a bitonic sort of (key, index) pairs
-// (shaders/sort_keys.slang, shaders/sort.slang). Keys are the values mapped
-// to unsigned integers in PyTorch's order (NaN largest, -0 equal to +0), and
-// ties are broken by index, so the result equals a stable sort; topk,
+// (shaders/sort_keys.slang, shaders/sort.slang), or for long rows a radix
+// sort (shaders/radix.slang, M130). Keys are the values mapped to unsigned
+// integers in PyTorch's order (NaN largest, -0 equal to +0), and ties are
+// broken by index (the radix sort is stable), so the result equals a stable
+// sort; topk,
 // kthvalue, median and mode then pick the same tie indices as the CPU.
 
 #include "opcodes.h"
@@ -63,7 +65,7 @@ bool sortable(const at::Tensor& t) {
 int64_t radix_min_length() {
   static const int64_t n = [] {
     const char* env = std::getenv("TORCH_VK_RADIX_MIN");
-    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(32768);
+    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(65536);
   }();
   return n;
 }
@@ -122,11 +124,15 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending, at::Tensor* val
   for (int64_t bits = 0; (int64_t(1) << bits) < rows; bits += 8) {
     shifts.push_back(64 + static_cast<uint32_t>(bits));
   }
-  // Tiles of 4096 entries where shared memory allows (24 KiB), but 2048 on
-  // Intel GPUs, measured faster there (M130); TORCH_VK_RADIX_SMALL_TILES set:
-  // 2048 everywhere, to test them.
-  static const bool big = has_feature(kFeatureShared32K) && vkt_vendor_id() != 0x8086 &&
-                          std::getenv("TORCH_VK_RADIX_SMALL_TILES") == nullptr;
+  // Tiles of 2048 entries, but 4096 (24 KiB of shared memory) on AMD GPUs,
+  // where they measured faster (on NVIDIA and Intel, slower: M130).
+  // TORCH_VK_RADIX_TILE=2048 or 4096 chooses (4096 where shared memory
+  // allows).
+  static const bool big = [] {
+    const char* env = std::getenv("TORCH_VK_RADIX_TILE");
+    bool want = env != nullptr ? std::atoi(env) == 4096 : vkt_vendor_id() == 0x1002;
+    return want && has_feature(kFeatureShared32K);
+  }();
   int64_t tile = big ? 4096 : 2048;
   int64_t tiles = (total + tile - 1) / tile;
   at::Tensor counts = at::empty({256 * tiles}, opts.dtype(at::kInt));

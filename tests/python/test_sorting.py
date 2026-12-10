@@ -284,7 +284,7 @@ def test_radix_sort(dtype):
     if dtype == torch.float64 and not HAS_FLOAT64:
         pytest.skip("no float64 on this device")
     g = torch.Generator().manual_seed(5)
-    for rows, n in [(1, 4095), (1, 4096), (1, 12289), (3, 5000), (300, 2100), (1, 70000)]:
+    for rows, n in [(1, 4095), (1, 4096), (1, 12289), (3, 5000), (300, 2100), (1, 70000), (2, 66000)]:
         if dtype == torch.bool:
             x = torch.randint(0, 2, (rows, n), generator=g).bool()
         elif dtype.is_floating_point:
@@ -315,17 +315,17 @@ def test_radix_sort_skipped_passes_and_decoded_values():
     # ranges, all equal, constant low bytes); int and float values come from
     # the sorted keys, with the zeros' signs and NaN payloads of the input
     g = torch.Generator().manual_seed(6)
-    xs = [torch.randint(0, 1000, (3, 40000), generator=g), torch.full((1, 50000), 7),
-          torch.randint(0, 50, (2, 40000), generator=g) * 65536, torch.randint(-3, 3, (1, 70000), generator=g),
-          torch.randint(0, 1000, (5, 33000), generator=g).int()]
+    xs = [torch.randint(0, 1000, (2, 66000), generator=g), torch.full((1, 66000), 7),
+          torch.randint(0, 50, (2, 66000), generator=g) * 65536, torch.randint(-3, 3, (1, 70000), generator=g),
+          torch.randint(0, 1000, (3, 66000), generator=g).int()]
     for dt, it, nan in ((torch.float32, torch.int32, 0x7fc00123), (torch.float64, torch.int64, 0x7ff8000000000123)):
         if dt == torch.float64 and not HAS_FLOAT64:
             continue
-        x = torch.randn(3, 40000, generator=g, dtype=dt)
-        x.view(it)[torch.rand(3, 40000, generator=g) < 0.05] = nan
-        x.view(it)[torch.rand(3, 40000, generator=g) < 0.05] = -nan  # (negative NaNs)
-        x[torch.rand(3, 40000, generator=g) < 0.05] = -0.0
-        x[torch.rand(3, 40000, generator=g) < 0.05] = 0.0
+        x = torch.randn(2, 66000, generator=g, dtype=dt)
+        x.view(it)[torch.rand(2, 66000, generator=g) < 0.05] = nan
+        x.view(it)[torch.rand(2, 66000, generator=g) < 0.05] = -nan  # (negative NaNs)
+        x[torch.rand(2, 66000, generator=g) < 0.05] = -0.0
+        x[torch.rand(2, 66000, generator=g) < 0.05] = 0.0
         xs.append(x)
     for x in xs:
         for descending in (False, True):
@@ -342,12 +342,13 @@ def test_radix_sort_skipped_passes_and_decoded_values():
     check(u[1], w[1])
 
 
-@pytest.mark.parametrize("route", [{"TORCH_VK_RADIX_MIN": "1"},
-                                   {"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_SMALL_TILES": "1"},
+@pytest.mark.parametrize("route", [{"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_TILE": "2048"},
+                                   {"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_TILE": "4096"},
                                    {"TORCH_VK_RADIX_MIN": "1000000000"}])
 def test_sort_routes(route):
-    # (developer switches: the radix sort for every row length, with
-    # 2048-entry tiles, or never; the sorting tests above in a fresh process)
+    # (developer switches: the radix sort for every row length, with tiles of
+    # 2048 or 4096 entries, or never; the sorting tests above in a fresh
+    # process)
     import os
     import subprocess
     import sys

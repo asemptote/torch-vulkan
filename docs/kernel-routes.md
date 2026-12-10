@@ -118,6 +118,16 @@ PyTorch's `SDPBackend` values:
 | Fused (`overrideable`) | `attention` (forward; grad_q; grad_k and grad_v), `attention_aux` (the backward's stats) | float32, float16 and bfloat16; head dims up to 256; 4-d inputs with one batch size, key heads dividing query heads; any mask that needs no gradient, `is_causal`, dropout, GQA; 32-bit offsets, at most 65535 batches, heads and 64-row blocks; 32 KiB of shared memory; not nested, no forward-mode gradients | `sdpa_kernel([SDPBackend.OVERRIDEABLE])` (raises where it does not apply), `TORCH_VK_SDPA=flash` | H100 NVL, lavapipe (M54) |
 | Math | PyTorch's composite: matrix products, softmax, dropout | everything else (float64 among it), and where `sdpa_kernel` disables the fused route | `sdpa_kernel([SDPBackend.MATH])`, `TORCH_VK_SDPA=math` | — |
 
+## Sorting
+
+`sort_rows` (`sorting.cpp`), under `sort`, `argsort`, `topk`, `kthvalue`,
+`median`, `unique`, accumulation into repeated indices, `randperm` and others:
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| Radix | `sort_keys`, `radix` (8-bit digits; tiles of 2048 entries, 4096 on AMD) | rows of at least 65536 | `TORCH_VK_RADIX_MIN=n`, `TORCH_VK_RADIX_TILE=2048` / `4096` | L40S, an integrated AMD Radeon, HD 530 (M130) |
+| Bitonic | `sort_keys`, `sort` | shorter rows | `TORCH_VK_RADIX_MIN` larger than the rows | — |
+
 ## Other ops
 
 These choose by shape or layout only, with no switch; the project's tests
@@ -143,7 +153,7 @@ cover each route by shape.
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
 `TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_EIGH_QL`,
 `TORCH_VK_SVD_JACOBI`), `test_addressing.py` (`TORCH_VK_WIDE_ADDRESSES`) and
-`test_fp16_arithmetic.py`. A forced route still
+`test_fp16_arithmetic.py`, `test_sorting.py` (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
 cooperative matrices), and the tests skip elsewhere. The routes chosen by
 shape alone are covered by the shapes in the tests: the gemv grid limit,
