@@ -145,8 +145,9 @@ struct VkAllocator final : c10::DeviceAllocator {
 
   void resetPeakStats(c10::DeviceIndex /*device*/) override { vkt_reset_memory_peak(); }
 
+  // (on the current device: ops run with their tensors' device current)
   c10::DataPtr allocate(size_t nbytes) override {
-    c10::Device device(kDevice, 0);
+    c10::Device device = current_device();
     if (nbytes == 0) {
       return {nullptr, nullptr, &delete_allocation, device};
     }
@@ -154,7 +155,7 @@ struct VkAllocator final : c10::DeviceAllocator {
     check(vkt_alloc(nbytes, &a));
     {
       std::lock_guard<std::mutex> lock(g_allocations_mutex);
-      g_allocations[a.host] = AllocCtx{a.handle, a.host, a.address, a.size, a.mapped != 0};
+      g_allocations[a.host] = AllocCtx{a.handle, a.host, a.address, a.size, a.mapped != 0, static_cast<int>(a.device)};
     }
     return {a.host, a.host, &delete_allocation, device};
   }
@@ -166,7 +167,11 @@ struct VkAllocator final : c10::DeviceAllocator {
   void copy_data(void* dest, const void* src, std::size_t count) const override {
     // (a copy command, ordered after the queued work like a kernel: the
     // memory may be unmapped)
-    if (count > 0) check(vkt_copy(address_of(dest), address_of(src), count));
+    if (count == 0) return;
+    AllocCtx d = find(dest);
+    TORCH_CHECK(find(src).device == d.device, "torch_vulkan: copy_data between devices");
+    DeviceScope scope(d.device);
+    check(vkt_copy(address_of(dest), address_of(src), count));
   }
 
   // The allocation holding vk data pointer `p`.
@@ -199,12 +204,14 @@ bool host_mapped(const void* data) {
 
 void read_device(const void* data, void* dst, size_t n) {
   if (n == 0) return;
+  DeviceScope scope(VkAllocator::find(data).device);
   synchronize();  // (also reports an indexing kernel's error, as before a read)
   check(vkt_read(VkAllocator::address_of(data), static_cast<uint8_t*>(dst), n));
 }
 
 void write_device(void* data, const void* src, size_t n) {
   if (n == 0) return;
+  DeviceScope scope(VkAllocator::find(data).device);
   synchronize();
   check(vkt_write(VkAllocator::address_of(data), static_cast<const uint8_t*>(src), n));
 }
@@ -222,6 +229,7 @@ static std::pair<int64_t, int64_t> element_span(const at::Tensor& t) {
 }
 
 at::Tensor host_readable(const at::Tensor& t) {
+  DeviceScope scope(t.device().index());
   synchronize();
   if (t.numel() == 0 || host_mapped(t.const_data_ptr())) {
     return at::from_blob(const_cast<void*>(t.const_data_ptr()), t.sizes(), t.strides(),
@@ -251,6 +259,10 @@ uint64_t gpu_address(const at::TensorBase& t, const void* data) {
   const AllocCtx& a = it->second;
   TORCH_CHECK(p < a.host + a.size || (p == a.host + a.size && a.size > 0),
               "torch_vulkan: tensor storage was not allocated by the vk allocator");
+  // (a kernel on one device cannot address another's memory: the address
+  // would mean something else there)
+  TORCH_CHECK(a.device == current_device_index(), "Expected all tensors to be on the same device, but found at least "
+              "two devices, vk:", a.device, " and vk:", current_device_index(), "!");
   return a.address + static_cast<uint64_t>(p - a.host);
 }
 
@@ -299,23 +311,25 @@ at::ScalarType widened(at::ScalarType t) {
 
 // ---------------------------------------------------------------- device error word
 
-// Allocated on first use, released by vkt_release_device_error_word at
-// shutdown (the runtime that owns the memory goes away).
-VktAlloc* g_error_word = nullptr;
+// One per device, allocated on first use, released by
+// vkt_release_device_error_word at shutdown (the runtimes that own the
+// memory go away).
+std::array<VktAlloc*, kMaxDevices> g_error_words{};
 
 namespace {
 
 VktAlloc& error_word() {
-  if (g_error_word == nullptr) {
+  VktAlloc*& word = g_error_words[current_device_index()];
+  if (word == nullptr) {
     auto* a = new VktAlloc{};
     check(vkt_alloc_host(16, a));  // (host memory: read after every synchronization)
     // Pool memory is reused in stream order: kernels still queued may write
     // its previous contents, so wait before the host clears it.
     check(vkt_synchronize());
     std::memset(a->host, 0, 16);
-    g_error_word = a;
+    word = a;
   }
-  return *g_error_word;
+  return *word;
 }
 
 }  // namespace
@@ -336,10 +350,11 @@ uint64_t device_error_address() {
 // 1 (and clears it) if an indexing kernel has flagged an out-of-range index.
 // Call after synchronizing.
 int take_device_error() {
-  if (g_error_word == nullptr) {
+  VktAlloc* a = g_error_words[current_device_index()];
+  if (a == nullptr) {
     return 0;
   }
-  auto* word = reinterpret_cast<uint32_t*>(g_error_word->host);
+  auto* word = reinterpret_cast<uint32_t*>(a->host);
   int flagged = *word != 0;
   *word = 0;
   return flagged;
@@ -352,32 +367,80 @@ void synchronize() {
 
 // ---------------------------------------------------------------- device guard and hooks
 
+int device_count() {
+  static const int n = static_cast<int>(vkt_device_count());
+  return n;
+}
+
+DeviceScope::DeviceScope(int device) {
+  if (device < 0) return;
+  int current = current_device_index();
+  if (current == device) return;
+  check(vkt_set_device(static_cast<uint32_t>(device)));
+  previous_ = current;
+}
+
+DeviceScope::~DeviceScope() {
+  if (previous_ >= 0) vkt_set_device(static_cast<uint32_t>(previous_));
+}
+
+namespace detail {
+
+void throw_two_devices(int a, int b) {
+  TORCH_CHECK(false, "Expected all tensors to be on the same device, but found at least two devices, vk:", a, " and vk:",
+              b, "!");
+}
+
+bool takes_two_devices(std::string_view name) {
+  std::string_view base = name.substr(0, name.find('.'));
+  for (std::string_view op : {"_copy_from", "_copy_from_and_resize", "copy_", "_to_copy", "set_", "is_set_to",
+                              "_has_compatible_shallow_copy_type"}) {
+    if (base == op) return true;
+  }
+  return false;
+}
+
+}  // namespace detail
+
 namespace {
 
+// The current device is the Rust runtime's, per thread (docs/log/M150).
 struct VkGuardImpl final : c10::impl::DeviceGuardImplInterface {
   c10::DeviceType type() const override { return kDevice; }
   c10::Device exchangeDevice(c10::Device d) const override {
+    c10::Device old = current_device();
     setDevice(d);
-    return {kDevice, 0};
+    return old;
   }
-  c10::Device getDevice() const override { return {kDevice, 0}; }
+  c10::Device getDevice() const override { return current_device(); }
   void setDevice(c10::Device d) const override {
-    TORCH_CHECK(d.index() <= 0, "torch_vulkan: only device vk:0 exists (one device per process: TORCH_VK_DEVICE "
-                                "chooses which of physical_devices() it is)");
+    if (d.has_index()) check(vkt_set_device(static_cast<uint32_t>(d.index())));
   }
-  void uncheckedSetDevice(c10::Device) const noexcept override {}
-  c10::Stream getStream(c10::Device) const override { return c10::Stream(c10::Stream::DEFAULT, {kDevice, 0}); }
-  c10::Stream exchangeStream(c10::Stream) const override { return c10::Stream(c10::Stream::DEFAULT, {kDevice, 0}); }
-  c10::DeviceIndex deviceCount() const noexcept override { return 1; }
+  void uncheckedSetDevice(c10::Device d) const noexcept override {
+    if (d.has_index()) vkt_set_device(static_cast<uint32_t>(d.index()));
+  }
+  c10::Stream getStream(c10::Device d) const override {
+    return c10::Stream(c10::Stream::DEFAULT, d.has_index() ? d : current_device());
+  }
+  c10::Stream exchangeStream(c10::Stream s) const override {
+    return c10::Stream(c10::Stream::DEFAULT, s.device());
+  }
+  c10::DeviceIndex deviceCount() const noexcept override { return static_cast<c10::DeviceIndex>(device_count()); }
   // One in-order stream: events are trivially complete once recorded.
   void record(void**, const c10::Stream&, const c10::DeviceIndex, const c10::EventFlag) const override {}
   void block(void*, const c10::Stream&) const override {}
   bool queryEvent(void*) const override { return true; }
   void destroyEvent(void*, const c10::DeviceIndex) const noexcept override {}
   bool queryStream(const c10::Stream&) const override { return true; }
-  void synchronizeStream(const c10::Stream&) const override { synchronize(); }
+  void synchronizeStream(const c10::Stream& s) const override {
+    DeviceScope scope(s.device_index());
+    synchronize();
+  }
   void synchronizeEvent(void*) const override { synchronize(); }
-  void synchronizeDevice(const c10::DeviceIndex) const override { synchronize(); }
+  void synchronizeDevice(const c10::DeviceIndex d) const override {
+    DeviceScope scope(d);
+    synchronize();
+  }
 };
 
 C10_REGISTER_GUARD_IMPL(PrivateUse1, VkGuardImpl);
@@ -427,15 +490,17 @@ struct VkHooks final : at::PrivateUse1HooksInterface {
   bool isBuilt() const override { return true; }
   bool isAvailable() const override { return true; }
   bool hasPrimaryContext(c10::DeviceIndex) const override { return true; }
-  c10::DeviceIndex deviceCount() const override { return 1; }
-  c10::DeviceIndex getCurrentDevice() const override { return 0; }
+  c10::DeviceIndex deviceCount() const override { return static_cast<c10::DeviceIndex>(device_count()); }
+  c10::DeviceIndex getCurrentDevice() const override { return static_cast<c10::DeviceIndex>(current_device_index()); }
   const at::Generator& getDefaultGenerator(c10::DeviceIndex) const override {
     return default_generator();
   }
   at::Generator getNewGenerator(c10::DeviceIndex) const override {
     return new_generator();
   }
-  at::Device getDeviceFromPtr(void*) const override { return {kDevice, 0}; }
+  at::Device getDeviceFromPtr(void* data) const override {
+    return {kDevice, static_cast<c10::DeviceIndex>(VkAllocator::find(data).device)};
+  }
   bool isPinnedPtr(const void* data) const override { return is_pinned_ptr(data); }
   c10::Allocator* getPinnedMemoryAllocator() const override { return &g_pinned_allocator; }
   void resizePrivateUse1Bytes(const c10::Storage& storage, size_t newsize) const override {
@@ -463,10 +528,9 @@ void check_dtype_supported(at::ScalarType t) {
   }
 }
 
-// One device per process for now (#70): vk:1 and up are errors, not vk:0.
+// vk:i past the devices TORCH_VK_DEVICE lists is an error, not vk:0.
 static void check_device_index(std::optional<at::Device> device) {
-  TORCH_CHECK(!device.has_value() || device->index() <= 0, "torch_vulkan: only device vk:0 exists (one device per process: "
-              "TORCH_VK_DEVICE chooses which of physical_devices() it is)");
+  if (device.has_value() && device->has_index()) check(vkt_set_device(static_cast<uint32_t>(device->index())));
 }
 
 at::Tensor empty_memory_format(at::IntArrayRef size, std::optional<at::ScalarType> dtype, std::optional<at::Layout>,
@@ -573,9 +637,9 @@ struct Float8Tables {
 
 const Float8Tables& float8_tables(at::ScalarType t) {
   static std::mutex mutex;
-  static std::map<at::ScalarType, Float8Tables> tables;
+  static std::map<std::pair<int, at::ScalarType>, Float8Tables> tables;  // (by device)
   std::lock_guard<std::mutex> lock(mutex);
-  auto it = tables.find(t);
+  auto it = tables.find({current_device_index(), t});
   if (it != tables.end()) return it->second;
   auto cpu = at::TensorOptions().device(at::kCPU);
   at::Tensor all = at::arange(256, cpu.dtype(at::kInt)).to(at::kByte);
@@ -611,11 +675,11 @@ const Float8Tables& float8_tables(at::ScalarType t) {
     codes.push_back(current);
   }
   Float8Tables f;
-  auto vk = at::TensorOptions().device(at::Device(kDevice, 0));
+  auto vk = at::TensorOptions().device(current_device());
   f.values = values.to(vk);
   f.thresholds = at::tensor(starts, cpu.dtype(at::kLong)).to(vk);
   f.codes = at::tensor(codes, cpu.dtype(at::kLong)).to(vk);
-  return tables.emplace(t, f).first->second;
+  return tables.emplace(std::make_pair(current_device_index(), t), f).first->second;
 }
 
 // dst <- src where either is float8 (vk tensors): through float32 and the
@@ -629,14 +693,14 @@ bool copy_float8(const at::Tensor& dst, const at::Tensor& src) {
     // it directly, NaN included, which a cast through float32 would not
     // give: an fnuz NaN is 0 there)
     static std::mutex mutex;
-    static std::map<std::pair<at::ScalarType, at::ScalarType>, at::Tensor> tables;
+    static std::map<std::tuple<int, at::ScalarType, at::ScalarType>, at::Tensor> tables;  // (by device)
     at::Tensor table;
     {
       std::lock_guard<std::mutex> lock(mutex);
-      auto& t = tables[{st, dt}];
+      auto& t = tables[{current_device_index(), st, dt}];
       if (!t.defined()) {
         at::Tensor codes = at::arange(256, at::TensorOptions().dtype(at::kInt)).to(at::kByte).view(st);
-        t = codes.to(dt).to(at::Device(kDevice, 0));
+        t = codes.to(dt).to(current_device());
       }
       table = t;
     }
@@ -892,7 +956,16 @@ at::Tensor copy_from(const at::Tensor& self, const at::Tensor& dst, bool /*non_b
   bool neg = self.is_neg() != dst.is_neg();
   bool src_vk = self.device().type() == kDevice;
   bool dst_vk = dst.device().type() == kDevice;
-  if (src_vk && dst_vk) {
+  if (src_vk && dst_vk && self.device() != dst.device()) {
+    // (between devices: through the host, as stored, then dst's own lazy
+    // bits as for a copy from the CPU)
+    at::Tensor host = host_readable(self).clone();
+    if (self.is_conj()) host = host.conj();
+    if (self.is_neg()) host = host._neg_view();
+    DeviceScope scope(dst.device().index());
+    copy_cpu_to_vk(dst, host.resolve_conj().resolve_neg());
+    fix_up_in_place(dst, dst.is_conj(), dst.is_neg());
+  } else if (src_vk && dst_vk) {
     copy_vk_to_vk(dst, self);
     fix_up_in_place(dst, conj, neg);
   } else if (dst_vk) {
@@ -962,6 +1035,22 @@ std::map<std::string, int64_t> g_fallbacks;
 void cpu_fallback(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
   // A view op run on the CPU would return a copy, silently breaking aliasing
   // (e.g. `x.real += 1`); error out instead so a missing view kernel is caught.
+  // (with its vk tensors' device current, as the kernels' DeviceLibrary)
+  detail::ArgDevices devices;
+  size_t n = op.schema().arguments().size();
+  for (size_t i = stack->size() - n; i < stack->size() && device_count() > 1; ++i) {
+    const c10::IValue& v = (*stack)[i];
+    if (v.isTensor()) {
+      devices.tensor(v.toTensor());
+    } else if (v.isTensorList()) {
+      for (const at::Tensor& t : v.toTensorList().vec()) devices.tensor(t);
+    }
+  }
+  const std::string& name = op.schema().name();
+  if (devices.other >= 0 && !detail::takes_two_devices(std::string_view(name).substr(name.find("::") + 2))) {
+    detail::throw_two_devices(devices.first, devices.other);
+  }
+  DeviceScope scope(devices.first);
   run_fallback(op, stack, /*error_on_views=*/true);
 }
 
@@ -1053,7 +1142,7 @@ void check_out_devices(const c10::FunctionSchema& schema, const torch::jit::Stac
   }
   bool copy = schema.name().find("copy") != std::string::npos;
   TORCH_CHECK(!any_vk || !any_cpu || copy, "Expected all tensors to be on the same device, but found at least two "
-              "devices, ", at::Device(kDevice, 0), " and cpu!");
+              "devices, ", current_device(), " and cpu!");
   // (a tensor on a third device, meta say, as FakeTensor's cross-checks pass:
   // the CPU would raise the same, after copying the rest over)
   for (size_t i = 0; i < arguments.size() && any_vk && !copy; ++i) {
@@ -1064,7 +1153,7 @@ void check_out_devices(const c10::FunctionSchema& schema, const torch::jit::Stac
       if (!t.defined()) continue;
       at::DeviceType d = t.device().type();
       TORCH_CHECK(d == kDevice || d == at::kCPU, "Expected all tensors to be on the same device, but found at least two "
-                  "devices, ", at::Device(kDevice, 0), " and ", t.device(), "!");
+                  "devices, ", current_device(), " and ", t.device(), "!");
     }
   }
   if (!vk_input) {
@@ -1540,7 +1629,7 @@ bool rescue_cpu_scalars(const c10::OperatorHandle& op, torch::jit::Stack* stack)
     if (!is_written(args[i]) && v.isTensor() && v.toTensor().defined() && v.toTensor().is_cpu() &&
         v.toTensor().dim() == 0) {
       const at::Tensor& t = v.toTensor();
-      at::Tensor d = t.to(at::Device(kDevice, 0));
+      at::Tensor d = t.to(current_device());
       if (t.unsafeGetTensorImpl()->is_wrapped_number()) d.unsafeGetTensorImpl()->set_wrapped_number(true);
       v = d;
       moved = true;
@@ -1697,7 +1786,7 @@ bool rescue_empty(const c10::OperatorHandle& op, torch::jit::Stack* stack) {
       }
       if (!found) return false;
     } else {
-      results.push_back(at::empty_strided(m.sizes(), m.strides(), m.options().device(at::Device(kDevice, 0))));
+      results.push_back(at::empty_strided(m.sizes(), m.strides(), m.options().device(current_device())));
     }
   }
   stack->resize(base);
@@ -1996,12 +2085,14 @@ extern "C" void vkt_prepare_capture() {
   (void)vk::device_error_address();
 }
 
-// Frees the device error word (called before the runtime shuts down).
+// Frees the devices' error words (called before the runtimes shut down).
 extern "C" void vkt_release_device_error_word() {
-  if (vk::g_error_word != nullptr) {
-    vkt_free(vk::g_error_word->handle);
-    delete vk::g_error_word;
-    vk::g_error_word = nullptr;
+  for (VktAlloc*& word : vk::g_error_words) {
+    if (word != nullptr) {
+      vkt_free(word->handle);
+      delete word;
+      word = nullptr;
+    }
   }
 }
 
@@ -2075,7 +2166,7 @@ bool compatible_shallow_copy_type(const at::Tensor& self, const at::Tensor& from
 at::Tensor efficient_zero_tensor(at::IntArrayRef size, std::optional<at::ScalarType> dtype,
                                  std::optional<at::Layout> /*layout*/, std::optional<at::Device> device,
                                  std::optional<bool> /*pin_memory*/) {
-  auto allocator = at::native::ZeroTensorAllocator(device.value_or(at::Device(kDevice, 0)));
+  auto allocator = at::native::ZeroTensorAllocator(device.has_value() && device->has_index() ? *device : current_device());
   auto keys = at::DispatchKeySet(c10::DispatchKey::PrivateUse1) | at::DispatchKeySet(c10::DispatchKey::ZeroTensor);
   return at::detail::empty_generic(size, &allocator, keys, dtype.value_or(c10::get_default_dtype_as_scalartype()),
                                    std::nullopt);
@@ -2084,7 +2175,8 @@ at::Tensor efficient_zero_tensor(at::IntArrayRef size, std::optional<at::ScalarT
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("set_.source_Storage", vk::set_storage);
   m.impl("set_.source_Tensor", vk::set_tensor);
   m.impl("set_", vk::set_empty);

@@ -51,13 +51,14 @@ def test_device_not_found_lists_the_devices():
         assert f"0: {tv.physical_devices()[0][0]}" in out.stderr
 
 
-def test_only_vk0_exists():
-    # one device per process for now (#70): vk:1 is an error, not vk:0
+def test_only_listed_devices_exist():
+    # vk:i past TORCH_VK_DEVICE's list is an error, not vk:0 (M150)
     import pytest
     import torch
 
-    for make in (lambda: torch.empty(3, device="vk:1"), lambda: torch.ones(3).to("vk:1"),
-                 lambda: torch.ones(3, device="vk").to("vk:1")):
-        with pytest.raises(RuntimeError, match="only device vk:0 exists"):
+    n = torch.vk.device_count()
+    for make in (lambda: torch.empty(3, device=f"vk:{n}"), lambda: torch.ones(3).to(f"vk:{n}"),
+                 lambda: torch.ones(3, device="vk").to(f"vk:{n}")):
+        with pytest.raises(RuntimeError, match=f"vk:{n} does not exist"):
             make()
     assert torch.ones(3, device="vk:0").device == torch.device("vk:0")

@@ -59,7 +59,8 @@ void foreach_add_tensor_(at::TensorList tensors, const at::Tensor& scalar, const
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_foreach_add.Tensor", &vk::foreach_add_tensor);
   m.impl("_foreach_add_.Tensor", &vk::foreach_add_tensor_);
 }

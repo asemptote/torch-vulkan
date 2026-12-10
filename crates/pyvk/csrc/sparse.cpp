@@ -436,7 +436,8 @@ at::Tensor sparse_mask(const at::Tensor& self, const at::Tensor& mask) {
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace at::native;
   // (device-generic parts of PyTorch's sparse implementation)
   m.impl("_sparse_coo_tensor_with_dims_and_tensors", TORCH_FN(new_with_dims_and_tensor_sparse_symint));
@@ -550,7 +551,8 @@ TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
   m.impl("sparse_mask", TORCH_FN(vk::sparse_mask));
 }
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace at::native;
   // dense -> sparse (PyTorch's, in tensor ops)
   m.impl("_to_sparse.sparse_dim", TORCH_FN(static_cast<at::Tensor (*)(const at::Tensor&, int64_t)>(dense_to_sparse)));
@@ -908,7 +910,8 @@ void validate_compressed_indices(bool is_crow, const at::Tensor& cidx, const at:
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace at::native;
   m.impl("_sparse_compressed_tensor_with_dims", TORCH_FN(sparse_compressed_tensor_with_dims));
   m.impl("empty.memory_format", TORCH_FN(empty_sparse_compressed_symint));
@@ -977,7 +980,8 @@ TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m) {
   m.impl("mm", TORCH_FN(vk::csr_mm));
 }
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_convert_indices_from_coo_to_csr", TORCH_FN(vk::convert_coo_to_csr));
   m.impl("_convert_indices_from_csr_to_coo", TORCH_FN(vk::convert_csr_to_coo));
   m.impl("_validate_compressed_sparse_indices", TORCH_FN(vk::validate_compressed_indices));
@@ -1138,7 +1142,8 @@ at::Tensor sparse_sparse_matmul(const at::Tensor& a, const at::Tensor& b) {
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace at::native;
   m.impl("_sparse_coo_tensor_with_dims", TORCH_FN(new_with_dims_sparse));
   m.impl("sum.dim_IntList", TORCH_FN(sum_sparse_coo));
@@ -1153,7 +1158,8 @@ TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
   m.impl("_to_sparse_csc", TORCH_FN(vk::to_csc_any));
 }
 
-TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace at::native;
   m.impl("normal_", TORCH_FN(normal_sparse_csr_));
   // (conj_physical: vk::conj_physical_compressed, below: PyTorch's asserts CSR)
@@ -1210,10 +1216,12 @@ at::Tensor dense_to_bsc(const at::Tensor& self, at::IntArrayRef blocksize, std::
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
 }
 
-TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_to_sparse_csr", TORCH_FN(vk::to_csr_from));
 }
 
@@ -1256,11 +1264,13 @@ at::Tensor compressed_to_coo(const at::Tensor& self, int64_t sparse_dim) {
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_to_sparse", TORCH_FN(vk::to_layout));
 }
 
-TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_to_sparse", TORCH_FN(vk::to_layout));
   m.impl("_to_sparse.sparse_dim", TORCH_FN(vk::compressed_to_coo));
 }
@@ -1407,7 +1417,8 @@ at::Tensor dense_bsc(const at::Tensor& x, at::IntArrayRef bs, std::optional<int6
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_to_sparse_csr", TORCH_FN(vk::dense_csr));
   m.impl("_to_sparse_csc", TORCH_FN(vk::dense_csc));
   m.impl("_to_sparse_bsr", TORCH_FN(vk::dense_bsr));
@@ -1658,7 +1669,8 @@ at::Tensor sampled_addmm(const at::Tensor& self, const at::Tensor& mat1, const a
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace at::native;
   m.impl("angle", TORCH_FN(angle_sparse_csr));
   m.impl("angle.out", TORCH_FN(angle_sparse_csr_out));
@@ -1681,7 +1693,8 @@ TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m) {
   m.impl("sparse_sampled_addmm.out", TORCH_FN(vk::sampled_addmm_out));
 }
 
-TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace at::native;
   m.impl("isneginf.out", TORCH_FN(isneginf_sparse_out));
   m.impl("isposinf.out", TORCH_FN(isposinf_sparse_out));
@@ -1898,7 +1911,8 @@ at::Tensor& hspmm_out(const at::Tensor& sparse, const at::Tensor& dense, at::Ten
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparsePrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_sparse_softmax", TORCH_FN(vk::sparse_softmax));
   m.impl("_sparse_log_softmax", TORCH_FN(vk::sparse_log_softmax));
   m.impl("_sparse_softmax_backward_data", TORCH_FN(vk::sparse_softmax_backward));
@@ -2123,7 +2137,8 @@ std::tuple<at::Tensor, at::Tensor> sparse_mm_reduce_impl_backward(const at::Tens
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, SparseCsrPrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("bmm", TORCH_FN(vk::bmm_compressed));
   m.impl("bmm.out", TORCH_FN(vk::bmm_compressed_out));
   m.impl("baddbmm", TORCH_FN(vk::baddbmm_compressed));

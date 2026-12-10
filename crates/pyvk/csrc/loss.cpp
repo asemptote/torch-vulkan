@@ -169,7 +169,8 @@ at::Tensor nll_loss_backward(const at::Tensor& grad_output, const at::Tensor& se
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("nll_loss_forward", &vk::nll_loss_forward);
   m.impl("nll_loss_backward", &vk::nll_loss_backward);
 }

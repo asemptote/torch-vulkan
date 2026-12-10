@@ -59,17 +59,17 @@ bool is_pow2(int64_t n) {
 }
 
 std::mutex g_cache_mutex;
-std::map<std::pair<int64_t, at::ScalarType>, at::Tensor> g_twiddles;
-std::map<std::tuple<int64_t, at::ScalarType, bool>, std::pair<at::Tensor, at::Tensor>> g_bluestein;
+std::map<std::tuple<int, int64_t, at::ScalarType>, at::Tensor> g_twiddles;
+std::map<std::tuple<int, int64_t, at::ScalarType, bool>, std::pair<at::Tensor, at::Tensor>> g_bluestein;  // (by device first)
 
 at::Tensor to_device(const at::Tensor& host, at::ScalarType dtype) {
-  return host.to(dtype).to(at::Device(kDevice, 0));
+  return host.to(dtype).to(current_device());
 }
 
 // exp(-2 pi i t / n) for t < n/2, on the device.
 at::Tensor twiddles(int64_t n, at::ScalarType dtype) {
   std::lock_guard<std::mutex> lock(g_cache_mutex);
-  auto key = std::make_pair(n, dtype);
+  auto key = std::make_tuple(current_device_index(), n, dtype);
   auto it = g_twiddles.find(key);
   if (it != g_twiddles.end()) {
     return it->second;
@@ -89,9 +89,9 @@ at::Tensor twiddles(int64_t n, at::ScalarType dtype) {
 // i < 2^L, then w^(i 2^L) for i < n / 2^L, with w = exp(-2 pi i / n) and
 // L = ceil(log2(n) / 2).
 at::Tensor twiddles_2level(int64_t n, at::ScalarType dtype) {
-  static std::map<std::pair<int64_t, at::ScalarType>, at::Tensor> cache;
+  static std::map<std::tuple<int, int64_t, at::ScalarType>, at::Tensor> cache;
   std::lock_guard<std::mutex> lock(g_cache_mutex);
-  auto key = std::make_pair(n, dtype);
+  auto key = std::make_tuple(current_device_index(), n, dtype);
   auto it = cache.find(key);
   if (it != cache.end()) {
     return it->second;
@@ -114,9 +114,9 @@ at::Tensor twiddles_2level(int64_t n, at::ScalarType dtype) {
 
 // W_r^t = exp(-2 pi i t / r) for t < r (fft_reg.slang's rtab).
 at::Tensor roots_full(int64_t r, at::ScalarType dtype) {
-  static std::map<std::pair<int64_t, at::ScalarType>, at::Tensor> cache;
+  static std::map<std::tuple<int, int64_t, at::ScalarType>, at::Tensor> cache;
   std::lock_guard<std::mutex> lock(g_cache_mutex);
-  auto key = std::make_pair(r, dtype);
+  auto key = std::make_tuple(current_device_index(), r, dtype);
   auto it = cache.find(key);
   if (it != cache.end()) {
     return it->second;
@@ -190,7 +190,8 @@ at::Tensor fft_pow2(const at::Tensor& x, int64_t batch, int64_t n, bool inverse,
   // Under Mesa (HD 530) fft_reg is as fast or faster for both, so the rule is
   // the driver's, not the GPU's.
 #ifdef _WIN32
-  static const bool intel_windows = has_feature(kFeatureIntegrated) && vkt_vendor_id() == 0x8086;
+  static DeviceLocal<bool> intel_windows_;
+  const bool intel_windows = intel_windows_.get([] { return has_feature(kFeatureIntegrated) && vkt_vendor_id() == 0x8086; });
 #else
   static const bool intel_windows = false;
 #endif
@@ -281,7 +282,7 @@ at::Tensor fft_pow2(const at::Tensor& x, int64_t batch, int64_t n, bool inverse,
 std::pair<at::Tensor, at::Tensor> bluestein_tables(int64_t n, int64_t m, at::ScalarType dtype, bool inverse) {
   {
     std::lock_guard<std::mutex> lock(g_cache_mutex);
-    auto it = g_bluestein.find({n, dtype, inverse});
+    auto it = g_bluestein.find({current_device_index(), n, dtype, inverse});
     if (it != g_bluestein.end()) {
       return it->second;
     }
@@ -305,7 +306,7 @@ std::pair<at::Tensor, at::Tensor> bluestein_tables(int64_t n, int64_t m, at::Sca
   at::Tensor kernel = fft_pow2(to_device(b_host, dtype).view({1, m}), 1, m, false).view({m});
   std::lock_guard<std::mutex> lock(g_cache_mutex);
   auto entry = std::make_pair(chirp, kernel);
-  g_bluestein.emplace(std::make_tuple(n, dtype, inverse), entry);
+  g_bluestein.emplace(std::make_tuple(current_device_index(), n, dtype, inverse), entry);
   return entry;
 }
 
@@ -358,9 +359,9 @@ bool smooth(int64_t n) {
 // w^(j k mod n) for j < n2, k < n1 ([n2, n1]), w = exp(-+2 pi i / n):
 // fft_four_step's twiddles, computed in float64.
 at::Tensor four_step_twiddles(int64_t n, int64_t n1, at::ScalarType dtype, bool inverse) {
-  static std::map<std::tuple<int64_t, int64_t, at::ScalarType, bool>, at::Tensor> cache;
+  static std::map<std::tuple<int, int64_t, int64_t, at::ScalarType, bool>, at::Tensor> cache;
   std::lock_guard<std::mutex> lock(g_cache_mutex);
-  auto key = std::make_tuple(n, n1, dtype, inverse);
+  auto key = std::make_tuple(current_device_index(), n, n1, dtype, inverse);
   auto it = cache.find(key);
   if (it != cache.end()) {
     return it->second;
@@ -779,7 +780,8 @@ extern "C" void vkt_clear_fft_caches() {
   vk::g_bluestein.clear();
 }
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_fft_c2c", &vk::fft_c2c);
   m.impl("_fft_r2c", &vk::fft_r2c);
   m.impl("_fft_c2r", &vk::fft_c2r);
