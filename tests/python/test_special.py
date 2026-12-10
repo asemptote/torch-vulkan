@@ -91,3 +91,16 @@ def test_zeta_igamma_polygamma(dtype):
             torch.special.zeta(s, 2.0)]
     for gt, w in zip(got, want):
         check(gt, w, equal_nan=True, rtol=1e-4 if dtype == torch.float32 else 1e-11, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", FLOATS)
+def test_igamma_special_cases(dtype):
+    # Negative, zero, infinite and NaN arguments, in every pairing with
+    # ordinary ones: the kernels select these cases after the general
+    # computation instead of returning early (#151).
+    v = torch.tensor([-1.0, 0.0, 0.5, 3.0, 40.0, float("inf"), float("nan")], dtype=dtype)
+    a, x = v.repeat_interleave(len(v)), v.repeat(len(v))
+    with on_gpu():
+        got = [torch.igamma(a.to("vk"), x.to("vk")), torch.igammac(a.to("vk"), x.to("vk"))]
+    for gt, w in zip(got, [torch.igamma(a, x), torch.igammac(a, x)]):
+        check(gt, w, equal_nan=True, rtol=1e-4 if dtype == torch.float32 else 1e-11, atol=1e-6)
