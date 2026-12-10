@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
-from _util import HAS_FLOAT64, on_gpu
+from _util import HAS_FLOAT64, last_line, on_gpu
 
 import torch_vulkan as tv
 
@@ -228,7 +228,7 @@ def test_forced_math():
     out = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, TORCH_VK_SDPA="math"),
                          capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    assert out.stdout.strip().splitlines()[-1] == str(MATH)
+    assert last_line(out.stdout) == str(MATH)
 
 
 def test_fused_without_int64():

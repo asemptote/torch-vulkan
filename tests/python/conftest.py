@@ -26,14 +26,19 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "float64: needs a GPU with float64 arithmetic (shaderFloat64)")
     # On Termux the CPU computes the references with one thread (_util.py's
     # SINGLE_THREADED_CPU); vk's kernels don't use PyTorch's CPU threads.
+    # The tests that run a script in a subprocess compute references there
+    # too: OMP_NUM_THREADS gives them one thread from the start (#165).
     from _util import SINGLE_THREADED_CPU
 
     if SINGLE_THREADED_CPU:
+        import os
+
         import torch
 
         global _cpu_threads
         _cpu_threads = torch.get_num_threads()
         torch.set_num_threads(1)
+        os.environ["OMP_NUM_THREADS"] = "1"
 
 
 def pytest_unconfigure(config):

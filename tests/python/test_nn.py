@@ -10,7 +10,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from _util import HAS_FLOAT64, MAX_NUMEL, check, make, on_gpu
+from _util import HAS_FLOAT64, MAX_NUMEL, SINGLE_THREADED_CPU, check, last_line, make, on_gpu
 
 import torch_vulkan as tv
 
@@ -203,8 +203,20 @@ def test_conv_depthwise_grouped_products():
     out = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, TORCH_VK_DWCONV="0"),
                          capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    assert out.stdout.strip().splitlines()[-1] == "ok"
+    assert last_line(out.stdout) == "ok"
 
+
+def test_subprocesses_reference_on_one_thread():
+    # On Termux the scripts that tests run in a subprocess compute their CPU
+    # references with one thread too (conftest.py): OpenBLAS there is not
+    # thread-safe, and on four threads the CPU's grouped convolution in the
+    # test above now and then put one sample's block in another's place (#165).
+    if not SINGLE_THREADED_CPU:
+        pytest.skip("the CPU's references run multithreaded here")
+    out = subprocess.run([sys.executable, "-c", "import torch; print(torch.get_num_threads())"],
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert last_line(out.stdout) == "1"
 
 def test_conv_depthwise_layouts_and_nonfinite():
     # channels-last and strided inputs; an infinite or NaN weight does not
@@ -1046,7 +1058,7 @@ def test_direct_conv(route):
     out = subprocess.run([sys.executable, "-c", DIRECT_CONV_SCRIPT], env=dict(os.environ, TORCH_VK_CONV=route),
                          capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    last = out.stdout.strip().splitlines()[-1]
+    last = last_line(out.stdout)
     if last == "skip":
         pytest.skip("no 16-lane subgroups with shuffles")
     assert float(last) <= 1.0
