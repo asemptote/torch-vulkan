@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <tuple>
 
@@ -33,6 +34,87 @@ std::vector<int64_t> reduce_dims(const at::Tensor& x) {
   std::vector<int64_t> dims = {0};
   for (int64_t d = 2; d < x.dim(); ++d) dims.push_back(d);
   return dims;
+}
+
+struct BnParamsParams {
+  uint64_t mean, var, rmean, rvar, weight, bias, scale, shift, smean, sinvstd;
+  uint64_t eps, m, keep, factor;
+  uint32_t C, flags;
+};
+static_assert(sizeof(BnParamsParams) == 120, "must match shaders/bnparams.slang");
+
+struct BnCoefficients {
+  at::Tensor scale, shift, save_mean, save_invstd;
+};
+
+// Batch norm's per-channel arithmetic in one launch (shaders/bnparams.slang,
+// #161): the scale and shift of out = x scale + shift, the saved statistics,
+// and (training) the running statistics' update, each value rounded as
+// batch_norm_impl's element-wise ops round it. mean and var: the batch's
+// (training; acc, [C]). Returns undefined tensors where it does not apply
+// (parameters of mixed dtypes or not dense [C], or no kernel): the caller
+// then takes the element-wise route.
+BnCoefficients bn_coefficients(const at::Tensor& x, const std::optional<at::Tensor>& weight,
+                               const std::optional<at::Tensor>& bias, const std::optional<at::Tensor>& running_mean,
+                               const std::optional<at::Tensor>& running_var, bool training, double momentum,
+                               double eps, const at::Tensor& mean, const at::Tensor& var, at::ScalarType acc,
+                               at::ScalarType params, double m, double keep) {
+  int64_t C = x.size(1);
+  if (C <= 0 || C > int64_t(65535) * 64 || dtype_label(acc) == nullptr) return {};
+  bool reduced = at::isReducedFloatingType(x.scalar_type());
+  // (a 16-bit kernel where the parameters are 16-bit, or absent with a 16-bit
+  // input and the statistics rounded: the parameters' type, else acc)
+  bool p16 = reduced && params != at::kFloat;
+  if (p16 && storage_label(x.scalar_type()) == nullptr) return {};
+  at::ScalarType ptype = p16 ? x.scalar_type() : acc;
+  auto usable = [&](const std::optional<at::Tensor>& t) {
+    return !t.has_value() || !t->defined() ||
+           (is_vk(*t) && t->scalar_type() == ptype && t->dim() == 1 && t->size(0) == C && t->is_contiguous());
+  };
+  if (!usable(weight) || !usable(bias) || !usable(running_mean) || !usable(running_var)) return {};
+  auto has = [](const std::optional<at::Tensor>& t) { return t.has_value() && t->defined(); };
+  if (training && (!mean.defined() || !var.defined() || mean.scalar_type() != acc || var.scalar_type() != acc ||
+                   !mean.is_contiguous() || !var.is_contiguous() || mean.numel() != C || var.numel() != C)) {
+    return {};
+  }
+  auto bits = [&](double v) -> uint64_t {
+    if (acc == at::kDouble) {
+      uint64_t u;
+      std::memcpy(&u, &v, 8);
+      return u;
+    }
+    float f = static_cast<float>(v);
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    return u;
+  };
+  at::TensorOptions o = x.options().dtype(acc);
+  BnCoefficients r{at::empty({C}, o), at::empty({C}, o), at::empty({C}, o), at::empty({C}, o)};
+  BnParamsParams p{};
+  if (training) {
+    p.mean = gpu_address(mean);
+    p.var = gpu_address(var);
+  }
+  p.rmean = has(running_mean) ? gpu_address_out(*running_mean) : 0;
+  p.rvar = has(running_var) ? gpu_address_out(*running_var) : 0;
+  p.weight = has(weight) ? gpu_address(*weight) : 0;
+  p.bias = has(bias) ? gpu_address(*bias) : 0;
+  p.scale = gpu_address_out(r.scale);
+  p.shift = gpu_address_out(r.shift);
+  p.smean = gpu_address_out(r.save_mean);
+  p.sinvstd = gpu_address_out(r.save_invstd);
+  // (the scalars as the element-wise ops took them: rounded to acc)
+  int64_t n = x.numel() / C;
+  p.eps = bits(eps);
+  p.m = bits(m);
+  p.keep = bits(keep);
+  p.factor = bits(static_cast<double>(n) / static_cast<double>(n - 1));
+  p.C = static_cast<uint32_t>(C);
+  p.flags = (has(running_mean) ? 1u : 0u) | (has(running_var) ? 2u : 0u) | (has(weight) ? 4u : 0u) |
+            (has(bias) ? 8u : 0u) | (training && p16 ? 16u : 0u);
+  const char* label = acc == at::kDouble ? "f64" : !p16 ? "f32" : x.scalar_type() == at::kHalf ? "f16" : "bf16";
+  dispatch(std::string("bnparams_") + label, {training ? 1u : 0u}, p, static_cast<uint32_t>((C + 63) / 64));
+  return r;
 }
 
 // (output, save_mean, save_invstd); updates running stats in place when
@@ -79,59 +161,73 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> batch_norm_impl(const at::Tensor&
                  x.numel() < (int64_t(1) << 31);
   if (!kernels) xf = xf.to(acc);
   at::Tensor x3 = kernels ? xf.view({x.size(0), C, n / x.size(0)}) : at::Tensor();
-  at::Tensor mean, invstd, save_mean, save_invstd;
+  at::Tensor mean, var, invstd, save_mean, save_invstd, scale, shift;
+  // (the momentum as the running statistics' update takes it: rounded to
+  // acc first; see below)
+  double m = acc == at::kDouble ? momentum : static_cast<double>(static_cast<float>(momentum));
+  double keep = acc == at::kDouble ? 1 - momentum : static_cast<double>(1.0f - static_cast<float>(momentum));
   if (training) {
-    auto dims = reduce_dims(x);
-    at::Tensor var;
     if (kernels) {
       std::tie(mean, var) = slice_moments(x3);
     } else {
+      auto dims = reduce_dims(x);
       mean = xf.mean(dims);
       var = (xf - mean.view(shape)).square().mean(dims);  // biased
     }
-    invstd = at::rsqrt(var + eps);
-    // The running statistics as the CPU updates them: momentum * batch +
-    // (1 - momentum) * running, in float32 (float64 for float64) with the
-    // momentum rounded to it first, from the unrounded batch statistics,
-    // and rounded to the running statistics' dtype once (not twice, as
-    // in-place mul_ then add_ in float16 would).
-    double m = acc == at::kDouble ? momentum : static_cast<double>(static_cast<float>(momentum));
-    double keep = acc == at::kDouble ? 1 - momentum : static_cast<double>(1.0f - static_cast<float>(momentum));
-    if (running_mean.has_value() && running_mean->defined()) {
-      running_mean->copy_(mean * m + running_mean->to(acc) * keep);
-    }
-    if (running_var.has_value() && running_var->defined()) {
-      // (n = 1: 0 * inf, NaN, as on the CPU)
-      at::Tensor unbiased = var * (static_cast<double>(n) / static_cast<double>(n - 1));
-      running_var->copy_(unbiased * m + running_var->to(acc) * keep);
-    }
-    if (at::isReducedFloatingType(x.scalar_type()) && params != at::kFloat) {
-      // (a 16-bit input without float32 parameters: the CPU keeps the saved
-      // statistics in the input's dtype and normalises with those)
-      mean = mean.to(x.scalar_type()).to(acc);
-      invstd = invstd.to(x.scalar_type()).to(acc);
-    }
-    save_mean = mean;
-    save_invstd = invstd;
   } else {
     TORCH_CHECK(running_mean.has_value() && running_mean->defined() && running_var.has_value() &&
                     running_var->defined(),
                 "running_mean and running_var must be defined in evaluation mode");
-    mean = running_mean->to(acc);
-    invstd = at::rsqrt(running_var->to(acc) + eps);
-    // (per channel, as PyTorch's meta kernel says for devices other than the CPU)
-    save_mean = mean.clone();  // (a copy: mean may be running_mean itself, and outputs must not alias inputs)
-    save_invstd = invstd;
   }
-  // (out = x scale + shift, with the CPU's scale = invstd weight and shift =
-  // bias - mean scale)
-  at::Tensor scale = invstd;
-  if (weight.has_value() && weight->defined()) {
-    scale = scale * weight->to(acc);
-  }
-  at::Tensor shift = -(mean * scale);
-  if (bias.has_value() && bias->defined()) {
-    shift = bias->to(acc) - mean * scale;
+  BnCoefficients fused = bn_coefficients(x, weight, bias, running_mean, running_var, training, momentum, eps, mean,
+                                         var, acc, params, m, keep);
+  if (fused.scale.defined()) {
+    scale = fused.scale;
+    shift = fused.shift;
+    save_mean = fused.save_mean;
+    save_invstd = fused.save_invstd;
+  } else {
+    // The same arithmetic in element-wise launches.
+    if (training) {
+      invstd = at::rsqrt(var + eps);
+      // The running statistics as the CPU updates them: momentum * batch +
+      // (1 - momentum) * running, in float32 (float64 for float64) with the
+      // momentum rounded to it first, from the unrounded batch statistics,
+      // and rounded to the running statistics' dtype once (not twice, as
+      // in-place mul_ then add_ in float16 would).
+      if (running_mean.has_value() && running_mean->defined()) {
+        running_mean->copy_(mean * m + running_mean->to(acc) * keep);
+      }
+      if (running_var.has_value() && running_var->defined()) {
+        // (n = 1: 0 * inf, NaN, as on the CPU)
+        at::Tensor unbiased = var * (static_cast<double>(n) / static_cast<double>(n - 1));
+        running_var->copy_(unbiased * m + running_var->to(acc) * keep);
+      }
+      if (at::isReducedFloatingType(x.scalar_type()) && params != at::kFloat) {
+        // (a 16-bit input without float32 parameters: the CPU keeps the saved
+        // statistics in the input's dtype and normalises with those)
+        mean = mean.to(x.scalar_type()).to(acc);
+        invstd = invstd.to(x.scalar_type()).to(acc);
+      }
+      save_mean = mean;
+      save_invstd = invstd;
+    } else {
+      mean = running_mean->to(acc);
+      invstd = at::rsqrt(running_var->to(acc) + eps);
+      // (per channel, as PyTorch's meta kernel says for devices other than the CPU)
+      save_mean = mean.clone();  // (a copy: mean may be running_mean itself, and outputs must not alias inputs)
+      save_invstd = invstd;
+    }
+    // (out = x scale + shift, with the CPU's scale = invstd weight and shift =
+    // bias - mean scale)
+    scale = invstd;
+    if (weight.has_value() && weight->defined()) {
+      scale = scale * weight->to(acc);
+    }
+    shift = -(mean * scale);
+    if (bias.has_value() && bias->defined()) {
+      shift = bias->to(acc) - mean * scale;
+    }
   }
   at::Tensor out = kernels ? slice_affine(x3, scale, shift).view(x.sizes()).to(x.scalar_type())
                            : (xf * scale.view(shape) + shift.view(shape)).to(x.scalar_type());
