@@ -410,6 +410,33 @@ def test_conv_float64():
     compare_with_cpu(lambda x, w: F.conv2d(x, w, padding=1), x, w, tol=dict(rtol=1e-10, atol=1e-10))
 
 
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16] + ([torch.float64] if HAS_FLOAT64 else []))
+@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced"])
+def test_conv_rows_kernel(dtype, case):
+    # 2-D convolutions' rows by shaders/im2col.slang (M90): padding read as
+    # zeros (symmetric, and asymmetric 'same' for an even kernel), stride and
+    # dilation, strided inputs (channels-last; a slice with an offset), one
+    # sample (the per-sample rows) and a batch (positions), each element size
+    n = 1 if case == "one_sample" else 3
+    x = make((n, 5, 13, 11), torch.float32, 1)
+    w = make((24, 5, 4, 3) if case == "same" else (24, 5, 3, 3), torch.float32, 2)
+    b = make((24,), torch.float32, 3)  # (past the few-outputs route)
+    kw = dict(same=dict(padding="same", dilation=(2, 1)), strided=dict(stride=(2, 3), padding=(2, 1), dilation=2),
+              channels_last=dict(padding=1), one_sample=dict(padding=(1, 2), stride=2),
+              sliced=dict(padding=(0, 1)))[case]
+    xr, wr, br = (t.to(dtype).double() for t in (x, w, b))
+    xv = x.to(dtype).to("vk")
+    if case == "channels_last":
+        xv = xv.to(memory_format=torch.channels_last)
+    if case == "sliced":
+        xr, xv = xr[:, :, 1:-1, 2:], xv[:, :, 1:-1, 2:]
+    ref = F.conv2d(xr, wr, br, **kw)
+    with on_gpu():
+        got = F.conv2d(xv, w.to(dtype).to("vk"), b.to(dtype).to("vk"), **kw)
+    tol = dict(atol=1e-4, rtol=1e-4) if dtype in (torch.float32, torch.float64) else dict(atol=0.1, rtol=0.02)
+    torch.testing.assert_close(got.cpu().double(), ref, **tol)
+
 def test_norm_layers():
     x = make((4, 6, 5, 3), torch.float32)
     w, b = make((6,), torch.float32, 1), make((6,), torch.float32, 2)
