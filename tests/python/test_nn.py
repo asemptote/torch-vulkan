@@ -121,6 +121,43 @@ def test_conv_transpose_phases(dims, n, cin, cout, k, stride, pad, dil, groups, 
     compare_with_cpu(lambda x, w: conv(x, w, None, stride, pad, outpad, groups, dil), x, w)
 
 
+@pytest.mark.parametrize("dims,n,cin,cout,k,stride,pad,dil,groups,outpad,length", [
+    (1, 2, 4, 6, 1, 2, 0, 1, 1, 0, 9),
+    (1, 1, 3, 3, 1, 3, 1, 2, 3, 2, 8),
+    (2, 2, 8, 6, 1, 2, 0, 1, 2, 1, 7),
+    (2, 1, 4, 4, (1, 3), (2, 1), (0, 1), (1, 2), 1, (1, 0), 6),
+    (2, 1, 4, 4, 1, (3, 2), (1, 0), 1, 1, (2, 1), 5),
+    (3, 1, 2, 3, 1, 2, 0, 1, 1, 1, 4),
+])
+def test_conv_transpose_single_taps(dims, n, cin, cout, k, stride, pad, dil, groups, outpad, length):
+    # strided dims with a 1-tap kernel (ResNet's downsampling convolutions'
+    # input gradients): a stride-1 product scattered into every s-th output
+    # (convolution.cpp: conv_transpose_single_taps, M83)
+    spatial = (length, length - 1, length - 2)[:dims]
+    x = make((n, cin) + spatial, torch.float32)
+    ks = k if isinstance(k, tuple) else (k,) * dims
+    w = make((cin, cout // groups) + ks, torch.float32, 1)
+    b = make((cout,), torch.float32, 2)
+    conv = [F.conv_transpose1d, F.conv_transpose2d, F.conv_transpose3d][dims - 1]
+    compare_with_cpu(lambda x, w, b: conv(x, w, b, stride, pad, outpad, groups, dil), x, w, b)
+    compare_with_cpu(lambda x, w: conv(x, w, None, stride, pad, outpad, groups, dil), x, w)
+
+
+def test_strided_1x1_conv_backward():
+    # the input gradient of a strided 1 x 1 convolution, as ResNet's
+    # downsampling: single taps, not the zero-inserted gradient
+    x = make((4, 16, 14, 14), torch.float32)
+    w = make((32, 16, 1, 1), torch.float32, 1)
+    g = make((4, 32, 7, 7), torch.float32, 2)
+    args = ([0], [2, 2], [0, 0], [1, 1], False, [0, 0], 1, [True, True, False])
+    with on_gpu():
+        gi, gw, _ = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), *args)
+    ei, ew, _ = torch.ops.aten.convolution_backward(g.float(), x.float(), w.float(), *args)
+    torch.testing.assert_close(gi.cpu(), ei, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gw.cpu(), ew, rtol=1e-4, atol=1e-4)
+    assert gi.cpu()[:, :, 1::2].abs().sum() == 0 and gi.cpu()[:, :, :, 1::2].abs().sum() == 0
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.int32])
 def test_conv_transpose_phases_dtypes(dtype):
     x = make((1, 8, 23), torch.float32)
