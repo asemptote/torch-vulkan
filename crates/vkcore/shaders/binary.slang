@@ -171,7 +171,7 @@ T apply(T a, T b)
         return b <= T(0) ? a * T(gamma()) * T(alpha()) * m_exp(b * T(gamma())) : a * T(beta());
     case BINARY_ELU_BACKWARD_RESULT:  // (b: the output)
         return b <= T(0) ? a * T(gamma()) * (b + T(alpha())) : a * T(beta());
-    case BINARY_HARDTANH_BACKWARD: return (b > T(alpha()) && b < T(beta())) ? a : T(0);  // (NaN: 0, as the CPU)
+    case BINARY_HARDTANH_BACKWARD: return (b <= T(alpha()) || b >= T(beta())) ? T(0) : a;
     case BINARY_SMOOTH_L1_BACKWARD: {  // b: input - target; alpha: beta, beta: norm (the CPU's kernel)
         T norm = T(beta());
         return b <= -T(alpha()) ? -norm * a : (b >= T(alpha()) ? norm * a : norm * b * a / T(alpha()));

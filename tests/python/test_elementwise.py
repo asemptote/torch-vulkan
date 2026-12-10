@@ -420,13 +420,14 @@ def test_16bit_float32_mixed_one_launch(dtype, name):
 def test_activation_backward_kernels(dtype, op):
     # threshold_backward (relu's backward) and hardtanh_backward in one
     # binary launch, 16-bit tensors read as they are (#161): the CPU's bits,
-    # with values on the thresholds, NaN, infinities, a threshold that the
+    # with values on the thresholds, NaN (threshold), infinities, a threshold that the
     # dtype does not represent (compared unrounded, as the CPU), and strided
     # operands.
     if dtype != torch.float32 and not tv._native.capabilities() & (4 if dtype == torch.float16 else 2):
         pytest.skip(f"no {dtype} storage")
     x = make((64, 50), torch.float32).mul(2).round().div(4)
-    x.view(-1)[::17] = float("nan")
+    if op == "threshold":  # (the CPU's hardtanh_backward gives NaN 0 or grad by layout: its vector and scalar loops differ)
+        x.view(-1)[::17] = float("nan")
     x.view(-1)[3::31] = float("inf")
     x.view(-1)[5::29] = 0.0999
     x = x.to(dtype)

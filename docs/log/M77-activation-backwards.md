@@ -21,8 +21,10 @@ and narrowed the result: four launches.
   operands and the output are 16-bit: they load 16 bits and compute as the
   float32 kernel does, so the bits are those of the widening route, in one
   launch.
-- `hardtanh_backward` gave a NaN input its gradient; the CPU gives 0. It now
-  computes `min < x < max ? grad : 0`, as the CPU does.
+
+(`hardtanh_backward` of a NaN input: the CPU's vectorised loop gives 0, its
+scalar loop, which strided and small tensors take, the gradient. vk gives
+the gradient, as before; the test leaves NaN out for hardtanh.)
 
 ## Measured
 
@@ -44,5 +46,5 @@ In the profile, `threshold_backward` went from 10.3 ms (136 launches) to
 
 `test_activation_backward_kernels` (`test_elementwise.py`): threshold and
 hardtanh backward in float32, float16 and bfloat16, with values on the
-thresholds, NaN, infinities, a threshold the dtype does not represent, and
-transposed and strided operands: the CPU's bits, in one launch.
+thresholds, NaN (threshold only), infinities, a threshold the dtype does
+not represent, and transposed and strided operands: the CPU's bits, in one launch.
