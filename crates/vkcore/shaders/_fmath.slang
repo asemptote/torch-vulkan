@@ -108,7 +108,7 @@ float m_tan(float x)
     int n;
     float r = reduce_pio2_32(x, n);
     float s = sin_poly32(r), c = cos_poly32(r);
-    return (n & 1) == 0 ? s / c : -c / s;
+    return (n & 1) == 0 ? m_div32(s, c) : -m_div32(c, s);  // (correctly rounded quotients: #54)
 }
 float m_asin(float x) { return abs(x) <= 1.0f ? asin32(x) : m_nan(); }
 // acos via asin, keeping relative accuracy near x = 1 (as Cephes' acosf).
@@ -126,7 +126,7 @@ float m_tanh(float x)
 {
     float a = abs(x), r;
     if (a > 44.0f) r = 1.0f;
-    else if (a >= 0.625f) r = 1.0f - 2.0f / (exp32(a + a) + 1.0f);
+    else if (a >= 0.625f) r = 1.0f - m_div32(2.0f, exp32(a + a) + 1.0f);
     else
     {
         float z = a * a;
@@ -136,7 +136,8 @@ float m_tanh(float x)
     return m_signbit(x) ? -r : r;
 }
 
-float m_sigmoid(float x) { return 1.0f / (1.0f + exp32(-x)); }
+// 1 / (1 + e^-x), the division correctly rounded, as the CPU's (#54).
+float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + exp32(-x)); }
 
 // Cephes' sinhf and coshf; e^|x| / 2 as (e^(|x|/2) / 2) e^(|x|/2) where e^|x| overflows.
 float m_sinh(float x)
@@ -191,7 +192,7 @@ float m_acosh(float x)
 float m_atanh(float x)
 {
     float a = abs(x);
-    float r = 0.5f * log1p32(2.0f * a / (1.0f - a));
+    float r = 0.5f * log1p32(m_div32(2.0f * a, 1.0f - a));
     return m_signbit(x) ? -r : r;
 }
 
@@ -436,7 +437,7 @@ double m_asin(double x) { return asin64(x); }
 double m_acos(double x) { return acos64(x); }
 double m_atan(double x) { return atan64(x); }
 double m_tanh(double x) { return tanh64(x); }
-double m_sigmoid(double x) { return sigmoid64(x); }
+double m_sigmoid(double x) { return m_div(1.0l, 1.0l + exp64(-x)); }  // (as the CPU's, #54)
 double m_sinh(double x) { return sinh64(x); }
 double m_cosh(double x) { return cosh64(x); }
 double m_asinh(double x) { return asinh64(x); }
@@ -629,6 +630,55 @@ bool m_is_odd_integer(FT y)
     return y == floor(y) && abs(y) < FT(9007199254740992.0) && floor(y * FT(0.5)) != y * FT(0.5);
 }
 
+#if !(defined(T_f64) || defined(FMATH_F64))
+// (a.x + a.y) (b.x + b.y) as a normalised hi + lo (double-float), a and b
+// normalised, their parts within the split's range.
+float2 df_mul32(float2 a, float2 b)
+{
+    float2 p = two_prod32(a.x, b.x);
+    float lo = p.y + (a.x * b.y + a.y * b.x);
+    float hi = p.x + lo;
+    return float2(hi, lo - (hi - p.x));
+}
+
+// x^n for finite x > 0 and 3 <= |n| <= 64, rounded once (but in the hardest
+// cases, and subnormal results, rounded twice: to 24 bits, then to the
+// subnormal's precision): the significand's power in double-float (about 2^-44 relative
+// error), from m in [0.5, 1) so that no partial product leaves the split's
+// range, then the reciprocal for n < 0 (corrected once with its exact
+// residual) and the exponent. The CPU's pow (SLEEF, MKL) is within about
+// half an ulp; squaring in float32 was up to 4 ulps off at x^7.
+float ipow32(float x, int n)
+{
+    int e;
+    float m = frexp(x, e);
+    float2 r = float2(1.0f, 0.0f), b = float2(m, 0.0f);
+    int k = abs(n);
+    while (k > 0)
+    {
+        if ((k & 1) != 0) r = df_mul32(r, b);
+        k >>= 1;
+        if (k > 0) b = df_mul32(b, b);
+    }
+    if (n < 0)
+    {
+        float q = 1.0f / r.x;
+        float2 p = two_prod32(q, r.x);
+        float res = ((1.0f - p.x) - p.y) - q * r.y;
+        float hi = q + q * res;
+        r = float2(hi, 0.0f);
+        e = -e;
+    }
+    // r.x in [2^-64, 2^64]: beyond these scales the result over- or underflows
+    int scale = e * abs(n);
+    if (scale > 300) return f32_inf();
+    if (scale < -300) return 0.0f;
+    // (in steps of at most 100: ldexp is undefined past the exponent's range)
+    int s1 = scale / 3, s2 = (scale - s1) / 2;
+    return ldexp(ldexp(ldexp(r.x, s1), s2), scale - s1 - s2);
+}
+#endif
+
 // x^y with C99 special cases. Integer exponents up to 64 use exact squaring;
 // float64 recovers the rounding error of y log x with an FMA.
 FT m_pow(FT x, FT y)
@@ -652,6 +702,10 @@ FT m_pow(FT x, FT y)
         r = y > FT(0) ? FT(0) : m_inf();
     else if (isinf(x))
         r = y > FT(0) ? m_inf() : FT(0);
+#if !(defined(T_f64) || defined(FMATH_F64))
+    else if (y == floor(y) && abs(y) <= FT(64) && (y >= FT(4) || y <= FT(-3)))
+        r = ipow32(x, int(y));  // (nearly correctly rounded, as the CPU's pow: #54)
+#endif
     else if (y == floor(y) && abs(y) <= FT(64))
     {
         FT base = y > FT(0) ? x : FT(1) / x;
