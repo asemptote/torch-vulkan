@@ -757,7 +757,13 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
     const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight, at::IntArrayRef stride_,
     at::IntArrayRef padding_, at::IntArrayRef dilation_, bool transposed, at::IntArrayRef output_padding_,
     int64_t groups, std::array<bool, 3> mask) {
-  if (!conv_ok(input, weight) || !is_vk(grad_output)) {
+  // (16-bit where the products run on cooperative matrices, #161: the
+  // gradients' products in 16-bit storage, accumulated in float32 and rounded
+  // once, as the forward's; elsewhere half_via_float widens them to float32)
+  at::ScalarType t = input.scalar_type();
+  bool t16 = (t == at::kHalf || t == at::kBFloat16) && coop_matmul16(t) &&
+             grad_output.scalar_type() == t && conv_ok(input, weight, true);
+  if (!(conv_ok(input, weight) || t16) || !is_vk(grad_output)) {
     std::vector<int64_t> bias_sizes = {transposed ? weight.size(1) * groups : weight.size(0)};
     auto stack = on_cpu("aten::convolution_backward", "", grad_output, input, weight, bias_sizes, stride_, padding_,
                         dilation_, transposed, output_padding_, groups, mask);
