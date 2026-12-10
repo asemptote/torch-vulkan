@@ -63,8 +63,7 @@ L40S. "Before" is an older build that still had the Python cells:
 | LSTM 128 → 128, train | 128.5 | 56.6 | 356.3 | 35.9 |
 | GRU 256 → 256, train | 137.2 | 86.0 | 327.1 | 44.5 |
 
-The bfloat16 training steps gain the most, 4–10×. Their composed backward
-widened every 16-bit op to float32 and back.
+The bfloat16 training steps gain the most, 4–10×.
 
 ## Credit
 
