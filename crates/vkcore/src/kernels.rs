@@ -462,7 +462,7 @@ impl Drop for KernelCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_nan_preserve_f64, declared_capabilities, strip_denorm_preserve, CAP_FLOAT64, SPIRV};
+    use super::{add_nan_preserve_f64, declared_capabilities, strip_denorm_preserve, CAP_FLOAT16, CAP_FLOAT64, CAP_INT16, CAP_STORAGE_16BIT, SPIRV};
 
     // Header + OpCapability Shader + OpCapability DenormPreserve +
     // OpExecutionMode %4 DenormPreserve 32 + ... 64 + OpNop.
@@ -548,6 +548,20 @@ mod tests {
                      "cast_bf16_f16", "conv4s_f16h_d1_r8n2", "conv4s_f16h_d5_r4n2", "conv4s_f32_d1_r8n1",
                      "conv4s_bf16_d3_r4n2"] {
             assert!(has(name), "{name} missing");
+        }
+    }
+
+    /// The four-wide 16-bit element-wise kernels (M122) work on 32-bit
+    /// words only: no 16-bit types, so no 16-bit device features.
+    #[test]
+    fn vector16_kernels_need_no_16bit_features() {
+        for name in ["unary_f16v", "unary_bf16v", "binary_f16v", "binary_bf16v"] {
+            let spirv = SPIRV.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} missing")).1;
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap();
+            let caps = declared_capabilities(&words);
+            for cap in [CAP_FLOAT16, CAP_INT16, CAP_STORAGE_16BIT] {
+                assert!(!caps.contains(&cap), "{name} declares capability {cap}");
+            }
         }
     }
 

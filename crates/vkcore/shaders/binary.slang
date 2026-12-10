@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16a=float bf16a=float f16b=float bf16b=float
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16a=float bf16a=float f16b=float bf16b=float f16v=float bf16v=float
 //
 // out = op(a, b), strided with broadcasting. OP is a BINARY_* code; float
 // math comes from _fmath.slang (GPU built-ins for float32, software for
@@ -8,9 +8,23 @@
 // f16 and bf16 read and write 16-bit tensors and compute as f32 does
 // (_store16.slang). f16a and bf16a read a 16-bit a with b and out float32,
 // f16b and bf16b a 16-bit b (mixed-dtype ops, as autocast makes): float32
-// ops on the 16-bit operand widened, in one launch.
+// ops on the 16-bit operand widened, in one launch. f16v and bf16v are f16
+// and bf16 on contiguous operands as four values per uint2 (launch.cpp
+// picks them; p.n counts the vectors, M122).
 
-#if defined(T_f16) || defined(T_bf16)
+#if defined(T_f16v)
+#define T_f16 1
+#define VEC4 1
+#elif defined(T_bf16v)
+#define T_bf16 1
+#define VEC4 1
+#endif
+#if defined(VEC4)
+#define T_f32 1
+#include "_store16.slang"
+#define OUT_T uint2
+#define IN_T uint2
+#elif defined(T_f16) || defined(T_bf16)
 #define T_f32 1
 #include "_store16.slang"
 #define OUT_T S16
@@ -251,10 +265,19 @@ T apply(T a, T b)
 [numthreads(64, 1, 1)]
 void main(uint3 id: SV_DispatchThreadID)
 {
+#ifdef VEC4
+    for (uint i = id.x; i < p.n; i += p.stride)
+    {
+        float4 a = load16x4(p.a[i]);
+        float4 b = B_SCALAR != 0 ? float4(scalar()) : load16x4(p.b[i]);
+        p.out[i] = store16x4(float4(apply(a.x, b.x), apply(a.y, b.y), apply(a.z, b.z), apply(a.w, b.w)));
+    }
+#else
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         Offsets o = offsets(i);
         T b = B_SCALAR != 0 ? scalar() : LOAD_B(p.b[o.b]);
         p.out[o.o] = STORE(apply(LOAD_A(p.a[o.a]), b));
     }
+#endif
 }

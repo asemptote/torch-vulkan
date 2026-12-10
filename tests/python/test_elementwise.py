@@ -420,6 +420,36 @@ def test_16bit_elementwise_one_launch(dtype, name):
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
 
 
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_vectors_and_strided_agree(dtype):
+    # Contiguous float16/bfloat16 unary and binary ops whose length is a
+    # multiple of 4 run four values per uint2 (f16v, bf16v; M122); lengths
+    # that are not, unaligned starts (x[1:]) and strided views run the
+    # one-value kernels. All give the bits of the float32 op rounded once.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    ops = {k: _ONE_LAUNCH_OPS[k] for k in ["add", "add alpha", "mul scalar", "div scalar", "maximum", "relu",
+                                            "sigmoid", "gelu", "silu", "hardtanh"]}
+    g = torch.Generator().manual_seed(122)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
+    for n in [4, 12, 1001, 4100]:
+        x, y = (torch.cat([special, torch.randn(n + 1, generator=g) * 3])[:n + 1].to(dtype) for _ in range(2))
+        xv, yv = x.to("vk"), y.to("vk")
+        wide = torch.empty(n, 2, dtype=dtype, device="vk")
+        cases = {
+            "contiguous": (xv[:n], yv[:n]),
+            "unaligned": (xv[1:], yv[1:]),
+            "strided": (wide[:, 0].copy_(xv[:n]), yv[:n]),
+        }
+        for name, f in ops.items():
+            want = {"unaligned": f(x[1:].float(), y[1:].float(), None).to(dtype)}
+            want["contiguous"] = want["strided"] = f(x[:n].float(), y[:n].float(), None).to(dtype)
+            for case, (a, b) in cases.items():
+                with on_gpu():
+                    got = f(a, b, None)
+                assert torch.equal(got.cpu().view(torch.int16), want[case].view(torch.int16)), (name, n, case)
+
+
 _MIXED_OPS = {
     "add": lambda a, b: a + b,
     "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),

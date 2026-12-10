@@ -4,7 +4,7 @@
 
 #pragma once
 
-uint16_t f16_bits_rne(float f)
+uint f16_bits_rne32(float f)
 {
     // Without branches (as f32_from_f16_bits below): both roundings are
     // computed on the bits and one selected (M122; the normal case as
@@ -26,7 +26,13 @@ uint16_t f16_bits_rne(float f)
     uint subnormal = (mant + ((1u << s) >> 1) - 1u + ((mant >> s) & 1u)) >> s;
     uint q = select(ax < 0x38800000u, subnormal, normal);
     q = select(ax >= 0x47800000u, select(ax > 0x7f800000u, 0x7e00u, 0x7c00u), q);
-    return uint16_t(sign | q);
+    return sign | q;
+}
+
+// (the same as a 16-bit value)
+uint16_t f16_bits_rne(float f)
+{
+    return uint16_t(f16_bits_rne32(f));
 }
 
 half to_half(float f)
