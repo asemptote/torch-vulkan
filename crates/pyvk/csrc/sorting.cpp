@@ -18,6 +18,7 @@
 #include <torch/library.h>
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -41,8 +42,117 @@ static_assert(sizeof(SortParams) == 40, "must match shaders/sort.slang");
 constexpr uint32_t kSortLocalFull = 0, kSortGlobal = 1, kSortLocalMerge = 2;
 constexpr int64_t kSortBlock = 1024;
 
+struct RadixParams {
+  uint64_t keys_in, idx_in, keys_out, idx_out, counts, offsets, totals;
+  uint32_t n, tiles, shift, flags, row_len, groups;
+};
+static_assert(sizeof(RadixParams) == 80, "must match shaders/radix.slang");
+
+constexpr uint32_t kRadixCount = 0, kRadixScan = 1, kRadixScatter = 2, kRadixPrefix = 3;
+constexpr uint32_t kRadixFirst = 1, kRadixLast = 2;
+
 bool sortable(const at::Tensor& t) {
   return is_vk(t) && !at::isComplexType(t.scalar_type()) && storage_label(t.scalar_type()) != nullptr;
+}
+
+// Rows at least this long sort by radix_sort_rows, shorter ones by the
+// bitonic network (one dispatch for rows of up to 1024). TORCH_VK_RADIX_MIN=n
+// sets it (docs/log/M130).
+int64_t radix_min_length() {
+  static const int64_t n = [] {
+    const char* env = std::getenv("TORCH_VK_RADIX_MIN");
+    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(2049);
+  }();
+  return n;
+}
+
+// The bits of shaders/sort_keys.slang's keys that can differ between two
+// values of type t, as the lowest bit of each 8-bit digit to sort by. A digit
+// that is constant, or a function of a more significant digit sorted later
+// (the sign copies of i8 and i16), changes no order and is skipped.
+std::vector<uint32_t> radix_key_digits(at::ScalarType t) {
+  switch (t) {
+    case at::kBool:
+    case at::kByte:
+      return {0};
+    case at::kChar:
+      return {0, 24};
+    case at::kShort:
+      return {0, 8, 24};
+    case at::kHalf:
+      return {8, 16, 24};  // (float bits 0..12 are zero)
+    case at::kBFloat16:
+      return {16, 24};
+    case at::kDouble:
+    case at::kLong:
+      return {0, 8, 16, 24, 32, 40, 48, 56};
+    default:
+      return {0, 8, 16, 24};
+  }
+}
+
+// sort_rows by an LSD radix sort (shaders/radix.slang): every row as one
+// sequence, the row number as the most significant digits.
+at::Tensor radix_sort_rows(const at::Tensor& x, bool descending) {
+  int64_t rows = x.size(0), n = x.size(1), total = rows * n;
+  TORCH_CHECK(total < (int64_t(1) << 31), "torch_vulkan: sort of more than 2^31 elements");
+  at::TensorOptions opts = x.options();
+  bool wide = x.itemsize() == 8;
+  at::ScalarType kt = wide ? at::kLong : at::kInt;
+  at::Tensor keys[2] = {at::empty({total}, opts.dtype(kt)), at::empty({total}, opts.dtype(kt))};
+  at::Tensor idx[2] = {at::empty({total}, opts.dtype(at::kInt)), at::empty({total}, opts.dtype(at::kInt))};
+
+  SortKeysParams kp{};
+  kp.x = gpu_address(x);
+  kp.keys = gpu_address(keys[0]);
+  kp.idx = gpu_address(idx[0]);  // (unused: the first pass takes positions)
+  kp.n = static_cast<uint32_t>(total);
+  kp.P = static_cast<uint32_t>(total);
+  kp.total = static_cast<uint32_t>(total);
+  kp.rows = 1;
+  uint32_t groups = 0;
+  check(vkt_grid_1d(kp.total, &groups, &kp.stride));
+  dispatch(std::string("sort_keys_") + storage_label(x.scalar_type()), {descending ? 1u : 0u}, kp, groups);
+
+  std::vector<uint32_t> shifts = radix_key_digits(x.scalar_type());
+  for (int64_t bits = 0; (int64_t(1) << bits) < rows; bits += 8) {
+    shifts.push_back(64 + static_cast<uint32_t>(bits));
+  }
+  // Tiles of 4096 entries where shared memory allows (24 KiB), else 2048
+  // (and with TORCH_VK_RADIX_SMALL_TILES set, to test them).
+  static const bool big = has_feature(kFeatureShared32K) && std::getenv("TORCH_VK_RADIX_SMALL_TILES") == nullptr;
+  int64_t tile = big ? 4096 : 2048;
+  int64_t tiles = (total + tile - 1) / tile;
+  at::Tensor counts = at::empty({256 * tiles}, opts.dtype(at::kInt));
+  at::Tensor offsets = at::empty({256 * tiles}, opts.dtype(at::kInt));
+  at::Tensor totals = at::empty({256}, opts.dtype(at::kInt));
+  RadixParams p{};
+  p.counts = gpu_address(counts);
+  p.offsets = gpu_address(offsets);
+  p.totals = gpu_address(totals);
+  p.n = static_cast<uint32_t>(total);
+  p.tiles = static_cast<uint32_t>(tiles);
+  p.row_len = static_cast<uint32_t>(n);
+  uint32_t tile_groups = static_cast<uint32_t>(std::min<int64_t>(tiles, 65535));
+  std::string kernel = std::string(wide ? "radix_k64" : "radix_k32") + (big ? "_s16" : "_s8");
+  int cur = 0;
+  for (size_t s = 0; s < shifts.size(); ++s) {
+    p.keys_in = gpu_address(keys[cur]);
+    p.idx_in = gpu_address(idx[cur]);
+    p.keys_out = gpu_address(keys[1 - cur]);
+    p.idx_out = gpu_address(idx[1 - cur]);
+    p.shift = shifts[s];
+    p.flags = (s == 0 ? kRadixFirst : 0u) | (s + 1 == shifts.size() ? kRadixLast : 0u);
+    p.groups = tile_groups;
+    dispatch(kernel, {kRadixCount}, p, tile_groups);
+    p.groups = 256;
+    dispatch(kernel, {kRadixScan}, p, 256);
+    dispatch(kernel, {kRadixPrefix}, p, 1);
+    p.groups = tile_groups;
+    dispatch(kernel, {kRadixScatter}, p, tile_groups);
+    cur = 1 - cur;
+  }
+  return idx[cur].view({rows, n});
 }
 
 }  // namespace
@@ -53,6 +163,9 @@ at::Tensor sort_rows(const at::Tensor& x, bool descending) {
   at::TensorOptions opts = x.options();
   if (rows == 0 || n == 0) {
     return at::empty({rows, n}, opts.dtype(at::kInt));
+  }
+  if (n >= radix_min_length()) {
+    return radix_sort_rows(x, descending);
   }
   int64_t P = 1;
   while (P < n) P <<= 1;
