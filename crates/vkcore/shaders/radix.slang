@@ -17,27 +17,39 @@
 // No subgroup operations and no global atomics, so it runs on every GPU; the
 // count pass adds into shared memory only (the same sums in any order).
 //
-// Index: the entry's position in the input (FIRST pass: the position
-// itself). Rows sort as one sequence with the row number as the most
-// significant digits: SHIFT >= 64 takes digit (idx / row_len) >> (SHIFT - 64),
-// and the LAST pass writes idx mod row_len (the index within the row) and no
-// keys. 64-bit keys are two words, low word first.
+// Entries (key, index) are in buffers a and b; state[PARITY] says which
+// holds the pass's input (0: a, 1: b). The index is the entry's position in
+// the input (sort_keys writes positions to idx_a). A pass whose digit is the
+// same for every entry would leave the order as it is: the prefix dispatch
+// sees that (one digit's total is n) and sets state[1 - PARITY], the next
+// pass's input, to this pass's input, and the scatter then writes nothing;
+// otherwise to the other buffer. So passes are skipped without the host
+// reading anything (int64 keys of a small range need few of their 8 passes).
+//
+// Rows sort as one sequence with the row number as the most significant
+// digits: SHIFT >= 64 takes digit (idx / row_len) >> (SHIFT - 64). The LAST
+// pass writes idx mod row_len (the index within the row) to `out`, and with
+// KEYS the sorted keys to `keys_out`. 64-bit keys are two words, low word
+// first.
 
 struct Params
 {
-    K* keys_in;     // 0
-    uint* idx_in;   // 8    (unread in the FIRST pass)
-    K* keys_out;    // 16   (unwritten in the LAST pass)
-    uint* idx_out;  // 24
-    uint* counts;   // 32   [256][tiles]
-    uint* offsets;  // 40   [256][tiles]
-    uint* totals;   // 48   [256]
-    uint n;         // 56   entries
-    uint tiles;     // 60   ceil(n / TILE)
-    uint shift;     // 64   the digit's lowest bit; >= 64: a row digit
-    uint flags;     // 68   FIRST | LAST
-    uint row_len;   // 72
-    uint groups;    // 76   workgroups dispatched (the tile stride)
+    K* keys_a;      // 0
+    K* keys_b;      // 8
+    uint* idx_a;    // 16
+    uint* idx_b;    // 24
+    uint* out;      // 32   the LAST pass's indices
+    uint* counts;   // 40   [256][tiles]
+    uint* offsets;  // 48   [256][tiles]
+    uint* totals;   // 56   [256]
+    uint* state;    // 64   [2]
+    uint n;         // 72   entries
+    uint tiles;     // 76   ceil(n / TILE)
+    uint shift;     // 80   the digit's lowest bit; >= 64: a row digit
+    uint flags;     // 84   LAST | PARITY | KEYS
+    uint row_len;   // 88
+    uint groups;    // 92   workgroups dispatched (the tile stride)
+    K* keys_out;    // 96   (KEYS)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -49,8 +61,9 @@ const int OP = 0;
 #define OP_SCAN 1
 #define OP_SCATTER 2
 #define OP_PREFIX 3
-#define FIRST 1u
 #define LAST 2u
+#define PARITY 1u
+#define KEYS 4u
 #define THREADS 256u
 #if defined(S_s16)
 #define ITEMS 16u
@@ -64,16 +77,26 @@ groupshared uint pairs[TILE];         // (digit << 16) | position in the tile
 groupshared uint cnt[THREADS * WORDS]; // counters, then scratch
 #define part(k) cnt[THREADS * WORDS - 17u + (k)]  // (free whenever block_scan runs)
 
-uint index_of(uint i)
+uint input_buffer()
 {
-    return (p.flags & FIRST) != 0u ? i : p.idx_in[i];
+    return p.state[p.flags & PARITY];
 }
 
-uint digit_of(uint i)
+K key_at(uint b, uint i)
+{
+    return b == 0u ? p.keys_a[i] : p.keys_b[i];
+}
+
+uint index_at(uint b, uint i)
+{
+    return b == 0u ? p.idx_a[i] : p.idx_b[i];
+}
+
+uint digit_of(uint b, uint i)
 {
     if (p.shift >= 64u)
-        return ((index_of(i) / p.row_len) >> (p.shift - 64u)) & 255u;
-    K k = p.keys_in[i];
+        return ((index_at(b, i) / p.row_len) >> (p.shift - 64u)) & 255u;
+    K k = key_at(b, i);
 #if defined(K_k64)
     uint w = p.shift >= 32u ? k.y : k.x;
     return (w >> (p.shift & 31u)) & 255u;
@@ -169,9 +192,19 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     uint t = lid.x;
     if (OP == OP_PREFIX)
     {
-        uint total;
-        uint before = block_scan(p.totals[t], t, total);
+        uint total, mine = p.totals[t];
+        uint before = block_scan(mine, t, total);
         p.totals[t] = before;
+        cnt[0] = 0u;
+        GroupMemoryBarrierWithGroupSync();
+        if (mine == p.n)
+            cnt[0] = 1u;  // every entry has digit t
+        GroupMemoryBarrierWithGroupSync();
+        if (t == 0u)
+        {
+            uint b = input_buffer();
+            p.state[1u - (p.flags & PARITY)] = cnt[0] != 0u ? b : 1u - b;
+        }
         return;
     }
     if (OP == OP_SCAN)
@@ -205,6 +238,10 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
         }
         return;
     }
+    uint b = input_buffer();
+    bool skip = OP == OP_SCATTER && p.state[1u - (p.flags & PARITY)] == b;
+    if (skip && (p.flags & LAST) == 0u)
+        return;
     for (uint tile = gid.x; tile < p.tiles; tile += p.groups)
     {
         uint start = tile * TILE;
@@ -217,11 +254,26 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
             {
                 uint q = j * THREADS + t;
                 if (q < real)
-                    InterlockedAdd(cnt[digit_of(start + q)], 1u);
+                    InterlockedAdd(cnt[digit_of(b, start + q)], 1u);
             }
             GroupMemoryBarrierWithGroupSync();
             p.counts[t * p.tiles + tile] = cnt[t];
             GroupMemoryBarrierWithGroupSync();
+            continue;
+        }
+        if (skip)
+        {
+            // (the LAST pass, its order unchanged: the indices as they are)
+            for (uint j = 0u; j < ITEMS; ++j)
+            {
+                uint q = j * THREADS + t;
+                if (q < real)
+                {
+                    p.out[start + q] = index_at(b, start + q) % p.row_len;
+                    if ((p.flags & KEYS) != 0u)
+                        p.keys_out[start + q] = key_at(b, start + q);
+                }
+            }
             continue;
         }
         // OP_SCATTER. Padding (q >= real) takes digit 255 and the last
@@ -229,7 +281,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
         for (uint j = 0u; j < ITEMS; ++j)
         {
             uint q = j * THREADS + t;
-            uint d = q < real ? digit_of(start + q) : 255u;
+            uint d = q < real ? digit_of(b, start + q) : 255u;
             pairs[q] = (d << 16) | q;
         }
         GroupMemoryBarrierWithGroupSync();
@@ -258,15 +310,22 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
                 uint v = pairs[s];
                 uint i = start + (v & 0xffffu);
                 uint dest = cnt[v >> 16] + s;
-                uint gi = index_of(i);
+                uint gi = index_at(b, i);
                 if ((p.flags & LAST) != 0u)
                 {
-                    p.idx_out[dest] = gi % p.row_len;
+                    p.out[dest] = gi % p.row_len;
+                    if ((p.flags & KEYS) != 0u)
+                        p.keys_out[dest] = key_at(b, i);
+                }
+                else if (b == 0u)
+                {
+                    p.keys_b[dest] = p.keys_a[i];
+                    p.idx_b[dest] = gi;
                 }
                 else
                 {
-                    p.keys_out[dest] = p.keys_in[i];
-                    p.idx_out[dest] = gi;
+                    p.keys_a[dest] = p.keys_b[i];
+                    p.idx_a[dest] = gi;
                 }
             }
         }

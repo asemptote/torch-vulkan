@@ -310,6 +310,38 @@ def test_radix_sort(dtype):
                 assert torch.equal(torch.signbit(v.cpu()), torch.signbit(wv))
 
 
+def test_radix_sort_skipped_passes_and_decoded_values():
+    # passes whose digit every key shares are skipped on the GPU (small
+    # ranges, all equal, constant low bytes); int and float values come from
+    # the sorted keys, with the zeros' signs and NaN payloads of the input
+    g = torch.Generator().manual_seed(6)
+    xs = [torch.randint(0, 1000, (3, 40000), generator=g), torch.full((1, 50000), 7),
+          torch.randint(0, 50, (2, 40000), generator=g) * 65536, torch.randint(-3, 3, (1, 70000), generator=g),
+          torch.randint(0, 1000, (5, 33000), generator=g).int()]
+    for dt, it, nan in ((torch.float32, torch.int32, 0x7fc00123), (torch.float64, torch.int64, 0x7ff8000000000123)):
+        if dt == torch.float64 and not HAS_FLOAT64:
+            continue
+        x = torch.randn(3, 40000, generator=g, dtype=dt)
+        x.view(it)[torch.rand(3, 40000, generator=g) < 0.05] = nan
+        x.view(it)[torch.rand(3, 40000, generator=g) < 0.05] = -nan  # (negative NaNs)
+        x[torch.rand(3, 40000, generator=g) < 0.05] = -0.0
+        x[torch.rand(3, 40000, generator=g) < 0.05] = 0.0
+        xs.append(x)
+    for x in xs:
+        for descending in (False, True):
+            with on_gpu():
+                v, i = torch.sort(x.to("vk"), dim=1, descending=descending, stable=True)
+            wv, wi = torch.sort(x, dim=1, descending=descending, stable=True)
+            check(i, wi)
+            it = {torch.float32: torch.int32, torch.float64: torch.int64}.get(x.dtype)
+            assert torch.equal(v.cpu().view(it), wv.view(it)) if it else torch.equal(v.cpu(), wv)
+    with on_gpu():
+        u = torch.unique(xs[0].to("vk"), return_counts=True)
+    w = torch.unique(xs[0], return_counts=True)
+    check(u[0], w[0])
+    check(u[1], w[1])
+
+
 @pytest.mark.parametrize("route", [{"TORCH_VK_RADIX_MIN": "1"},
                                    {"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_SMALL_TILES": "1"},
                                    {"TORCH_VK_RADIX_MIN": "1000000000"}])
@@ -323,7 +355,10 @@ def test_sort_routes(route):
     if any(k in os.environ for k in route):
         pytest.skip("a sort switch is set: the tests above take that route already")
     env = dict(os.environ, **route)
-    sel = "test_sort_stable or test_sort_floats or test_topk or test_large_sort or test_radix_sort or test_unique"
+    sel = (
+        "test_sort_stable or test_sort_floats or test_topk or test_large_sort or test_radix_sort or test_unique"
+        " or test_accumulating or test_index_add"
+    )
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
                          env=env, capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]

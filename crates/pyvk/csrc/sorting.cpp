@@ -30,8 +30,9 @@ namespace {
 struct SortKeysParams {
   uint64_t x, keys, idx;
   uint32_t n, P, total, rows, stride, pad;
+  uint64_t src;
 };
-static_assert(sizeof(SortKeysParams) == 48, "must match shaders/sort_keys.slang");
+static_assert(sizeof(SortKeysParams) == 56, "must match shaders/sort_keys.slang");
 
 struct SortParams {
   uint64_t keys, idx;
@@ -43,13 +44,14 @@ constexpr uint32_t kSortLocalFull = 0, kSortGlobal = 1, kSortLocalMerge = 2;
 constexpr int64_t kSortBlock = 1024;
 
 struct RadixParams {
-  uint64_t keys_in, idx_in, keys_out, idx_out, counts, offsets, totals;
+  uint64_t keys_a, keys_b, idx_a, idx_b, out, counts, offsets, totals, state;
   uint32_t n, tiles, shift, flags, row_len, groups;
+  uint64_t keys_out;
 };
-static_assert(sizeof(RadixParams) == 80, "must match shaders/radix.slang");
+static_assert(sizeof(RadixParams) == 104, "must match shaders/radix.slang");
 
 constexpr uint32_t kRadixCount = 0, kRadixScan = 1, kRadixScatter = 2, kRadixPrefix = 3;
-constexpr uint32_t kRadixFirst = 1, kRadixLast = 2;
+constexpr uint32_t kRadixParity = 1, kRadixLast = 2, kRadixKeys = 4;
 
 bool sortable(const at::Tensor& t) {
   return is_vk(t) && !at::isComplexType(t.scalar_type()) && storage_label(t.scalar_type()) != nullptr;
@@ -92,8 +94,10 @@ std::vector<uint32_t> radix_key_digits(at::ScalarType t) {
 }
 
 // sort_rows by an LSD radix sort (shaders/radix.slang): every row as one
-// sequence, the row number as the most significant digits.
-at::Tensor radix_sort_rows(const at::Tensor& x, bool descending) {
+// sequence, the row number as the most significant digits. For int32,
+// int64, float32 and float64 with `values`, the sorted values too, decoded
+// from the sorted keys (a gather only for zeros and NaNs).
+at::Tensor radix_sort_rows(const at::Tensor& x, bool descending, at::Tensor* values) {
   int64_t rows = x.size(0), n = x.size(1), total = rows * n;
   TORCH_CHECK(total < (int64_t(1) << 31), "torch_vulkan: sort of more than 2^31 elements");
   at::TensorOptions opts = x.options();
@@ -105,7 +109,7 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending) {
   SortKeysParams kp{};
   kp.x = gpu_address(x);
   kp.keys = gpu_address(keys[0]);
-  kp.idx = gpu_address(idx[0]);  // (unused: the first pass takes positions)
+  kp.idx = gpu_address(idx[0]);  // (positions: P is the whole length)
   kp.n = static_cast<uint32_t>(total);
   kp.P = static_cast<uint32_t>(total);
   kp.total = static_cast<uint32_t>(total);
@@ -128,7 +132,22 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending) {
   at::Tensor counts = at::empty({256 * tiles}, opts.dtype(at::kInt));
   at::Tensor offsets = at::empty({256 * tiles}, opts.dtype(at::kInt));
   at::Tensor totals = at::empty({256}, opts.dtype(at::kInt));
+  at::Tensor state = at::zeros({2}, opts.dtype(at::kInt));  // (the entries start in a)
+  at::Tensor out = at::empty({rows, n}, opts.dtype(at::kInt));
   RadixParams p{};
+  p.keys_a = gpu_address(keys[0]);
+  p.keys_b = gpu_address(keys[1]);
+  p.idx_a = gpu_address(idx[0]);
+  p.idx_b = gpu_address(idx[1]);
+  p.out = gpu_address(out);
+  p.state = gpu_address(state);
+  at::ScalarType st = x.scalar_type();
+  bool decode = values != nullptr && (st == at::kInt || st == at::kLong || st == at::kFloat || st == at::kDouble);
+  at::Tensor sorted_keys;
+  if (decode) {
+    sorted_keys = at::empty({total}, opts.dtype(kt));
+    p.keys_out = gpu_address(sorted_keys);
+  }
   p.counts = gpu_address(counts);
   p.offsets = gpu_address(offsets);
   p.totals = gpu_address(totals);
@@ -137,14 +156,10 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending) {
   p.row_len = static_cast<uint32_t>(n);
   uint32_t tile_groups = static_cast<uint32_t>(std::min<int64_t>(tiles, 65535));
   std::string kernel = std::string(wide ? "radix_k64" : "radix_k32") + (big ? "_s16" : "_s8");
-  int cur = 0;
   for (size_t s = 0; s < shifts.size(); ++s) {
-    p.keys_in = gpu_address(keys[cur]);
-    p.idx_in = gpu_address(idx[cur]);
-    p.keys_out = gpu_address(keys[1 - cur]);
-    p.idx_out = gpu_address(idx[1 - cur]);
     p.shift = shifts[s];
-    p.flags = (s == 0 ? kRadixFirst : 0u) | (s + 1 == shifts.size() ? kRadixLast : 0u);
+    p.flags = (s % 2 == 1 ? kRadixParity : 0u) | (s + 1 == shifts.size() ? kRadixLast : 0u) |
+              (decode ? kRadixKeys : 0u);
     p.groups = tile_groups;
     dispatch(kernel, {kRadixCount}, p, tile_groups);
     p.groups = 256;
@@ -152,14 +167,22 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending) {
     dispatch(kernel, {kRadixPrefix}, p, 1);
     p.groups = tile_groups;
     dispatch(kernel, {kRadixScatter}, p, tile_groups);
-    cur = 1 - cur;
   }
-  return idx[cur].view({rows, n});
+  if (decode) {
+    *values = at::empty({rows, n}, opts);
+    kp.x = gpu_address(*values);
+    kp.keys = gpu_address(sorted_keys);
+    kp.idx = gpu_address(out);
+    kp.n = static_cast<uint32_t>(n);
+    kp.src = gpu_address(x);
+    dispatch(std::string("sort_keys_") + storage_label(x.scalar_type()), {descending ? 1u : 0u, 1u}, kp, groups);
+  }
+  return out;
 }
 
 }  // namespace
 
-at::Tensor sort_rows(const at::Tensor& x, bool descending) {
+at::Tensor sort_rows(const at::Tensor& x, bool descending, at::Tensor* values) {
   TORCH_CHECK(x.dim() == 2 && x.is_contiguous(), "torch_vulkan: sort_rows expects a contiguous 2-D tensor");
   int64_t rows = x.size(0), n = x.size(1);
   at::TensorOptions opts = x.options();
@@ -167,7 +190,7 @@ at::Tensor sort_rows(const at::Tensor& x, bool descending) {
     return at::empty({rows, n}, opts.dtype(at::kInt));
   }
   if (n >= radix_min_length()) {
-    return radix_sort_rows(x, descending);
+    return radix_sort_rows(x, descending, values);
   }
   int64_t P = 1;
   while (P < n) P <<= 1;
@@ -236,8 +259,11 @@ at::Tensor from_rows(const at::Tensor& r, const at::Tensor& self, int64_t dim) {
 // Stable sort along `dim`: (values, int64 indices) in self's layout.
 std::tuple<at::Tensor, at::Tensor> sort_along(const at::Tensor& self, int64_t dim, bool descending) {
   at::Tensor x = as_rows(self, dim);
-  at::Tensor idx = sort_rows(x, descending).to(at::kLong);
-  at::Tensor values = at::gather(x, 1, idx);
+  at::Tensor values;
+  at::Tensor idx = sort_rows(x, descending, &values).to(at::kLong);
+  if (!values.defined()) {
+    values = at::gather(x, 1, idx);
+  }
   return {from_rows(values, self, dim), from_rows(idx, self, dim)};
 }
 
@@ -785,8 +811,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> unique2(const at::Tensor& self, b
   }
   // Always sorted (the CPU returns sorted values for sorted=False too).
   at::Tensor flat = self.reshape({1, -1}).contiguous();
-  at::Tensor order = sort_rows(flat, false).to(at::kLong).reshape({-1});
-  at::Tensor s = flat.reshape({-1}).index_select(0, order);
+  at::Tensor s;
+  at::Tensor order = sort_rows(flat, false, &s).to(at::kLong).reshape({-1});
+  s = s.defined() ? s.reshape({-1}) : flat.reshape({-1}).index_select(0, order);
   return unique_runs(s, order, self.sizes(), return_inverse, return_counts);
 }
 
