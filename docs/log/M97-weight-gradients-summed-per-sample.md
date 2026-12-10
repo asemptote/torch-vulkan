@@ -61,3 +61,12 @@ Training steps, mean of two runs, ms:
 float32 keeps the old route: M91's rows route applies to float32 only at
 strides above 1, and a bmm-and-sum would need the per-sample results in
 memory (M94's size limit).
+
+Padding each sample's rows to a multiple of 8, so that every sample starts
+aligned and the route applies at any `L`, made the small layers slower, not
+faster: 256 → 512 stride 2 at 14² went 0.13 → 0.47 ms and 512 → 512 at 7²
+0.18 → 1.06 ms, and ResNet-18 bfloat16 training 19.7 → 21.1 ms. The cost at
+small `L` is the per-sample split itself (each sample adds only `L` ≤ 196 to
+the reduction, and the partials for every sample must be summed), not
+misaligned loads, so the route keeps `L % 8 == 0` and stays off for most
+14² and 7² layers, where one `mm` over all samples is faster.
