@@ -14,6 +14,7 @@
 #include "strided.h"
 
 #include <ATen/WrapDimUtils.h>
+#include <ATen/MemoryOverlap.h>
 #include <ATen/WrapDimUtilsMulti.h>
 #include <ATen/native/Resize.h>
 #include <torch/library.h>
@@ -220,9 +221,10 @@ void set_dims(P& p, const Dims& outer, const Dims& red) {
 }
 
 // Reduces `self` per `plan`; returns a contiguous [n_out] tensor of the
-// accumulator dtype. `mean` (OP kSqDev) holds one mean per output.
+// accumulator dtype: `into` where it is given (direct_out), else a new one.
+// `mean` (OP kSqDev) holds one mean per output.
 at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final final, double alpha,
-                      const at::Tensor* mean = nullptr) {
+                      const at::Tensor* mean = nullptr, const at::Tensor& into = at::Tensor()) {
   at::ScalarType acc = accumulator(self.scalar_type());
   at::Tensor in = self;
   Dims outer = plan.outer, red = plan.red;
@@ -240,7 +242,8 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
     int64_t nchunks = per_thread ? std::max<int64_t>(1, std::min((int64_t(1) << 16) / plan.n_out, n_red / 64))
                                  : choose_chunks(plan.n_out, n_red);
     int64_t chunk = (n_red + nchunks - 1) / nchunks;
-    at::Tensor dst = at::empty({plan.n_out * nchunks}, self.options().dtype(acc));
+    at::Tensor dst = nchunks == 1 && into.defined() ? into.view({plan.n_out})
+                                                     : at::empty({plan.n_out * nchunks}, self.options().dtype(acc));
     ReduceParams p{};
     p.in = gpu_address(in);
     p.out = gpu_address_out(dst);
@@ -269,8 +272,12 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
   }
 }
 
-// (values in self's dtype, int64 indices), each contiguous [n_out]; OP 0 max, 1 min.
-std::pair<at::Tensor, at::Tensor> run_argreduce(const at::Tensor& self, const Plan& plan, uint32_t op) {
+// (values in self's dtype, int64 indices), each contiguous [n_out]: the
+// last pass's in values_into and indices_into where those are given
+// (direct_out); OP 0 max, 1 min.
+std::pair<at::Tensor, at::Tensor> run_argreduce(const at::Tensor& self, const Plan& plan, uint32_t op,
+                                                const at::Tensor& values_into = at::Tensor(),
+                                                const at::Tensor& indices_into = at::Tensor()) {
   at::Tensor in = self, in_idx;
   Dims outer = plan.outer, red = plan.red;
   int64_t n_red = plan.n_red;
@@ -287,8 +294,12 @@ std::pair<at::Tensor, at::Tensor> run_argreduce(const at::Tensor& self, const Pl
     int64_t nchunks = per_thread ? std::max<int64_t>(1, std::min((int64_t(1) << 16) / plan.n_out, n_red / 64))
                                  : choose_chunks(plan.n_out, n_red);
     int64_t chunk = (n_red + nchunks - 1) / nchunks;
-    at::Tensor values = at::empty({plan.n_out * nchunks}, self.options());
-    at::Tensor indices = at::empty({plan.n_out * nchunks}, self.options().dtype(at::kLong));
+    bool last = nchunks == 1;
+    at::Tensor values = last && values_into.defined() ? values_into.view({plan.n_out})
+                                                      : at::empty({plan.n_out * nchunks}, self.options());
+    at::Tensor indices = last && indices_into.defined()
+                             ? indices_into.view({plan.n_out})
+                             : at::empty({plan.n_out * nchunks}, self.options().dtype(at::kLong));
     ArgParams p{};
     p.in = gpu_address(in);
     p.out = gpu_address_out(values);
@@ -346,6 +357,35 @@ void store(const at::Tensor& out, const at::Tensor& flat, const std::vector<int6
   }
   at::native::resize_output(out, shape);
   out.copy_(flat.view(shape));
+}
+
+// `out`, resized to `shape`, where a reduction can write its contiguous
+// result of dtype t there itself (out on vk, of dtype t, dense in its
+// shape's order, not overlapping self); else undefined, and the caller
+// stores a copy. Saves the copy's launch, for small reductions about half of
+// the op's time.
+at::Tensor direct_out(const at::Tensor& out, const at::Tensor& self, at::ScalarType t,
+                      const std::vector<int64_t>& shape) {
+  if (!is_vk(out) || out.scalar_type() != t) {
+    return at::Tensor();
+  }
+  check_iterator_out_device(self, out);
+  at::native::resize_output(out, shape);
+  if (!out.is_contiguous() || at::get_overlap_status(out, self) != at::MemOverlapStatus::No) {
+    return at::Tensor();
+  }
+  return out;
+}
+
+// store(out, run_reduce(...), plan.out_shape), the reduction written into
+// out where it can be (direct_out).
+void reduce_into(const at::Tensor& out, const at::Tensor& input, const Plan& plan, ROp op, Final final, double alpha,
+                 const at::Tensor* mean = nullptr) {
+  at::Tensor into = direct_out(out, input, accumulator(input.scalar_type()), plan.out_shape);
+  at::Tensor r = run_reduce(input, plan, op, final, alpha, mean, into);
+  if (!into.defined()) {
+    store(out, r, plan.out_shape);
+  }
 }
 
 // ---------------------------------------------------------------- complex inputs
@@ -429,7 +469,7 @@ at::Tensor& sum_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool ke
     on_cpu("aten::sum", "IntList_out", self, dim, keepdim, dtype, out);
     return out;
   }
-  store(out, run_reduce(input, plan, kSum, kNone, 0.0), plan.out_shape);
+  reduce_into(out, input, plan, kSum, kNone, 0.0);
   return out;
 }
 
@@ -449,7 +489,7 @@ at::Tensor& mean_out(const at::Tensor& self, at::OptionalIntArrayRef dim, bool k
     return out;
   }
   double alpha = 1.0 / static_cast<double>(plan.n_red);  // inf for empty: mean of nothing is NaN
-  store(out, run_reduce(input, plan, kSum, kScale, alpha), plan.out_shape);
+  reduce_into(out, input, plan, kSum, kScale, alpha);
   return out;
 }
 
@@ -470,7 +510,7 @@ at::Tensor& prod_out(const at::Tensor& self, int64_t dim, bool keepdim, std::opt
     on_cpu("aten::prod", "int_out", self, dim, keepdim, dtype, out);
     return out;
   }
-  store(out, run_reduce(input, plan, kProd, kNone, 0.0), plan.out_shape);
+  reduce_into(out, input, plan, kProd, kNone, 0.0);
   return out;
 }
 
@@ -525,7 +565,7 @@ at::Tensor& any_all_dims_out(const at::Tensor& self, at::OptionalIntArrayRef dim
     on_cpu(Op == kAny ? "aten::any" : "aten::all", "dims_out", self, dim, keepdim, out);
     return out;
   }
-  store(out, run_reduce(self, plan, Op, kNone, 0.0), plan.out_shape);
+  reduce_into(out, self, plan, Op, kNone, 0.0);
   return out;
 }
 
@@ -557,7 +597,7 @@ at::Tensor& amax_amin_out(const at::Tensor& self, at::IntArrayRef dim, bool keep
   }
   TORCH_CHECK(plan.n_red > 0 || self.numel() > 0 || plan.n_out == 0,
               Op == kMax ? "amax" : "amin", "(): Expected reduction dim to have non-zero size.");
-  store(out, run_reduce(src, plan, Op, kNone, 0.0), plan.out_shape);
+  reduce_into(out, src, plan, Op, kNone, 0.0);
   return out;
 }
 
@@ -661,9 +701,14 @@ std::tuple<at::Tensor&, at::Tensor&> max_min_dim_out(const at::Tensor& self, int
     return {values, indices};
   }
   TORCH_CHECK(plan.n_red > 0, Op == 0 ? "max" : "min", "(): Expected reduction dim ", dim, " to have non-zero size.");
-  auto [v, i] = run_argreduce(src, plan, Op);
-  store(values, v, plan.out_shape);
-  store(indices, i, plan.out_shape);
+  at::Tensor vi = direct_out(values, src, src.scalar_type(), plan.out_shape);
+  at::Tensor ii = direct_out(indices, src, at::kLong, plan.out_shape);
+  if (vi.defined() && ii.defined() && at::get_overlap_status(vi, ii) != at::MemOverlapStatus::No) {
+    ii = at::Tensor();
+  }
+  auto [v, i] = run_argreduce(src, plan, Op, vi, ii);
+  if (!vi.defined()) store(values, v, plan.out_shape);
+  if (!ii.defined()) store(indices, i, plan.out_shape);
   return {values, indices};
 }
 
@@ -698,7 +743,9 @@ at::Tensor& argmax_argmin_out(const at::Tensor& self, std::optional<int64_t> dim
     return out;
   }
   TORCH_CHECK(plan.n_red > 0, Op == 0 ? "argmax" : "argmin", "(): Expected reduction dim to have non-zero size.");
-  store(out, run_argreduce(src, plan, Op).second, plan.out_shape);
+  at::Tensor into = direct_out(out, src, at::kLong, plan.out_shape);
+  at::Tensor r = run_argreduce(src, plan, Op, at::Tensor(), into).second;
+  if (!into.defined()) store(out, r, plan.out_shape);
   return out;
 }
 
@@ -732,7 +779,7 @@ at::Tensor& var_std_out(const at::Tensor& self, at::OptionalIntArrayRef dim, con
   }
   at::Tensor mean = run_reduce(src, plan, kSum, kScale, 1.0 / n);
   double alpha = 1.0 / std::max(n - ddof, 0.0);  // inf -> nan/inf results, as on the CPU
-  store(out, run_reduce(src, plan, kSqDev, Std ? kSqrtScale : kScale, alpha, &mean), plan.out_shape);
+  reduce_into(out, src, plan, kSqDev, Std ? kSqrtScale : kScale, alpha, &mean);
   return out;
 }
 
@@ -800,7 +847,7 @@ at::Tensor& vector_norm_out(const at::Tensor& self, const at::Scalar& ord, at::O
     on_cpu("aten::linalg_vector_norm", "out", self, ord, dim, keepdim, dtype, out);
     return out;
   }
-  store(out, run_reduce(input, plan, op, final, 1.0), plan.out_shape);
+  reduce_into(out, input, plan, op, final, 1.0);
   return out;
 }
 
