@@ -371,6 +371,24 @@ std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
+  // Few long slices (batch norm's first layers: 64 channels of 32 x 112 x
+  // 112) leave most of the GPU idle with a workgroup per slice: there, P
+  // parts of the batch per slice, at least 512 workgroups in all, and a
+  // second launch to combine them (M88).
+  int64_t parts = std::min<int64_t>(K, (512 + O - 1) / O);
+  if (parts >= 2 && K * L >= 65536) {
+    at::Tensor pm = at::empty({O * parts}, slice_options(x3)), pq = at::empty({O * parts}, slice_options(x3));
+    p.a = gpu_address_out(pm);
+    p.b = gpu_address_out(pq);
+    p.flags = static_cast<uint32_t>(parts);
+    int64_t groups = std::min<int64_t>(O * parts, kMaxGroups);
+    p.ngroups = static_cast<uint32_t>(groups);
+    dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS_PART, 0u, 1u}, p, static_cast<uint32_t>(groups));
+    int64_t merge = std::min<int64_t>((O + 255) / 256, kMaxGroups);
+    p.ngroups = static_cast<uint32_t>(merge);
+    dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS_MERGE, 0u, 1u}, p, static_cast<uint32_t>(merge));
+    return {mean, var};
+  }
   int64_t groups = std::min<int64_t>(O, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS, 0u, 1u}, p, static_cast<uint32_t>(groups));

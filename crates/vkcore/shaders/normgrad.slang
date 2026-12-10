@@ -22,6 +22,9 @@
 //                      mean into sum_g[o] and biased variance into
 //                      sum_gx[o], in two passes
 //   NORMGRAD_AFFINE:   out = x a[o] + c[o] (batch norm's output)
+//   NORMGRAD_MOMENTS_PART, NORMGRAD_MOMENTS_MERGE: NORMGRAD_MOMENTS in P
+//                      (flags) parts of the batch per slice, then the parts
+//                      combined, where there are few slices (M88)
 // The per-slice coefficients a, b, c come from the host.
 //
 // f16 and bf16: x, g and out are 16-bit tensors, read as float32 and out
@@ -154,6 +157,69 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 p.sum_g[o] = mean;
                 p.sum_gx[o] = var;
             }
+        }
+        return;
+    }
+    if (OP == NORMGRAD_MOMENTS_PART)
+    {
+        // Workgroup w = o P + part (P = flags): the part's batch rows
+        // [part kc, min(K, (part + 1) kc)), kc = ceil(K / P), of slice o:
+        // their mean into a[w] and sum of squared deviations from it into
+        // b[w], two passes as NORMGRAD_MOMENTS.
+        uint P = p.flags, kc = (p.outer + P - 1) / P;
+        for (uint w = gid.x; w < O * P; w += p.ngroups)
+        {
+            uint o = w / P, part = w - o * P;
+            uint k0 = part * kc, k1 = min(p.outer, k0 + kc);
+            uint count = k1 > k0 ? (k1 - k0) * L : 0u, base = k0 * O * L;
+            T s = T(0);
+            SliceWalk sw = SliceWalk(tid, o, O, L);
+            for (uint i = tid; i < count; i += G, sw.next())
+                s += LOAD(p.x[base + sw.off]);
+            T mean = reduce_sum(s, tid) / T(max(count, 1u));
+            T q = T(0);
+            sw = SliceWalk(tid, o, O, L);
+            for (uint i = tid; i < count; i += G, sw.next())
+            {
+                T d = LOAD(p.x[base + sw.off]) - mean;
+                q += d * d;
+            }
+            q = reduce_sum(q, tid);
+            if (tid == 0)
+            {
+                p.a[w] = mean;
+                p.b[w] = q;
+            }
+        }
+        return;
+    }
+    if (OP == NORMGRAD_MOMENTS_MERGE)
+    {
+        // One thread per slice: the parts' means and squared deviations
+        // combined (Chan et al.), mean into sum_g and biased variance into
+        // sum_gx, as NORMGRAD_MOMENTS writes them.
+        uint P = p.flags, kc = (p.outer + P - 1) / P;
+        for (uint o = gid.x * G + tid; o < O; o += p.ngroups * G)
+        {
+            T total = T(p.outer * L), mean = T(0);
+            for (uint part = 0; part < P; part++)
+            {
+                uint k0 = part * kc, k1 = min(p.outer, k0 + kc);
+                if (k1 > k0)
+                    mean += p.a[o * P + part] * (T((k1 - k0) * L) / total);
+            }
+            T m2 = T(0);
+            for (uint part = 0; part < P; part++)
+            {
+                uint k0 = part * kc, k1 = min(p.outer, k0 + kc);
+                if (k1 > k0)
+                {
+                    T d = p.a[o * P + part] - mean;
+                    m2 += p.b[o * P + part] + T((k1 - k0) * L) * d * d;
+                }
+            }
+            p.sum_g[o] = mean;
+            p.sum_gx[o] = m2 / total;
         }
         return;
     }
