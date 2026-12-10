@@ -101,6 +101,7 @@ __all__ = [
     "is_current_stream_capturing",
     "device_count",
     "device_name",
+    "physical_devices",
     "cpu_fallback_enabled",
     "empty_cache",
     "fallback_counts",
@@ -125,6 +126,14 @@ def device_count():
 
 def device_name():
     return _native.device_name()
+
+
+def physical_devices():
+    """Every Vulkan device the loader finds, as ``(name, kind)`` pairs in its
+    order (kind: "discrete", "integrated", "virtual", "cpu" or "other"),
+    without starting torch-vulkan's device. ``TORCH_VK_DEVICE`` chooses among
+    them by index in this list or by part of the name."""
+    return _native.physical_devices()
 
 
 def _warn_llvmpipe_on_android():
