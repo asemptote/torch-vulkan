@@ -914,6 +914,55 @@ def test_softmax_and_losses():
     compare_with_cpu(lambda x, y: F.kl_div(F.log_softmax(x, 1), F.softmax(y, 1), reduction="batchmean"), x, y)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_softmax_and_nll_loss_16bit(dtype):
+    # (shaders/softmax.slang and loss.slang on 16-bit tensors, read as
+    # float32 and rounded once: one launch for each softmax, forward or
+    # backward, no CPU fallback, and within the CPU's own error of float64)
+    def err(a, ref):
+        return (a.cpu().double() - ref).abs().max().item()
+
+    for shape, dim in (((32, 1000), 1), ((4, 7, 300), 1), ((3, 5, 9), 0), ((2, 3, 4, 5), -1)):
+        x = (make(shape, torch.float32) * 4).to(dtype)
+        g = make(shape, torch.float32, 1).to(dtype)
+        for log in (False, True):
+            fwd = torch._log_softmax if log else torch._softmax
+            bwd = torch._log_softmax_backward_data if log else torch._softmax_backward_data
+            y = fwd(x, dim, False)
+            yd = y.double()
+            ref = fwd(x.double(), dim, False)
+            gref = (g.double() - yd.exp() * g.double().sum(dim, keepdim=True) if log
+                    else yd * (g.double() - (g.double() * yd).sum(dim, keepdim=True)))
+            gc = bwd(g, y, dim, dtype)
+            with on_gpu():
+                yv, n = launches(lambda: fwd(x.to("vk"), dim, False))
+                assert n == 1
+                vg, vy = g.to("vk"), y.to("vk")
+                gv, n = launches(lambda: bwd(vg, vy, dim, dtype))
+                assert n == 1
+            assert yv.dtype == gv.dtype == dtype
+            ulp = 2 ** -8 if dtype == torch.bfloat16 else 2 ** -11
+            assert err(yv, ref) <= err(y, ref) + ulp, (shape, log)
+            assert err(gv, gref) <= err(gc, gref) + ulp, (shape, log)
+
+    x = make((64, 1000), torch.float32).to(dtype)
+    target = torch.randint(0, 1000, (64,), generator=torch.Generator().manual_seed(2))
+    target[3] = -100
+    w = make((1000,), torch.float32, 3, positive=True).to(dtype)
+    for reduction in ("none", "sum", "mean"):
+        for weight in (None, w):
+            want = F.nll_loss(x, target, weight=weight, reduction=reduction)
+            ref = F.nll_loss(x.double(), target, weight=None if weight is None else weight.double(),
+                             reduction=reduction)
+            with on_gpu():
+                got = F.nll_loss(x.to("vk"), target.to("vk"), weight=None if weight is None else weight.to("vk"),
+                                 reduction=reduction)
+            assert got.dtype == dtype
+            # (the CPU sums in the 16-bit dtype, vk in float32 rounded once)
+            ulp = 2 ** -8 if dtype == torch.bfloat16 else 2 ** -11
+            assert err(got, ref) <= max(err(want, ref), ulp * ref.abs().max().item()), reduction
+
+
 def test_activation_backward():
     x = make((5, 9), torch.float32) * 3
     for fn in [F.relu, F.gelu, lambda t: F.gelu(t, approximate="tanh"), F.silu, torch.sigmoid, torch.tanh, F.elu,

@@ -2,9 +2,10 @@
 // thread per sample for the per-sample losses and weights (forward, then a
 // sum for the "sum" and "mean" reductions) or for the gradient's one entry
 // per row (backward), where PyTorch's decompositions took 16 and 12 kernels.
-// The ops' meta kernels run first for PyTorch's checks and result shapes.
-// float32/float64 inputs with int64 or uint8 targets run here; others go
-// through on_cpu.
+// PyTorch's checks are made here, with the CPU's messages. float32/float64
+// inputs with int64 or uint8 targets run here, and 16-bit ones too (the
+// forward reads x as float32 and sums in float32, rounding the sums once;
+// the backward is the float32 kernel's); others go through on_cpu.
 
 #include "opcodes.h"
 #include "vk.h"
@@ -70,13 +71,19 @@ NllParams params(const at::Tensor& x, const at::Tensor& target, const at::Tensor
 void launch(uint32_t op, NllParams& p, at::ScalarType t, bool has_weight, bool per_sample) {
   uint32_t groups = 0;
   check(vkt_grid_1d(p.n, &groups, &p.stride));
-  dispatch(std::string("loss_") + dtype_label(t), {op, has_weight ? 1u : 0u, per_sample ? 1u : 0u}, p, groups);
+  dispatch(std::string("loss_") + storage_label(t), {op, has_weight ? 1u : 0u, per_sample ? 1u : 0u}, p, groups);
 }
 
 std::tuple<at::Tensor, at::Tensor> nll_loss_forward(const at::Tensor& self, const at::Tensor& target,
                                                     const std::optional<at::Tensor>& weight, int64_t reduction,
                                                     int64_t ignore_index) {
-  if (!nll_kernel_ok(self, target, weight)) {
+  // 16-bit: x read as float32 by the kernel, weight converted, the sums in float32
+  at::ScalarType t = self.scalar_type();
+  bool half = at::isReducedFloatingType(t) && storage_label(t) != nullptr && is_vk(self) &&
+              (!weight.has_value() || !weight->defined() || weight->scalar_type() == t);
+  std::optional<at::Tensor> kweight =
+      half && weight.has_value() && weight->defined() ? std::optional<at::Tensor>(weight->to(at::kFloat)) : weight;
+  if (!nll_kernel_ok(self, target, kweight, half ? at::kFloat : t)) {
     if (is_vk(self)) {
       // (the CPU's checks, in its order: shapes, weight, target dtype)
       check_shapes(self, target, true);
@@ -97,20 +104,26 @@ std::tuple<at::Tensor, at::Tensor> nll_loss_forward(const at::Tensor& self, cons
               "tensor of shape: ", weight->sizes());
   int64_t c = self.size(-1), n = self.dim() == 1 ? 1 : self.size(0);
   at::Tensor x = self.contiguous(), tg = target.to(at::kLong).contiguous();
-  at::Tensor w = weight.has_value() && weight->defined() ? weight->contiguous() : at::Tensor();
-  at::Tensor loss = at::empty({n}, self.options()), wsum = at::empty({n}, self.options());
+  at::Tensor w = kweight.has_value() && kweight->defined() ? kweight->contiguous() : at::Tensor();
+  at::TensorOptions ko = self.options().dtype(half ? at::kFloat : t);
+  at::Tensor loss = at::empty({n}, ko), wsum = at::empty({n}, ko);
   if (n > 0) {
     NllParams p = params(x, tg, w, n, c, ignore_index);
     p.out = gpu_address_out(loss);
     p.wsum = gpu_address_out(wsum);
-    launch(op::NLL_FORWARD, p, self.scalar_type(), w.defined(), false);
+    launch(op::NLL_FORWARD, p, t, w.defined(), false);
   }
   if (reduction == kNone && self.dim() == 2) {
-    return {loss, at::zeros({}, self.options())};
+    return {half ? loss.to(t) : loss, at::zeros({}, self.options())};
   }
   // (one sample, 1-d input: total_weight is its weight for every reduction, as on the CPU)
   at::Tensor total = self.dim() == 1 ? wsum.view(at::IntArrayRef{}) : wsum.sum();
   at::Tensor out = self.dim() == 1 ? loss.view(at::IntArrayRef{}) : loss.sum();
+  if (half) {
+    // (as the CPU's: the sums in the 16-bit dtype, then the mean's division)
+    total = total.to(t);
+    out = out.to(t);
+  }
   if (reduction == kMean) {
     out = out / total;
   }

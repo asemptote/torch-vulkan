@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double
+// axis T: f32=float f64=double f16=float bf16=float
 //
 // nll_loss over input [N, C] and int64 target [N], one thread per sample:
 //   NLL_FORWARD:  loss[n] = -x[n, t] w[t], wsum[n] = w[t] (both 0 where
@@ -9,13 +9,26 @@
 // w is weight (HAS_WEIGHT) or 1. A target outside [0, C) (and not
 // ignore_index) is skipped and recorded in the error word, which the host
 // raises as an IndexError when it next synchronizes.
+//
+// f16 and bf16 (forward only): x is a 16-bit tensor, read as float32;
+// weight, loss and wsum are float32, which the host sums and rounds once.
+
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+typedef S16 X;
+#define LOAD(v) load16(v)
+#else
+typedef T X;
+#define LOAD(v) (v)
+#endif
 
 #include "opcodes.slang"
 #include "_wide.slang"
 
 struct Params
 {
-    T* x;              // 0   (forward)
+    X* x;              // 0   (forward)
     i64w* target;      // 8   (int64 as words: _wide.slang)
     T* weight;         // 16
     T* out;            // 24  loss [N] (forward) or gx [N, C] (backward)
@@ -51,7 +64,7 @@ void main(uint3 id: SV_DispatchThreadID)
         T w = (valid && HAS_WEIGHT != 0) ? p.weight[ti] : T(1);
         if (OP == NLL_FORWARD)
         {
-            p.out[i] = valid ? -p.x[i * p.c + ti] * w : T(0);
+            p.out[i] = valid ? -LOAD(p.x[i * p.c + ti]) * w : T(0);
             p.wsum[i] = valid ? w : T(0);
         }
         else if (valid)
