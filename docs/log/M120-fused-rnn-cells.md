@@ -52,7 +52,19 @@ The GRU barely improved. Its per-step products ([4, 256] × [256, 768])
 take about 130 µs each on this GPU in gemmsg's tiles, which leaves the cell
 a small share of the step (#51; the fix is in #214).
 
-L40S: see the table in PR #212.
+L40S. "Before" is an older build that still had the Python cells:
+
+| layer | float32 before | after | bfloat16 before | after |
+|---|--:|--:|--:|--:|
+| LSTM 512 → 256, T 242, B 1, forward | 44.9 | 10.0 | 45.7 | 10.6 |
+| LSTM 128 → 128, T 200, B 8, forward | 38.6 | 14.1 | 38.1 | 8.4 |
+| GRU 256 → 256, T 200, B 4, forward | 41.1 | 25.2 | 40.5 | 9.7 |
+| LSTM 512 → 256, train | 151.4 | 40.8 | 461.3 | 73.2 |
+| LSTM 128 → 128, train | 128.5 | 56.6 | 356.3 | 35.9 |
+| GRU 256 → 256, train | 137.2 | 86.0 | 327.1 | 44.5 |
+
+The bfloat16 training steps gain the most, 4–10×. Their composed backward
+widened every 16-bit op to float32 and back.
 
 ## Credit
 
