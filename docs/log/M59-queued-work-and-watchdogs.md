@@ -120,5 +120,35 @@ products case reaches the queue bound (500 ms estimated, 5 submissions in
 flight); the small ops and training steps reach the 16 submissions in
 flight first.
 
-Not yet measured: NVIDIA (the L40S), Mali, and Intel under Linux (the lab
-machine).
+On the Intel HD 530 under Linux (Mesa 26.0.8 ANV, i915), where `main`
+already kept 2 submissions in flight (M34):
+
+- `tests/python` with the branch's defaults: 2111 passed, 25 skipped.
+- `test_long_submissions.py` with the branch's defaults, one test per
+  process: the 20 queued products (29.9 s), the float64 sort of 2^27
+  (30.9 s) and two queued sorts (45.6 s) pass, with nothing cancelled.
+  `test_cancellation_is_reported` needs one submission past i915's 20 s, so
+  it now turns off the time limit, untimed kernels alone and measure-first
+  as well as the workgroup cap (with the time limit on, the sort went in
+  shorter submissions and nothing was cancelled); i915 then cancels it at
+  21.5 s and the stream raises.
+- One pass of that float64 sort (`sort_k64`, 65,535 workgroups) takes
+  2.4 s as a single dispatch, which the stream reports. It is under i915's
+  20 s but over Windows' 2 s: on an Intel GPU this slow under Windows,
+  that sort needs its passes split (the op's job, as above).
+- `benchmarks/eager_queue.py --seconds 10`, `main` against this branch,
+  each with its defaults, two rounds alternating (ranges over the rounds):
+
+| case | per op | final sync | sync mid-loop | peak memory |
+|---|---|---|---|---|
+| small element-wise ops, 2^16 values | 36.1 → 36.1–36.2 µs | 0.00 → 0.00 s | 0.00 → 0.00 s | 0 → 0 MB |
+| 512² float32 products | 3000 → 2999 µs | 1.04 → 0.31–0.34 s | 1.04–1.05 → 0.25–0.37 s | 0 → 0 MB |
+| MLP training step | 97.5 → 97.6 ms | 0.00 → 0.00 s | 0.00 → 0.00 s | 0.0–0.1 → 0.0–0.2 MB |
+
+The same throughput. With 2 in flight, `main` already held no host
+memory here. The products' synchronise waited for about a second of work,
+and now waits for about a quarter of a second: two submissions of at most
+125 ms each (a quarter of the 500 ms queue bound), 0.26 s estimated queued
+at most.
+
+Not yet measured: NVIDIA (the L40S) and Mali.
