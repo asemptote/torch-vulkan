@@ -225,7 +225,7 @@ def test_conv_depthwise_layouts_and_nonfinite():
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True)])
+@pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True), (4, 3, True), (8, 2, False)])
 def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
     # Where 16-bit products run on cooperative matrices (#134), a 16-bit
     # convolution's columns stay 16-bit and the product accumulates in
@@ -255,6 +255,38 @@ def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
     err = ((result.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps)).max()
     assert err <= 0.5, float(err)
 
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("groups, n, stride, transposed", [(1, 2, 1, False), (1, 3, 2, False), (4, 2, 1, False),
+                                                           (16, 2, 1, False), (1, 2, 2, True), (2, 2, 1, True)])
+def test_conv_backward_16bit_cooperative_matrices(dtype, groups, n, stride, transposed):
+    # Where 16-bit products run on cooperative matrices (#161), a 16-bit
+    # convolution's gradients are computed in 16-bit storage too, each
+    # product accumulated in float32 and rounded once: within half an ulp of
+    # the format at the sum's magnitude, against float64.
+    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
+        pytest.skip("no cooperative matrices of this dtype")
+    g = torch.Generator().manual_seed(4)
+    conv = F.conv_transpose2d if transposed else F.conv2d
+    x = torch.randn(n, 16, 13, 11, generator=g).to(dtype)
+    wshape = (16, 32 // groups, 3, 3) if transposed else (32, 16 // groups, 3, 3)
+    w = (torch.randn(wshape, generator=g) / 12).to(dtype)
+    b = torch.randn(32, generator=g).to(dtype)
+    grads = []
+    for dt, dev in ((dtype, "vk"), (torch.float64, "cpu"), ("abs", "cpu")):
+        xs, ws, bs = (t.double().abs() if dt == "abs" else t.to(dt) for t in (x, w, b))
+        xs, ws, bs = (t.to(dev).requires_grad_() for t in (xs, ws, bs))
+        y = conv(xs, ws, bs, stride, 1, groups=groups) if not transposed else conv(xs, ws, bs, stride, 1, groups=groups)
+        gy = torch.randn(y.shape, generator=torch.Generator().manual_seed(5)).to(dtype).to(y.dtype)
+        if dt == "abs":
+            gy = gy.abs()
+        y.backward(gy.to(dev))
+        grads.append([t.grad.cpu() for t in (xs, ws, bs)])
+    for got, want, mag in zip(*grads):
+        assert got.dtype == dtype
+        err = ((got.double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
+        assert err <= 0.5, float(err)
 
 @pytest.mark.float64
 def test_conv_float64():
