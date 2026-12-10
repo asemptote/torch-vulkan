@@ -267,7 +267,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> nested_layer_norm_backward(
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_jagged_to_padded_dense_forward", TORCH_FN(vk::jagged_to_padded_dense));
   m.impl("_padded_dense_to_jagged_forward", TORCH_FN(vk::padded_dense_to_jagged));
   for (const char* name : vk::kDenseOps) {
@@ -275,7 +276,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   }
 }
 
-TORCH_LIBRARY_IMPL(aten, NestedTensorPrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, NestedTensorPrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   for (const char* name : vk::kNestedOps) {
     m.impl(name, torch::CppFunction::makeFromBoxedFunction<&vk::to_nested_cpu>());
   }

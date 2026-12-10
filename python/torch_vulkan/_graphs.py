@@ -43,25 +43,44 @@ from . import _native
 __all__ = ["VkGraph", "graph", "is_current_stream_capturing"]
 
 
+@contextlib.contextmanager
+def _on(device):
+    """Device ``device`` current inside (a graph's commands belong to the
+    device that captured them)."""
+    previous = _native.current_device()
+    if device is None or device == previous:
+        yield
+        return
+    _native.set_device(device)
+    try:
+        yield
+    finally:
+        _native.set_device(previous)
+
+
 class VkGraph:
-    """A captured sequence of vk commands; see the module's documentation."""
+    """A captured sequence of vk commands; see the module's documentation.
+    It captures the current device's commands, and replays on that device."""
 
     def __init__(self):
         self._id = None
         self._capturing = False
         self._rng = None
+        self._device = None
 
     def capture_begin(self):
         if self._id is not None or self._capturing:
             raise RuntimeError("torch_vulkan.VkGraph: this graph was captured already; reset() it first")
         self._rng = _native.get_rng_state()
+        self._device = _native.current_device()
         self._id = _native.graph_begin_capture()
         self._capturing = True
 
     def capture_end(self):
         if not self._capturing:
             raise RuntimeError("torch_vulkan.VkGraph: no capture in progress")
-        _native.graph_end_capture()
+        with _on(self._device):
+            _native.graph_end_capture()
         self._capturing = False
         if _native.get_rng_state() != self._rng:
             warnings.warn(
@@ -70,21 +89,24 @@ class VkGraph:
             )
 
     def _abort(self):
-        _native.graph_abort_capture()
+        with _on(self._device):
+            _native.graph_abort_capture()
         self._capturing = False
         self._id = None
 
     def replay(self):
         if self._id is None or self._capturing:
             raise RuntimeError("torch_vulkan.VkGraph: nothing captured to replay")
-        _native.graph_replay(self._id)
+        with _on(self._device):
+            _native.graph_replay(self._id)
 
     def reset(self):
         """Releases the graph's commands and memory."""
         if self._capturing:
             self._abort()
         if self._id is not None:
-            _native.graph_release(self._id)
+            with _on(self._device):
+                _native.graph_release(self._id)
             self._id = None
 
     def __del__(self):

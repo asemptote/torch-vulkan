@@ -224,6 +224,36 @@ pub fn choose_device(devices: &[DeviceInfo], wanted: Option<&str>) -> std::resul
     }
 }
 
+/// The devices "vk:0", "vk:1", ... are (docs/log/M150): `TORCH_VK_DEVICE`
+/// as a comma-separated list of choices for `choose_device` (`"1,0"`,
+/// `"nvidia,llvmpipe"`), in that order; unset or empty, the one device
+/// `choose_device` picks by itself. A device listed twice gives two Vulkan
+/// devices on it, each with its own memory and queue (for tests of several
+/// devices on a machine with one).
+pub fn choose_devices(devices: &[DeviceInfo], wanted: Option<&str>) -> std::result::Result<Vec<usize>, String> {
+    let Some(w) = wanted.map(str::trim).filter(|w| !w.is_empty()) else {
+        return Ok(vec![choose_device(devices, None)?]);
+    };
+    let mut chosen = Vec::new();
+    for part in w.split(',') {
+        if part.trim().is_empty() {
+            return Err(format!("TORCH_VK_DEVICE={w} has an empty entry"));
+        }
+        chosen.push(choose_device(devices, Some(part))?);
+    }
+    Ok(chosen)
+}
+
+/// How many devices `choose_devices` gives for `TORCH_VK_DEVICE`, without
+/// looking at the devices (an entry that matches none is an error when its
+/// device starts).
+pub fn visible_device_count() -> usize {
+    match std::env::var("TORCH_VK_DEVICE") {
+        Ok(w) if !w.trim().is_empty() => w.split(',').count(),
+        _ => 1,
+    }
+}
+
 /// Every Vulkan physical device the loader finds, in its order (the order
 /// `TORCH_VK_DEVICE`'s indices count in), from an instance of its own: it
 /// does not start torch-vulkan's device.
@@ -288,7 +318,13 @@ fn messenger_info() -> vk::DebugUtilsMessengerCreateInfoEXT<'static> {
 }
 
 impl Context {
+    /// The context of "vk:0".
     pub fn new() -> Result<Self> {
+        Self::new_on(0)
+    }
+
+    /// The context of "vk:`ordinal`" (`choose_devices`).
+    pub fn new_on(ordinal: usize) -> Result<Self> {
         unsafe {
             let entry = ash::Entry::load()?;
             let app = vk::ApplicationInfo::default().application_name(c"torch-vulkan").api_version(vk::API_VERSION_1_3);
@@ -320,11 +356,16 @@ impl Context {
                 None
             };
 
-            // TORCH_VK_DEVICE's, else a discrete GPU, then integrated, then anything.
+            // TORCH_VK_DEVICE's (the `ordinal`-th of its list), else a
+            // discrete GPU, then integrated, then anything.
             let devices = instance.enumerate_physical_devices()?;
             let infos: Vec<DeviceInfo> = devices.iter().map(|&pd| device_info(&instance, pd)).collect();
             let wanted = std::env::var("TORCH_VK_DEVICE").ok();
-            let physical_device = devices[choose_device(&infos, wanted.as_deref())?];
+            let chosen = choose_devices(&infos, wanted.as_deref())?;
+            let Some(&index) = chosen.get(ordinal) else {
+                return Err(format!("vk:{ordinal} does not exist: there are {} devices (TORCH_VK_DEVICE)", chosen.len()).into());
+            };
+            let physical_device = devices[index];
             let props = instance.get_physical_device_properties(physical_device);
             let device_name = props.device_name_as_c_str()?.to_string_lossy().into_owned();
 
@@ -816,6 +857,19 @@ mod tests {
         assert_eq!(choose_device(&d[..2], None), Ok(1));
         assert_eq!(choose_device(&d[..1], None), Ok(0));
         assert!(choose_device(&[], None).is_err());
+    }
+
+    #[test]
+    fn choose_devices_lists() {
+        let d = devices();
+        assert_eq!(choose_devices(&d, None), Ok(vec![2]));
+        assert_eq!(choose_devices(&d, Some("")), Ok(vec![2]));
+        assert_eq!(choose_devices(&d, Some("1")), Ok(vec![1]));
+        assert_eq!(choose_devices(&d, Some("nvidia, 0")), Ok(vec![2, 0]));
+        assert_eq!(choose_devices(&d, Some("0,1,2")), Ok(vec![0, 1, 2]));
+        assert_eq!(choose_devices(&d, Some("0,llvmpipe")), Ok(vec![0, 0]));
+        assert!(choose_devices(&d, Some("0,")).unwrap_err().contains("empty"));
+        assert!(choose_devices(&d, Some("0,7")).unwrap_err().contains("matches none"));
     }
 
     #[test]
