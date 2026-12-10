@@ -2,11 +2,12 @@
 // _thnn_fused_gru_cell and their backward, which nn.LSTM, nn.GRU,
 // nn.LSTMCell and nn.GRUCell call once per time step on every device but
 // the CPU. Each is one launch of shaders/rnn.slang (the gates' additions,
-// activations and state update; the composed version took 13 kernels per
-// LSTM step forward and 20 backward), plus a sum over the batch for the
-// bias gradients. float32, float64 and 16-bit floats (computed in float32
-// and rounded once, as CUDA's kernels) run there; anything else, mixed
-// dtypes, or shapes the kernel doesn't take, run composed from other ops.
+// activations and state update; the Python composition took 16 launches
+// per LSTM step forward and 35 backward, M50), plus a sum over the batch
+// for the bias gradients (M120). float32, float64 and 16-bit floats
+// (computed in float32 and rounded once, as CUDA's kernels) run there;
+// anything else, mixed dtypes, or shapes the kernel doesn't take, run
+// composed from other ops.
 
 #include "opcodes.h"
 #include "vk.h"
