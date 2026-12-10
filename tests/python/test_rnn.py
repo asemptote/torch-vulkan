@@ -11,7 +11,8 @@ import torch_vulkan as tv
 from _util import on_gpu
 
 HAS16 = (tv._native.capabilities() & 12) == 12
-DTYPES = [torch.float32, torch.float64, torch.float16, torch.bfloat16]
+NO16 = pytest.mark.skipif(not HAS16, reason="no 16-bit storage")
+DTYPES = [torch.float32, torch.float64, pytest.param(torch.float16, marks=NO16), pytest.param(torch.bfloat16, marks=NO16)]
 
 
 def gen(seed):
