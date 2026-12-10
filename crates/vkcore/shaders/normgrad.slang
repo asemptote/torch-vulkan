@@ -154,8 +154,17 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 uint f = p.flags;
                 T inv = p.invstd[o];
                 T nrm = scalar(p.norm);
-                T w = (f & 2u) != 0 ? T(LOAD(((X*)p.weight)[o])) : p.weight[o];
-                p.a[o] = (f & 1u) != 0 ? inv * w : inv;
+                T scale = inv;
+                if ((f & 1u) != 0)  // (no weight: its pointer is 0, never read)
+                {
+                    T w;
+                    if ((f & 2u) != 0)
+                        w = T(LOAD(((X*)p.weight)[o]));
+                    else
+                        w = p.weight[o];
+                    scale = inv * w;
+                }
+                p.a[o] = scale;
                 T dn = sgx * nrm;
                 T i2 = inv * inv;
                 p.b[o] = dn * i2;
