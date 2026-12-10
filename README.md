@@ -285,7 +285,8 @@ The ones most often needed (all of them are in [docs/api.md](docs/api.md#environ
     lower than CUDA's).
 - **`torch.compile`**: the default Inductor backend has no code generator for
   `"vk"`. `backend="eager"` and `backend="aot_eager"` work (a forward and
-  backward pass matches the CPU), without fusion.
+  backward pass matches the CPU), without fusion; `backend="vk"` fuses runs
+  of element-wise ops only (docs/api.md).
 - **One device.**
 - **Tensors of 2^31 or more elements** are not supported (32-bit element
   offsets).
