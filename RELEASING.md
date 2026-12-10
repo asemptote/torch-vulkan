@@ -31,8 +31,12 @@ tools/cluster/hw-check.sh
 (16-lane kernels, the watchdog's long submissions) and on an NVIDIA GPU with
 cooperative matrices (an L40S), checks that the kernels each must run do
 run there, and runs `tests/python` with the validation layer and the strict
-smoke test, ending with one table of pass/fail per machine. Every cell must
-pass; keep the table for the release notes' tested hardware. With a Mali
+smoke test, and on the Intel and NVIDIA GPUs the speed check
+(`benchmarks/regression.py --compare`: no case more than 1.5 times slower
+than that GPU's stored baseline), ending with one table of pass/fail per
+machine. Every cell must pass; keep the table for the release notes' tested
+hardware. A speed failure that is expected (a case traded for another) is
+explained in the release notes, and the baseline refreshed with it. With a Mali
 phone in `HW_MALI_HOST`, `tools/cluster/hw-check.sh intel nvidia mali` adds
 a row for the tree built from source there (the wheel check below stays).
 With an Android device's adb serial in `HW_TV_SERIAL`, `tv` adds a row for
@@ -84,6 +88,10 @@ Record anything new in the README's hardware table or limitations.
 
 1. Paste the release notes into the draft and publish it.
 2. Announce where appropriate.
+3. Store the released build's speed baselines, the next release's reference:
+   `python benchmarks/regression.py --save` on the hardware check's Intel and
+   NVIDIA GPUs (and any other GPU kept as a reference), from the tag's
+   checkout, then commit `benchmarks/results/regression/` to `main`.
 
 A tag that was never published can be deleted and redone; a published release
 is not changed afterwards (fixes go in the next patch release).
