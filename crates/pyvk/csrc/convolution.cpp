@@ -83,6 +83,65 @@ at::Tensor pad_spatial(const at::Tensor& x, const std::vector<std::pair<int64_t,
   return any ? at::constant_pad_nd(x, p, 0) : x;
 }
 
+// shaders/im2col.slang's Params.
+struct Im2colParams {
+  uint64_t x, out;
+  uint32_t planes, ngroups, N, H, W, OH, OW, KH, KW, sh, sw, dh, dw;
+  int32_t ph, pw;
+  uint32_t rs, xsn, xsc, xsh, xsw;
+};
+static_assert(sizeof(Im2colParams) == 96, "must match shaders/im2col.slang");
+
+// The rows conv_forward's products read, rows[r rs + n L + l] for
+// r = (c KH + kh) KW + kw and l the output position, of a 2-D convolution's
+// unpadded input x [N, C, H, W] (pad[d] = (lo, hi)), by shaders/im2col.slang
+// (M90); false where it does not apply (not 2-D, an element size without a
+// kernel, offsets past 32 bits): the caller copies a view of the padded
+// input instead.
+bool im2col_rows(const at::Tensor& x, const at::Tensor& rows, int64_t rs, const std::vector<int64_t>& k,
+                 at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                 at::IntArrayRef dilation, const std::vector<int64_t>& out) {
+  const char* label = x.itemsize() == 2 ? "b2" : x.itemsize() == 4 ? "b4" : x.itemsize() == 8 ? "b8" : nullptr;
+  if (x.dim() != 4 || label == nullptr || x.scalar_type() != rows.scalar_type() || rows.numel() >= kKernelOffsets) {
+    return false;
+  }
+  int64_t span = 0;
+  for (int64_t d = 0; d < 4; ++d) {
+    if (x.stride(d) < 0) return false;
+    span += (x.size(d) - 1) * x.stride(d);
+  }
+  int64_t N = x.size(0), C = x.size(1), planes = C * k[0] * k[1] * N;
+  if (span >= kKernelOffsets || planes >= kKernelOffsets) {
+    return false;
+  }
+  Im2colParams p{};
+  p.x = gpu_address(x);
+  p.out = gpu_address_out(rows);
+  p.planes = static_cast<uint32_t>(planes);
+  int64_t L = out[0] * out[1], per_group = L <= 128 ? 256 / L : 1;  // (im2col.slang's P)
+  p.ngroups = static_cast<uint32_t>(std::min<int64_t>((planes + per_group - 1) / per_group, kMaxGroups));
+  p.N = static_cast<uint32_t>(N);
+  p.H = static_cast<uint32_t>(x.size(2));
+  p.W = static_cast<uint32_t>(x.size(3));
+  p.OH = static_cast<uint32_t>(out[0]);
+  p.OW = static_cast<uint32_t>(out[1]);
+  p.KH = static_cast<uint32_t>(k[0]);
+  p.KW = static_cast<uint32_t>(k[1]);
+  p.sh = static_cast<uint32_t>(stride[0]);
+  p.sw = static_cast<uint32_t>(stride[1]);
+  p.dh = static_cast<uint32_t>(dilation[0]);
+  p.dw = static_cast<uint32_t>(dilation[1]);
+  p.ph = static_cast<int32_t>(pad[0].first);
+  p.pw = static_cast<int32_t>(pad[1].first);
+  p.rs = static_cast<uint32_t>(rs);
+  p.xsn = static_cast<uint32_t>(x.stride(0));
+  p.xsc = static_cast<uint32_t>(x.stride(1));
+  p.xsh = static_cast<uint32_t>(x.stride(2));
+  p.xsw = static_cast<uint32_t>(x.stride(3));
+  dispatch(std::string("im2col_") + label, {}, p, p.ngroups);
+  return true;
+}
+
 // shaders/conv4s.slang's Params.
 struct Conv4sParams {
   uint64_t x, w, y, bias;
@@ -468,7 +527,6 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     }
     return y;
   }
-  at::Tensor xp = pad_spatial(x, pad);
   int64_t Cg = C / groups, Cog = Co / groups;
   if (N == 1) {
     // out[n, g] = W_g [Cog, Cg*K] @ cols[n, g] [Cg*K, L]: the columns are
@@ -481,17 +539,20 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     // (16-bit: to a multiple of 8, 16 bytes, which gemmcm.slang stages in
     // pieces)
     int64_t L4 = half ? (L + 7) / 8 * 8 : (L + 3) / 4 * 4;
-    std::vector<int64_t> sizes = {N, C}, strides = {xp.stride(0), xp.stride(1)};
-    for (int64_t d = 0; d < s; ++d) {
-      sizes.push_back(k[d]);
-      strides.push_back(xp.stride(2 + d) * dilation[d]);
-    }
-    for (int64_t d = 0; d < s; ++d) {
-      sizes.push_back(out[d]);
-      strides.push_back(xp.stride(2 + d) * stride[d]);
-    }
     at::Tensor rows = at::empty({N, C * Kp, L4}, x.options());
-    rows.narrow(2, 0, L).view(sizes).copy_(xp.as_strided(sizes, strides, xp.storage_offset()));
+    if (!im2col_rows(x, rows, L4, k, stride, pad, dilation, out)) {
+      at::Tensor xp = pad_spatial(x, pad);
+      std::vector<int64_t> sizes = {N, C}, strides = {xp.stride(0), xp.stride(1)};
+      for (int64_t d = 0; d < s; ++d) {
+        sizes.push_back(k[d]);
+        strides.push_back(xp.stride(2 + d) * dilation[d]);
+      }
+      for (int64_t d = 0; d < s; ++d) {
+        sizes.push_back(out[d]);
+        strides.push_back(xp.stride(2 + d) * stride[d]);
+      }
+      rows.narrow(2, 0, L).view(sizes).copy_(xp.as_strided(sizes, strides, xp.storage_offset()));
+    }
     int64_t batch = groups == 1 ? N : groups;
     at::Tensor wg = w.reshape({groups, Cog, Cg * Kp}).expand({batch, Cog, Cg * Kp});
     at::Tensor cg = rows.view({batch, Cg * Kp, L4}).narrow(2, 0, L);
@@ -515,19 +576,22 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
   // transposing copy: ResNet-18's 64-channel 56 x 56 layer at batch 32 1.5
   // times as fast in float32 and bfloat16 (M85).
   int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
-  std::vector<int64_t> sizes = {C}, strides = {xp.stride(1)};
-  for (int64_t d = 0; d < s; ++d) {
-    sizes.push_back(k[d]);
-    strides.push_back(xp.stride(2 + d) * dilation[d]);
-  }
-  sizes.push_back(N);
-  strides.push_back(xp.stride(0));
-  for (int64_t d = 0; d < s; ++d) {
-    sizes.push_back(out[d]);
-    strides.push_back(xp.stride(2 + d) * stride[d]);
-  }
   at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
-  rows.narrow(1, 0, NL).view(sizes).copy_(xp.as_strided(sizes, strides, xp.storage_offset()));
+  if (!im2col_rows(x, rows, NL8, k, stride, pad, dilation, out)) {
+    at::Tensor xp = pad_spatial(x, pad);
+    std::vector<int64_t> sizes = {C}, strides = {xp.stride(1)};
+    for (int64_t d = 0; d < s; ++d) {
+      sizes.push_back(k[d]);
+      strides.push_back(xp.stride(2 + d) * dilation[d]);
+    }
+    sizes.push_back(N);
+    strides.push_back(xp.stride(0));
+    for (int64_t d = 0; d < s; ++d) {
+      sizes.push_back(out[d]);
+      strides.push_back(xp.stride(2 + d) * stride[d]);
+    }
+    rows.narrow(1, 0, NL).view(sizes).copy_(xp.as_strided(sizes, strides, xp.storage_offset()));
+  }
   at::Tensor wg = w.reshape({groups, Cog, Cg * Kp});
   at::Tensor cg = rows.view({groups, Cg * Kp, NL8}).narrow(2, 0, NL);
   at::Tensor y = bias.has_value() && bias->defined()
