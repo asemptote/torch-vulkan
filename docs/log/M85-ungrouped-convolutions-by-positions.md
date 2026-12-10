@@ -31,8 +31,8 @@ calls `conv_forward`, so it gains too.
 
 ## Tests
 
-The convolution tests cover groups = 1 with batches, with and without
-bias, in float32, the 16-bit types, integers and float64, against the
+The existing convolution tests run batched ungrouped convolutions,
+with and without bias, in several dtypes, against the
 CPU. On the L40S the full suite passes: 2368 passed, 26 skipped.
 
 ## Measured
@@ -59,5 +59,6 @@ ResNet-18 is 13–17 % faster. Its convolutions are all ungrouped and
 large. These numbers do not include M84's split-k change, which speeds up
 the weight gradients; the two touch different products.
 
-Other GPUs were not measured. Intel's and Mali's direct kernel
-(`conv4s`), where it applies, comes before this route and is unchanged.
+Other GPUs were not measured. The direct kernel
+(`conv4s`, on devices with 16-lane subgroups) comes before this route
+where it applies, and is unchanged.
