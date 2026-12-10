@@ -899,10 +899,12 @@ at::Tensor convolution(const at::Tensor& input, const at::Tensor& weight, const 
 // grad_weight of a plain convolution: [Co, C/G, *K] = sum over N, L of
 // grad_output x columns.
 // The weight's gradient of a 1 x 1 convolution with stride 1, no padding
-// and one group, in float32 or float64: sum_n g[n] [Co, L] @ x[n]^T [L, C],
-// a batched product reading g and x in place (x transposed by its strides)
-// and a sum over the batch, in place of the transposing copies of both into
-// [Co, N L] and [N L, C] for one product (M94). Only while the per-sample
+// and one group: sum_n g[n] [Co, L] @ x[n]^T [L, C], a batched product
+// reading g and x in place (x transposed by its strides) and a sum over the
+// batch, in place of the transposing copies of both into [Co, N L] and
+// [N L, C] for one product (M94). In 16-bit, where 16-bit products run on
+// cooperative matrices, the products and their sum are in float32, rounded
+// once (coop_bmm_sum). Only while the per-sample
 // products ([N, Co, C]) are at most half the size of g and x: past that,
 // writing and summing them costs more than the copies (ResNeXt's last
 // stages). TORCH_VK_POINTWISE_GW=0: not, for comparisons. Undefined where it
@@ -916,7 +918,9 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
   }();
   at::ScalarType t = x.scalar_type();
   int64_t s = x.dim() - 2, N = x.size(0), C = x.size(1), Co = g.size(1), L = 1;
-  if (!on || groups != 1 || N < 2 || (t != at::kFloat && t != at::kDouble) || g.scalar_type() != t) {
+  bool half = t == at::kHalf || t == at::kBFloat16;
+  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t))) ||
+      g.scalar_type() != t) {
     return {};
   }
   for (int64_t d = 0; d < s; ++d) {
@@ -927,6 +931,10 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
     return {};
   }
   at::Tensor xm = x.contiguous().view({N, C, L}), gm = g.contiguous().view({N, Co, L});
+  if (half) {
+    at::Tensor gw = at::empty({Co, C}, x.options());
+    return coop_bmm_sum(gm, xm.transpose(1, 2), gw) ? gw.view(wsize) : at::Tensor();
+  }
   return at::bmm(gm, xm.transpose(1, 2)).sum(0).view(wsize);
 }
 

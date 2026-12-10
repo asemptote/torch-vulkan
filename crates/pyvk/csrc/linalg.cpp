@@ -743,6 +743,50 @@ bool coop_gemm(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor&
   return true;
 }
 
+}  // namespace
+
+// c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k] and b [B, k, n] on
+// cooperative matrices: gemmcm.slang's split-k pass with the batch as more
+// pieces (z = i * splits + s), each piece's float32 sums written to the
+// workspace that splitk.slang adds up in a fixed order and rounds once. So
+// the whole sum is accumulated in float32, as one product over k B would
+// be, without copying a and b into that product's layouts (the weight
+// gradients of pointwise convolutions, M94). False where it does not run.
+bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c) {
+  at::ScalarType t = c.scalar_type();
+  if ((t != at::kHalf && t != at::kBFloat16) || !use_coopmat(t) || a.scalar_type() != t || b.scalar_type() != t ||
+      a.dim() != 3 || b.dim() != 3 || c.dim() != 2) {
+    return false;
+  }
+  int64_t batch = a.size(0), m = a.size(1), k = a.size(2), n = b.size(2);
+  if (batch == 0 || m == 1 || n == 1 || k == 0 || b.size(0) != batch || b.size(1) != k || c.size(0) != m ||
+      c.size(1) != n) {
+    return false;
+  }
+  for (const at::Tensor* x : {&a, &b, &c}) {
+    if (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31)) {
+      return false;
+    }
+  }
+  CoopPlan plan = coop_plan(m, n, k, batch);
+  const CoopTile& tile = *plan.tile;
+  int64_t gx = ceil_div(n, tile.bn), gy = ceil_div(m, tile.bm);
+  int64_t kc = ceil_div(k, 256) * 256, splits = split_pieces(plan.splits, k, kc);
+  if (gx > kMaxGroups || gy > kMaxGroups) {
+    return false;
+  }
+  at::Tensor c3 = c.unsqueeze(0);  // [1, m, n]
+  GemmParams p = gemm_params(a, b, c3.expand({batch, m, n}), nullptr, 1.0, 0.0);
+  p.alpha = pack_param(1.0, at::kFloat);
+  p.beta = pack_param(0.0, at::kFloat);
+  std::string kernel = std::string(t == at::kHalf ? "gemmcm_f16_" : "gemmcm_bf16_") + tile.label;
+  int64_t group = gemm_group() >= 0 ? gemm_group() : 0;
+  std::vector<uint32_t> spec = {0u, coop_mode(a), coop_mode(b), 0u, static_cast<uint32_t>(group), 0u};
+  return split_k_gemm(kernel, spec, 3, p, gx, gy, batch * splits, kc, c3, nullptr, 1.0, 0.0, at::kFloat);
+}
+
+namespace {
+
 // Values gemm4s.slang's layout needs copied for c = a @ b (n = c's columns):
 // operands in another layout, or with K or N not multiples of 4, are copied
 // row-major and zero-padded (the padding adds zero products).

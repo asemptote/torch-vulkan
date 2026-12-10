@@ -353,6 +353,20 @@ def test_conv_pointwise_weight_grad(dims, cin, cout, n, size):
     compare_with_cpu(lambda x, w: conv(x, w), xt, w)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("n,cin,cout,size", [(3, 16, 24, (9, 7)), (8, 24, 16, (64, 64)), (2, 13, 10, (5, 11))])
+def test_conv_pointwise_weight_grad_16bit(dtype, n, cin, cout, size):
+    # where 16-bit products run on cooperative matrices: each sample's
+    # product and the sum over the batch in float32, rounded once (M94)
+    x, g = make((n, cin) + size, dtype), make((n, cout) + size, dtype, 2)
+    w = make((cout, cin, 1, 1), dtype, 1)
+    args = ([0], [1, 1], [0, 0], [1, 1], False, [0, 0], 1, [False, True, False])
+    want = torch.ops.aten.convolution_backward(g.double(), x.double(), w.double(), *args)[1]
+    with on_gpu():
+        got = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), *args)[1]
+    check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=1e-2)
+
+
 @pytest.mark.float64
 def test_conv_pointwise_weight_grad_float64():
     x, w = make((3, 12, 8, 5), torch.float64), make((20, 12, 1, 1), torch.float64, 1)
