@@ -64,8 +64,8 @@ L40S (tiles of 2048), float32 `sort`:
 
 On the L40S tiles of 4096 were slower at every size (2^22: 0.764; 2^15:
 0.141), as on the HD 530 (2^20: 29.4 against 26.2 ms). On the AMD
-integrated GPU they were faster (2^22: 21.2 against 23.0 ms): 4096 there,
-2048 elsewhere.
+integrated GPU they were faster (2^22: 21.2 against 23.0 ms, with other
+work on the GPU): 4096 there, 2048 elsewhere.
 
 Intel HD 530 (tiles of 2048):
 
@@ -80,10 +80,19 @@ Intel HD 530 (tiles of 2048):
 | int64, 2^22, values 0..999 | 489 | 79.3 |
 | `unique` of those | 506 | 95.9 |
 
-AMD integrated GPU (Radeon Graphics; timings on this machine vary with the
-load beside them):
+AMD integrated GPU (Radeon Graphics, tiles of 4096; the better of two
+alternating runs, ms):
 
-AMD_TABLE
+| | bitonic | radix |
+|---|--:|--:|
+| float32, 2^16 | 0.63 | 0.42 |
+| float32, 2^18 | 3.00 | 1.02 |
+| float32, 2^20 | 16.6 | 3.48 |
+| float32, 2^22 | 86.7 | 14.0 |
+| 8 rows × 2^17 | 9.59 | 3.96 |
+| int64, 2^22, spread over 2^41 | 128 | 32.4 |
+| int64, 2^22, values 0..999 | 128 | 16.3 |
+| `unique` of those | 130 | 19.9 |
 
 The bitonic network stays below 65536 entries per row
 (`radix_min_length`, `TORCH_VK_RADIX_MIN`): the radix sort's 4 passes of 4
