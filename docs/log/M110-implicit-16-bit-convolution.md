@@ -88,12 +88,9 @@ models in bfloat16 at batch 32, ms:
 
 | model | training step | forward |
 |---|--:|--:|
-| resnet18 | 18.21 → 13.08 | 6.39 → 4.74 |
-| resnet50 | 38.56 → 34.02 | 13.67 → 11.90 |
-| mobilenet_v2 | 18.93 → 18.84 | 6.60 → 6.51 |
-
-(Measured before the weight's gradient was limited to stride 1; the last
-run with that change was cancelled, see the PR.)
+| resnet18 | 18.21 → 13.17 | 6.39 → 4.72 |
+| resnet50 | 38.56 → 33.90 | 13.67 → 11.84 |
+| mobilenet_v2 | 18.93 → 18.81 | 6.60 → 6.54 |
 
 (MobileNetV2's convolutions are depthwise and pointwise, which other kernels
 take.)
