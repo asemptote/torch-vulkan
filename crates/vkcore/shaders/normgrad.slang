@@ -22,9 +22,10 @@
 //                      mean into sum_g[o] and biased variance into
 //                      sum_gx[o], in two passes
 //   NORMGRAD_AFFINE:   out = x a[o] + c[o] (batch norm's output)
-//   NORMGRAD_MOMENTS_PART, NORMGRAD_MOMENTS_MERGE: NORMGRAD_MOMENTS in P
-//                      (flags) parts of the batch per slice, then the parts
-//                      combined, where there are few slices (M88)
+//   NORMGRAD_MOMENTS_PART, NORMGRAD_MOMENTS_MERGE, NORMGRAD_STATS_PART,
+//   NORMGRAD_STATS_MERGE: NORMGRAD_MOMENTS and NORMGRAD_STATS in P (parts)
+//                      parts of the batch per slice, then the parts
+//                      combined, where there are few long slices (M88)
 // The per-slice coefficients a, b, c come from the host.
 //
 // f16 and bf16: x, g and out are 16-bit tensors, read as float32 and out
@@ -64,7 +65,7 @@ struct Params
     T* gb16;       // 104 [O] (FINISH, W16: X)
     uint2 norm;    // 112 (FINISH) T's bits (float: the low word)
     uint flags;    // 120 (FINISH) HAS_W 1, W16 2
-    uint pad;      // 124
+    uint parts;    // 124 (_PART, _MERGE) P
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -128,6 +129,38 @@ T reduce_sum(T v, uint tid)
     return r;
 }
 
+// Batch norm's per-channel coefficients from slice o's sums (FINISH; see
+// the header).
+void finish(uint o, T sg, T sgx)
+{
+    uint f = p.flags;
+    T inv = p.invstd[o];
+    T nrm = scalar(p.norm);
+    T scale = inv;
+    if ((f & 1u) != 0)  // (no weight: its pointer is 0, never read)
+    {
+        T w;
+        if ((f & 2u) != 0)
+            w = T(LOAD(((X*)p.weight)[o]));
+        else
+            w = p.weight[o];
+        scale = inv * w;
+    }
+    p.a[o] = scale;
+    T dn = sgx * nrm;
+    T i2 = inv * inv;
+    p.b[o] = dn * i2;
+    p.c[o] = sg * nrm;
+    T gw = sgx * inv;
+    p.sum_g[o] = sg;
+    p.sum_gx[o] = gw;
+    if ((f & 2u) != 0)
+    {
+        p.out[o] = STORE(gw);
+        ((X*)p.gb16)[o] = STORE(sg);
+    }
+}
+
 [shader("compute")]
 [numthreads(G, 1, 1)]
 void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
@@ -162,11 +195,11 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
     }
     if (OP == NORMGRAD_MOMENTS_PART)
     {
-        // Workgroup w = o P + part (P = flags): the part's batch rows
+        // Workgroup w = o P + part (P = parts): the part's batch rows
         // [part kc, min(K, (part + 1) kc)), kc = ceil(K / P), of slice o:
         // their mean into a[w] and sum of squared deviations from it into
         // b[w], two passes as NORMGRAD_MOMENTS.
-        uint P = p.flags, kc = (p.outer + P - 1) / P;
+        uint P = p.parts, kc = (p.outer + P - 1) / P;
         for (uint w = gid.x; w < O * P; w += p.ngroups)
         {
             uint o = w / P, part = w - o * P;
@@ -198,7 +231,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         // One thread per slice: the parts' means and squared deviations
         // combined (Chan et al.), mean into sum_g and biased variance into
         // sum_gx, as NORMGRAD_MOMENTS writes them.
-        uint P = p.flags, kc = (p.outer + P - 1) / P;
+        uint P = p.parts, kc = (p.outer + P - 1) / P;
         for (uint o = gid.x * G + tid; o < O; o += p.ngroups * G)
         {
             T total = T(p.outer * L), mean = T(0);
@@ -223,6 +256,59 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         }
         return;
     }
+    if (OP == NORMGRAD_STATS_PART)
+    {
+        // NORMGRAD_STATS over part `part` of the batch rows of slice o
+        // (workgroup w = o P + part, as NORMGRAD_MOMENTS_PART): the sums into
+        // sum_g[w] and sum_gx[w].
+        uint P = p.parts, kc = (p.outer + P - 1) / P;
+        for (uint w = gid.x; w < O * P; w += p.ngroups)
+        {
+            uint o = w / P, part = w - o * P;
+            uint k0 = part * kc, k1 = min(p.outer, k0 + kc);
+            uint count = k1 > k0 ? (k1 - k0) * L : 0u, base = k0 * O * L;
+            T ctr = HAS_CENTER != 0 ? p.center[o] : T(0);
+            T sg = T(0), sgx = T(0);
+            SliceWalk sw = SliceWalk(tid, o, O, L);
+            for (uint i = tid; i < count; i += G, sw.next())
+            {
+                T gv = LOAD(p.g[base + sw.off]);
+                sg += gv;
+                sgx += gv * (LOAD(p.x[base + sw.off]) - ctr);
+            }
+            sg = reduce_sum(sg, tid);
+            sgx = reduce_sum(sgx, tid);
+            if (tid == 0)
+            {
+                p.sum_g[w] = sg;
+                p.sum_gx[w] = sgx;
+            }
+        }
+        return;
+    }
+    if (OP == NORMGRAD_STATS_MERGE)
+    {
+        // One thread per slice: the parts' sums (x and g point at
+        // NORMGRAD_STATS_PART's sum_g and sum_gx), then as NORMGRAD_STATS.
+        uint P = p.parts;
+        for (uint o = gid.x * G + tid; o < O; o += p.ngroups * G)
+        {
+            T sg = T(0), sgx = T(0);
+            for (uint part = 0; part < P; part++)
+            {
+                sg += ((T*)p.x)[o * P + part];
+                sgx += ((T*)p.g)[o * P + part];
+            }
+            if (FINISH != 0)
+                finish(o, sg, sgx);
+            else
+            {
+                p.sum_g[o] = sg;
+                p.sum_gx[o] = sgx;
+            }
+        }
+        return;
+    }
     if (OP == NORMGRAD_STATS)
     {
         uint count = p.outer * L;
@@ -240,34 +326,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             sg = reduce_sum(sg, tid);
             sgx = reduce_sum(sgx, tid);
             if (tid == 0 && FINISH != 0)
-            {
-                uint f = p.flags;
-                T inv = p.invstd[o];
-                T nrm = scalar(p.norm);
-                T scale = inv;
-                if ((f & 1u) != 0)  // (no weight: its pointer is 0, never read)
-                {
-                    T w;
-                    if ((f & 2u) != 0)
-                        w = T(LOAD(((X*)p.weight)[o]));
-                    else
-                        w = p.weight[o];
-                    scale = inv * w;
-                }
-                p.a[o] = scale;
-                T dn = sgx * nrm;
-                T i2 = inv * inv;
-                p.b[o] = dn * i2;
-                p.c[o] = sg * nrm;
-                T gw = sgx * inv;
-                p.sum_g[o] = sg;
-                p.sum_gx[o] = gw;
-                if ((f & 2u) != 0)
-                {
-                    p.out[o] = STORE(gw);
-                    ((X*)p.gb16)[o] = STORE(sg);
-                }
-            }
+                finish(o, sg, sgx);
             else if (tid == 0)
             {
                 p.sum_g[o] = sg;

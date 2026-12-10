@@ -697,31 +697,45 @@ def test_norm_kernels_walk_every_element(shape):
 
 
 @pytest.mark.parametrize("shape", [(32, 16, 48, 48), (7, 3, 100, 100), (10, 100, 70, 100), (2, 2, 300, 300)], ids=str)
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-def test_batch_norm_moments_in_parts(shape, dtype):
-    # few long channels: the batch statistics in parts of the batch, then
-    # combined (normgrad.slang NORMGRAD_MOMENTS_PART and _MERGE, M88): parts
-    # of 1 and several samples, an empty last part (10 samples in 6 parts of
-    # 2), a mean far from 0; mean, saved invstd, running stats and output
-    # against the CPU in float32
+@pytest.mark.parametrize("dtype,wdtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16),
+                                          (torch.bfloat16, torch.float32)], ids=str)
+def test_batch_norm_statistics_in_parts(shape, dtype, wdtype):
+    # few long channels: the forward's batch statistics and the backward's
+    # sums in parts of the batch, then combined (normgrad.slang _PART and
+    # _MERGE, M88): parts of 1 and several samples, an empty last part (10
+    # samples in 6 parts of 2), a mean far from 0, the backward's one-launch
+    # coefficients and (float32 weight for a bfloat16 input) its separate
+    # launches; against the CPU in float32
     x = make(shape, torch.float32, 6) * 3 + 20
+    gy = make(shape, torch.float32, 9)
     c = shape[1]
     w, b = make((c,), torch.float32, 7), make((c,), torch.float32, 8)
-    xr = x.to(dtype).float()
+    xr, gr = x.to(dtype).float(), gy.to(dtype).float()
+    wr, br = w.to(wdtype).float(), b.to(wdtype).float()
+    xc, wc, bc = (t.clone().requires_grad_() for t in (xr, wr, br))
     rm, rv = torch.zeros(c), torch.ones(c)
-    ref, rmean, rinv = torch.ops.aten.native_batch_norm(xr, w, b, rm, rv, True, 0.1, 1e-5)
-    rmv, rvv = torch.zeros(c, dtype=dtype, device="vk"), torch.ones(c, dtype=dtype, device="vk")
+    ref = F.batch_norm(xc, rm, rv, wc, bc, training=True)
+    ref.backward(gr)
+    xv = xr.to(dtype).to("vk").requires_grad_()
+    wv = wr.to(wdtype).to("vk").requires_grad_()
+    bv = br.to(wdtype).to("vk").requires_grad_()
+    rmv, rvv = torch.zeros(c, dtype=wdtype, device="vk"), torch.ones(c, dtype=wdtype, device="vk")
     with on_gpu():
-        out, mean, inv = torch.ops.aten.native_batch_norm(
-            xr.to(dtype).to("vk"), w.to(dtype).to("vk"), b.to(dtype).to("vk"), rmv, rvv, True, 0.1, 1e-5)
-    tol = dict(atol=1e-4, rtol=1e-4) if dtype == torch.float32 else dict(atol=2e-2, rtol=2e-2)
-    # (saved statistics in the input's dtype: 16-bit ones to their rounding)
-    stol = dict(atol=1e-4, rtol=1e-5) if dtype == torch.float32 else dict(atol=1e-3, rtol=1e-2)
-    torch.testing.assert_close(mean.cpu().float(), rmean, **stol)
-    torch.testing.assert_close(inv.cpu().float(), rinv, **stol)
-    torch.testing.assert_close(rmv.cpu().float(), rm, **tol)
-    torch.testing.assert_close(rvv.cpu().float(), rv, **tol)
-    torch.testing.assert_close(out.cpu().float(), ref, **tol)
+        out = F.batch_norm(xv, rmv, rvv, wv, bv, training=True)
+        out.backward(gr.to(dtype).to("vk"))
+    if dtype == torch.float32:
+        tol, gtol = dict(atol=1e-4, rtol=1e-4), dict(atol=1e-3, rtol=1e-4)
+    else:
+        tol, gtol = dict(atol=2e-2, rtol=2e-2), dict(atol=5e-2, rtol=2e-2)
+    rtol = dict(atol=1e-4, rtol=1e-4) if wdtype == torch.float32 else dict(atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(rmv.cpu().float(), rm, **rtol)
+    torch.testing.assert_close(rvv.cpu().float(), rv, **rtol)
+    torch.testing.assert_close(out.detach().cpu().float(), ref.detach(), **tol)
+    torch.testing.assert_close(xv.grad.cpu().float(), xc.grad, **tol)
+    # (sums over up to 70000 values: relative to their size)
+    for got, want in ((wv.grad, wc.grad), (bv.grad, bc.grad)):
+        scale = want.abs().max().item() + 1
+        torch.testing.assert_close(got.cpu().float() / scale, want / scale, **gtol)
 
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
