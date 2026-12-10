@@ -619,14 +619,28 @@ bool ql_tridiagonal(at::Tensor& d, at::Tensor& e, int64_t B, int64_t n, at::Tens
   p.w = gpu_address(w);
   p.state = gpu_address(state);
   p.n = static_cast<uint32_t>(n);
+  // A pass does at most kQlPassWork rotations' worth of QL iterations per
+  // matrix (one thread each), then returns for the host to call it again:
+  // about 0.75 n^2 rotations in all, so one pass below n ~ 200 and a few
+  // dozen at n ~ 1000, each dispatch a fraction of a second even on Intel's
+  // HD 530, whose driver resets the GPU after about 2 s (#118).
+  constexpr int64_t kQlPassWork = int64_t(1) << 15;
+  auto done = [&] { return state.select(1, 3).all().item<bool>(); };
   if (zt == nullptr) {
-    tridiag(op::TRIDIAG_QL, p, d.scalar_type(), static_cast<uint32_t>(B));
+    p.cap = static_cast<uint32_t>(std::max<int64_t>(n, kQlPassWork));
+    for (int64_t pass = 0;; ++pass) {
+      tridiag(op::TRIDIAG_QL, p, d.scalar_type(), static_cast<uint32_t>(B));
+      if (done() || pass > 30 * n) {
+        break;
+      }
+    }
   } else {
     // The rotations of QL passes go to a log, applied to Z^T (rows i, i + 1
-    // of Z^T, coalesced) after each pass: about 0.75 n^2 of them in all, so
-    // usually one pass; at most 2^22 entries over the batch, and at least n
-    // per matrix (one iteration's worth, so every pass makes progress).
-    int64_t cap = std::max<int64_t>(n, std::min<int64_t>(n * n, (int64_t(1) << 22) / std::max<int64_t>(B, 1)));
+    // of Z^T, coalesced) after each pass: at most kQlPassWork and 2^22
+    // entries over the batch, and at least n per matrix (one iteration's
+    // worth, so every pass makes progress).
+    int64_t cap = std::max<int64_t>(
+        n, std::min({n * n, kQlPassWork, (int64_t(1) << 22) / std::max<int64_t>(B, 1)}));
     at::Tensor logi = at::empty({B, cap}, d.options().dtype(at::kInt));
     at::Tensor logcs = at::empty({B, cap, 2}, d.options());
     *zt = at::zeros({B, n, n}, d.options().dtype(zt_type));
@@ -639,7 +653,7 @@ bool ql_tridiagonal(at::Tensor& d, at::Tensor& e, int64_t B, int64_t n, at::Tens
     for (int64_t pass = 0;; ++pass) {
       tridiag(op::TRIDIAG_QL, p, zt_type, static_cast<uint32_t>(B), 1, /*log=*/true);
       tridiag(op::TRIDIAG_ROT, p, zt_type, p.groups, static_cast<uint32_t>(B));
-      if (state.select(1, 3).all().item<bool>() || pass > 30 * n) {
+      if (done() || pass > 30 * n) {
         break;
       }
     }
