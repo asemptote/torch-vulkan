@@ -470,7 +470,7 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
   }
   at::Tensor xp = pad_spatial(x, pad);
   int64_t Cg = C / groups, Cog = Co / groups;
-  if (groups == 1 || N == 1) {
+  if (N == 1) {
     // out[n, g] = W_g [Cog, Cg*K] @ cols[n, g] [Cg*K, L]: the columns are
     // rows along the output positions (for stride 1, runs of the input),
     // padded to a multiple of 4 positions (gemm4s.slang reads B's rows in
@@ -504,13 +504,16 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     }
     return y.view(out_shape);
   }
-  // Grouped with a batch (#161): the rows layout with the batch among the
+  // With a batch (#161): the rows layout with the batch among the
   // positions, out[g] [Cog, N L] = W_g [Cog, Cg*K] @ cols[g] [Cg*K, N L],
   // and the bias as the product's beta (one rounding: so 16-bit products
   // can run on cooperative matrices); then [G, Cog, N, L] to
-  // [N, G Cog, L]. On the L40S 1.2-1.8 times as fast in float32 as
+  // [N, G Cog, L]. Grouped, on the L40S 1.2-1.8 times as fast in float32 as
   // the columns layout ([G, N L, Cg*K] @ [G, Cg*K, Cog], bias added after)
-  // it replaces (M74).
+  // it replaced (M74); ungrouped, one product of N L columns in place of N
+  // products of L (the rows layout above, per sample) and the output's
+  // transposing copy: ResNet-18's 64-channel 56 x 56 layer at batch 32 1.5
+  // times as fast in float32 and bfloat16 (M85).
   int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
   std::vector<int64_t> sizes = {C}, strides = {xp.stride(1)};
   for (int64_t d = 0; d < s; ++d) {
