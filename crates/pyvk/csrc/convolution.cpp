@@ -316,8 +316,9 @@ struct ConvcmParams {
   int32_t ph, pw;
   uint32_t kr, kc, splits;
   uint64_t ws;
+  uint32_t Cx, mo;
 };
-static_assert(sizeof(ConvcmParams) == 112, "must match shaders/convcm.slang");
+static_assert(sizeof(ConvcmParams) == 120, "must match shaders/convcm.slang");
 
 // Whether 2-D convolutions of 16-bit type t run as shaders/convcm.slang:
 // where the device multiplies that type on cooperative matrices (gemmcm.slang)
@@ -346,23 +347,30 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
                          at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
   at::ScalarType t = x.scalar_type();
   bool use_bias = bias.has_value() && bias->defined();
-  if (x.dim() != 4 || groups != 1 || !use_convcm(t) || w.scalar_type() != t ||
+  if (x.dim() != 4 || groups < 1 || !use_convcm(t) || w.scalar_type() != t ||
       (use_bias && bias->scalar_type() != t)) {
     return {};
   }
-  int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3), Co = w.size(0), KH = w.size(2),
-          KW = w.size(3);
+  // (C and Cm: a group's input and output channels; Cx and Co: x's and y's)
+  int64_t N = x.size(0), Cx = x.size(1), C = Cx / groups, H = x.size(2), W = x.size(3), Co = w.size(0),
+          Cm = Co / groups, KH = w.size(2), KW = w.size(3);
   // (k8: the weight's rows padded to a multiple of 8 for C not one, whose
   // pieces of the input then take each value's own tap)
   int64_t L = out[0] * out[1], n = N * L, k = KH * KW * C, k8 = ceil_div(k, 8) * 8;
   bool any_c = C % 8 != 0;
+  // (groups, M113: each group's product in its own workgroups (z); ResNeXt's
+  // 32 groups of 4 to 32 channels)
   if (KH * KW < 2 || k == 0 || x.numel() >= kKernelOffsets || N * Co * L >= kKernelOffsets ||
-      Co * k8 >= kKernelOffsets) {
+      Co * k8 >= kKernelOffsets || groups > kMaxGroups) {
     return {};
   }
   int64_t bm = 0, bn = 0, splits = 1, kc = k8;
-  const char* tile = coop_tile(Co, n, k8, bm, bn);
-  if (tile == nullptr) {
+  const char* tile = groups > 1 && Cm <= 64 ? nullptr : coop_tile(Cm, n, k8, bm, bn);
+  if (tile == nullptr && groups > 1) {
+    tile = "s";  // (the small tile: a group's few rows, or too few tiles; its groups fill the GPU)
+    bm = 64;
+    bn = 128;
+  } else if (tile == nullptr) {
     // Too few output tiles to fill the GPU (ResNet's 512 channels at 7 x 7):
     // the small tile with k split into pieces, enough for about two
     // workgroups per SM, of at least 16 blocks of k (M112). Unsplit, this
@@ -426,11 +434,13 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
   p.w = gpu_address(wc);
   p.y = gpu_address_out(y);
   p.bias = use_bias ? gpu_address(b) : 0;
-  p.m = static_cast<uint32_t>(Co);
+  p.m = static_cast<uint32_t>(Cm);
+  p.mo = static_cast<uint32_t>(Co);
   p.n = static_cast<uint32_t>(n);
   p.k = static_cast<uint32_t>(k8);
   p.kr = static_cast<uint32_t>(k);
   p.C = static_cast<uint32_t>(C);
+  p.Cx = static_cast<uint32_t>(Cx);
   p.H = static_cast<uint32_t>(H);
   p.W = static_cast<uint32_t>(W);
   p.OW = static_cast<uint32_t>(out[1]);
@@ -450,9 +460,10 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
     p.y = 0;
   }
   dispatch(std::string(t == at::kHalf ? "convcm_f16_" : "convcm_bf16_") + tile,
-           {use_bias ? 1u : 0u, last ? 0u : any_c ? 2u : 1u, y_last ? 1u : 0u, splits > 1 ? 1u : 0u}, p,
-           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)),
-           static_cast<uint32_t>(splits));
+           {use_bias ? 1u : 0u, last ? 0u : any_c ? 2u : 1u, y_last ? 1u : 0u, splits > 1 ? 1u : 0u,
+            groups > 1 ? 1u : 0u},
+           p, static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Cm, bm)),
+           static_cast<uint32_t>(groups > 1 ? groups : splits));
   if (splits > 1) {
     // (the pieces added up in a fixed order, the bias added, rounded once)
     at::Tensor bias3 = use_bias ? b.view({1, Co, 1}).expand({N, Co, L}) : at::Tensor();
@@ -466,8 +477,9 @@ struct ConvcmwParams {
   uint64_t x, g, ws;
   uint32_t m, n, k, kc, C, H, W, OW, L, KW, sh, sw, dh, dw;
   int32_t ph, pw;
+  uint32_t Cx, mo, G, pad_;
 };
-static_assert(sizeof(ConvcmwParams) == 88, "must match shaders/convcmw.slang");
+static_assert(sizeof(ConvcmwParams) == 104, "must match shaders/convcmw.slang");
 
 // The weight's gradient of an ungrouped 2-D float16 or bfloat16 convolution
 // with more than one tap, where use_convcm, as an implicit product on
@@ -486,11 +498,13 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   at::ScalarType t = x.scalar_type();
   static const bool f16 = vkt_kernel_subgroup_size("convcmw_f16_l") == 32;
   static const bool bf16 = vkt_kernel_subgroup_size("convcmw_bf16_l") == 32;
-  if (x.dim() != 4 || groups != 1 || !use_convcm(t) || !(t == at::kHalf ? f16 : bf16) || g.scalar_type() != t) {
+  if (x.dim() != 4 || groups < 1 || groups > kMaxGroups || !use_convcm(t) || !(t == at::kHalf ? f16 : bf16) ||
+      g.scalar_type() != t) {
     return {};
   }
-  int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3), Co = g.size(1), KH = wsize[2],
-          KW = wsize[3], OW = g.size(3), L = g.size(2) * OW;
+  // (C and Cm: a group's channels of x and of g, M113; Cx and Co: all of them)
+  int64_t N = x.size(0), Cx = x.size(1), C = Cx / groups, H = x.size(2), W = x.size(3), Co = g.size(1),
+          Cm = Co / groups, KH = wsize[2], KW = wsize[3], OW = g.size(3), L = g.size(2) * OW;
   int64_t n = KH * KW * C, k = N * L;
   // (C not a multiple of 8, e.g. an image's 3 channels: x read channels
   // first, one value at a time, each under its own tap; M112)
@@ -499,7 +513,9 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   // large, and the implicit product was no faster on the L40S: 64 to 128
   // channels from 56 x 56 at stride 2, 0.122 ms with the rows, 0.132
   // without; ResNet's stem, 3 channels at stride 2, see M112)
-  if (KH * KW < 2 || k == 0 || (!bf && (stride[0] != 1 || stride[1] != 1)) || x.numel() >= kKernelOffsets ||
+  // (grouped, M113: the rows are a product per group; any stride)
+  if (KH * KW < 2 || k == 0 || (!bf && groups == 1 && (stride[0] != 1 || stride[1] != 1)) ||
+      x.numel() >= kKernelOffsets ||
       g.numel() >= kKernelOffsets) {
     return {};
   }
@@ -518,9 +534,10 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
     return {};
   }
   // (the small tile for 64 channels or fewer: half the large tile's rows would be empty)
-  bool small = Co <= 64;
+  bool small = Cm <= 64;
   int64_t bm = small ? 64 : 128, bn = small ? 128 : 256, bk = 32;
-  int64_t tiles = ceil_div(Co, bm) * ceil_div(n, bn), units = std::max<int64_t>(vkt_compute_units(), 32);
+  int64_t tiles = ceil_div(Cm, bm) * ceil_div(n, bn) * groups,
+          units = std::max<int64_t>(vkt_compute_units(), 32);
   // pieces of at least 16 blocks of k, enough for about 8 subgroups per SM:
   // one large tile's workgroup, two small ones' (on the L40S, 64 to 128
   // channels at stride 2 from 56 x 56 took 0.149 ms in two large tiles per
@@ -531,7 +548,7 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
                                        std::max<int64_t>(1, k / (16 * bk)));
   int64_t kc = ceil_div(ceil_div(k, splits), bk) * bk;
   splits = ceil_div(k, kc);
-  if (ceil_div(n, bn) > kMaxGroups || ceil_div(Co, bm) > kMaxGroups || splits > kMaxGroups ||
+  if (ceil_div(n, bn) > kMaxGroups || ceil_div(Cm, bm) > kMaxGroups || splits * groups > kMaxGroups ||
       splits * Co * n >= kKernelOffsets) {
     return {};
   }
@@ -540,11 +557,14 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   p.x = gpu_address(xc);
   p.g = gpu_address(gc);
   p.ws = gpu_address_out(ws);
-  p.m = static_cast<uint32_t>(Co);
+  p.m = static_cast<uint32_t>(Cm);
+  p.mo = static_cast<uint32_t>(Co);
+  p.G = static_cast<uint32_t>(groups);
   p.n = static_cast<uint32_t>(n);
   p.k = static_cast<uint32_t>(k);
   p.kc = static_cast<uint32_t>(kc);
   p.C = static_cast<uint32_t>(C);
+  p.Cx = static_cast<uint32_t>(Cx);
   p.H = static_cast<uint32_t>(H);
   p.W = static_cast<uint32_t>(W);
   p.OW = static_cast<uint32_t>(OW);
@@ -558,8 +578,8 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   p.pw = static_cast<int32_t>(pad[1].first);
   dispatch(std::string(t == at::kHalf ? "convcmw_f16_" : "convcmw_bf16_") + (small ? "s" : "l"),
            {aligned ? 1u : 0u, bf ? 1u : 0u}, p,
-           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)),
-           static_cast<uint32_t>(splits));
+           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Cm, bm)),
+           static_cast<uint32_t>(splits * groups));
   at::Tensor sum = splits > 1 ? ws.sum(0) : ws[0];  // [Co, KH KW C], float32
   at::Tensor gw = at::empty(wsize, x.options());
   gw.copy_(sum.view({Co, KH, KW, C}).permute({0, 3, 1, 2}));  // (rounded once)
