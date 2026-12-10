@@ -65,4 +65,17 @@ launches):
 | bfloat16 | 32 × 1024 × 7 × 7 | 0.058 (11) | 0.026 (2) |
 | bfloat16 | 8 × 96 × 28 × 28 | 0.049 (11) | 0.020 (2) |
 
-TRAINING_TABLE
+Each call is about twice as fast. In whole training steps the gain is
+small, because convolutions dominate them. Training steps of torchvision
+models on the L40S (forward and backward, no optimiser, 224 × 224), best
+of two alternating runs of each route (ms):
+
+| model | float32 | bfloat16 | float16 |
+|---|--:|--:|--:|
+| resnet18 b32 | 59.72 → 59.44 | 52.56 → 52.28 | 55.91 → 55.68 |
+| resnext50_32x4d b16 | 85.76 → 85.23 | 86.67 → 86.19 | 90.54 → 89.33 |
+| mobilenet_v2 b32 | 49.92 → 49.53 | 52.90 → 52.61 | 60.77 → 60.80 |
+
+That is 0.3–1.3 % off each step, with mobilenet_v2's float16 step
+unchanged within noise (its first float16 run of the new route, 69.8 ms,
+was an outlier the second did not repeat).
