@@ -6,6 +6,8 @@
 // - n a power of two: Stockham FFTs, the whole row in shared memory up to
 //   fft.slang's LOCAL_MAX, radix-r passes (shaders/fft_radix.slang, r <= 128)
 //   beyond, with twiddles exp(-2 pi i t / n) computed on the host in float64;
+// - n = 2^a 3^b 5^c 7^d up to LOCAL_MAX: mixed-radix Stockham passes in
+//   shared memory (fft.slang FFT_MIXED, M86);
 // - any other n: Bluestein's algorithm, a convolution with the chirp
 //   w_k = exp(-+ i pi k^2 / n) done with power-of-two FFTs of length >= 2n - 1.
 // r2c and c2r of even length run at half length (fft.slang FFT_R2C /
@@ -306,11 +308,55 @@ std::pair<at::Tensor, at::Tensor> bluestein_tables(int64_t n, int64_t m, at::Sca
   return entry;
 }
 
+// fft.slang's FFT_MIXED radices of n, 4 bits each from the lowest (4s, then
+// 2, 3, 5 and 7), or 0 where n has another prime factor or would take more
+// than 8 passes.
+uint32_t mixed_radices(int64_t n) {
+  uint32_t codes = 0;
+  int shift = 0;
+  for (int64_t r : {4, 2, 3, 5, 7}) {
+    while (n % r == 0 && shift < 32) {
+      codes |= static_cast<uint32_t>(r) << shift;
+      shift += 4;
+      n /= r;
+    }
+  }
+  return n == 1 ? codes : 0;
+}
+
+// Unnormalized FFT of contiguous rows x [batch, n] by fft.slang's FFT_MIXED
+// (n <= LOCAL_MAX, `radices` from mixed_radices): several rows per workgroup
+// where they fit, while that leaves at least 128 workgroups.
+at::Tensor fft_mixed(const at::Tensor& x, int64_t batch, int64_t n, uint32_t radices, bool inverse) {
+  int64_t local_max = x.scalar_type() == at::kComplexFloat ? 2048 : 1024;
+  int64_t rows = std::max<int64_t>(1, std::min<int64_t>(local_max / n, (batch + 127) / 128));
+  at::Tensor out = at::empty_like(x);
+  FftParams p{};
+  p.in = gpu_address(x);
+  p.out = gpu_address_out(out);
+  p.table = gpu_address(roots_full(n, x.scalar_type()));
+  p.n = static_cast<uint32_t>(n);
+  p.ns = radices;
+  p.batch = static_cast<uint32_t>(batch);
+  p.m = static_cast<uint32_t>(rows);
+  p.ngroups = static_cast<uint32_t>(std::min<int64_t>((batch + rows - 1) / rows, 65535));
+  dispatch(std::string("fft_") + dtype_label(x.scalar_type()), {op::FFT_MIXED, inverse ? 1u : 0u}, p, p.ngroups);
+  return out;
+}
+
 // Unnormalized FFT of contiguous rows x [batch, n].
 at::Tensor fft_rows(const at::Tensor& x, bool inverse) {
   int64_t batch = x.size(0), n = x.size(1);
   if (is_pow2(n)) {
     return fft_pow2(x, batch, n, inverse);
+  }
+  // Lengths with only the factors 2, 3, 5 and 7 that fit in shared memory:
+  // one launch of mixed-radix passes (M86), in place of Bluestein's three
+  // transforms of twice the length or more.
+  if (n <= (x.scalar_type() == at::kComplexFloat ? 2048 : 1024)) {
+    if (uint32_t radices = mixed_radices(n)) {
+      return fft_mixed(x, batch, n, radices, inverse);
+    }
   }
   int64_t m = 1;
   while (m < 2 * n - 1) {

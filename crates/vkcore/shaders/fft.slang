@@ -16,6 +16,9 @@
 //   shared buffers, so the row is read and written once instead of log2(n)
 //   times.
 //
+// PHASE 5, FFT_MIXED: rows of other lengths with only the factors 2, 3, 5
+//   and 7, up to LOCAL_MAX, in shared memory (M86).
+//
 // PHASE 3 and 4, real transforms of even length n at half length (h = n/2):
 //   a real row x read as complex z[j] = x[2j] + i x[2j + 1] has
 //   FFT Z = E + i O (E, O the FFTs of x's even and odd samples), and
@@ -43,9 +46,9 @@ struct Params
     T* out;          // 8
     T* table;        // 16
     uint n;          // 24
-    uint ns;         // 28
+    uint ns;         // 28  (FFT_MIXED: the radices)
     uint batch;      // 32
-    uint m;          // 36  input row length (PHASE 1)
+    uint m;          // 36  input row length (PHASE 1; FFT_MIXED: rows per workgroup)
     uint ngroups;    // 40
     uint _pad;       // 44
 };
@@ -86,6 +89,13 @@ T pair_twiddle(uint k, uint h)
     return k == h ? T(S(-1), S(0)) : p.table[min(k, max(h, 1u) - 1)];
 }
 
+// w^t from FFT_MIXED's full table (t < n), conjugated for INVERSE.
+T mixed_twiddle(uint t)
+{
+    T w = p.table[t];
+    return INVERSE != 0 ? cconj(w) : w;
+}
+
 [shader("compute")]
 [numthreads(256, 1, 1)]
 void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
@@ -121,6 +131,58 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             for (uint i = tid.x; i < p.n; i += 256)
                 p.out[base + i] = sbuf[cur][i];
             GroupMemoryBarrierWithGroupSync();  // sbuf is reused by the next row
+        }
+    }
+    else if (PHASE == FFT_MIXED)
+    {
+        // Rows of n = 2^a 3^b 5^c 7^d up to LOCAL_MAX (csrc/fft.cpp: n not a
+        // power of two), `m` rows per workgroup in shared memory: Stockham
+        // passes of radix r in {2, 3, 4, 5, 7}, 4 bits each in `ns` from the
+        // lowest (0 ends), each a direct r-point DFT of r inputs
+        //   v_q = x[j + q n/r] w^(q k n/(s r)),  k = j mod s (s: the product
+        //   of the radices before),
+        // written to y[(j - k) r + k + q' s] = sum_q v_q W_r^(q q').
+        // `table` holds w^t for every t < n.
+        uint n = p.n, rows = p.m;
+        for (uint row0 = gid.x * rows; row0 < p.batch; row0 += p.ngroups * rows)  // uniform per workgroup
+        {
+            uint here = min(rows, p.batch - row0);
+            uint base = row0 * n, len = here * n;
+            for (uint i = tid.x; i < len; i += 256)
+                sbuf[0][i] = p.in[base + i];
+            GroupMemoryBarrierWithGroupSync();
+            uint cur = 0, s = 1;
+            for (uint codes = p.ns; codes != 0; codes >>= 4)
+            {
+                uint r = codes & 15u, nr = n / r, tw = n / (s * r), items = here * nr;
+                for (uint t = tid.x; t < items; t += 256)
+                {
+                    uint g = t / nr, j = t - g * nr, k = j % s, off = g * n;
+                    T v[7];
+                    v[0] = sbuf[cur][off + j];
+                    for (uint q = 1; q < r; q++)
+                        v[q] = cmul(sbuf[cur][off + j + q * nr], mixed_twiddle(q * k * tw));
+                    uint dst = off + (j - k) * r + k;
+                    for (uint q = 0; q < r; q++)
+                    {
+                        T acc = v[0];
+                        uint e = 0;  // (q pp) mod r
+                        for (uint pp = 1; pp < r; pp++)
+                        {
+                            e += q;
+                            e = e >= r ? e - r : e;
+                            acc += cmul(v[pp], mixed_twiddle(e * nr));
+                        }
+                        sbuf[1 - cur][dst + q * s] = acc;
+                    }
+                }
+                cur = 1 - cur;
+                s *= r;
+                GroupMemoryBarrierWithGroupSync();
+            }
+            for (uint i = tid.x; i < len; i += 256)
+                p.out[base + i] = sbuf[cur][i];
+            GroupMemoryBarrierWithGroupSync();  // sbuf is reused by the next rows
         }
     }
     else if (PHASE == FFT_R2C)
