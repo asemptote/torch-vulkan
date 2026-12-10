@@ -25,11 +25,11 @@ optimiser), widening backward → this change, same build (ms):
 | model (batch) | float32 | bfloat16 | float16 |
 |---|--:|--:|--:|
 | resnet18 (32) | 59.5 → 59.5 | 52.4 → 38.3 | 55.8 → 41.8 |
-| resnext50_32x4d (16) | 76.4 → 76.3 | 77.5 → 57.1 | 81.3 → 60.0 |
-| mobilenet_v2 (32) | 50.2 → 50.1 | 55.4 → 48.2 | 62.9 → 56.2 |
+| resnext50_32x4d (16) | 76.4 → 76.4 | 77.4 → 56.6 | 81.3 → 60.7 |
+| mobilenet_v2 (32) | 50.1 → 50.0 | 55.1 → 48.5 | 62.9 → 57.1 |
 
 A bfloat16 training step of ResNet-18 is now 0.64 of float32's time, where
-it was 0.88; ResNeXt-50's 0.75, where it was slower than float32.
+it was 0.88; ResNeXt-50's 0.74, where it was slower than float32.
 
 ## Tests
 
