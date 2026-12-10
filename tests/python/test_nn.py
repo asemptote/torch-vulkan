@@ -534,6 +534,47 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("n, c, co, groups, hw, stride, bias, layout", [
+    (2, 256, 256, 32, (14, 14), 1, False, "contiguous"),   # ResNeXt's groups of 8
+    (2, 512, 512, 32, (7, 7), 1, True, "channels_last"),   # groups of 16
+    (2, 128, 128, 32, (15, 13), 1, True, "contiguous"),    # groups of 4: each value its own tap
+    (2, 256, 256, 8, (16, 16), 2, False, "channels_last"),  # groups of 32, stride 2
+    (3, 96, 48, 3, (12, 18), 1, True, "contiguous"),       # 16 outputs from 32 inputs a group
+    (2, 64, 256, 2, (20, 20), 1, False, "contiguous"),     # 128 outputs a group: the tiles' own choice
+    (2, 24, 24, 4, (9, 11), 1, True, "channels_last"),     # groups of 6, channels last
+])
+def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, layout):
+    # Grouped 3 x 3 convolutions on cooperative matrices (M113): each group's
+    # product in its own workgroups, reading its channels of x in place.
+    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
+        pytest.skip("no cooperative matrices of this dtype")
+    g = torch.Generator().manual_seed(13)
+    x = torch.randn(n, c, *hw, generator=g).to(dtype)
+    w = (torch.randn(co, c // groups, 3, 3, generator=g) / (c // groups * 9) ** 0.5).to(dtype)
+    b = torch.randn(co, generator=g).to(dtype) if bias else None
+    xv, wv, bv = x.to("vk"), w.to("vk"), None if b is None else b.to("vk")
+    if layout == "channels_last":
+        xv = xv.to(memory_format=torch.channels_last)
+    f = lambda: F.conv2d(xv, wv, bv, stride, 1, 1, groups)
+    f()
+    tv.synchronize()
+    result, count = launches(f)
+    # (as test_conv_implicit_16bit's: one product, the weight's copy or two
+    # and the input's where it is not read in place)
+    cg, ow = c // groups, result.shape[-1]
+    copy = (layout == "channels_last" and cg % 8 != 0) or (layout == "contiguous" and cg % 8 == 0 and ow < 16)
+    assert count <= 1 + (2 if cg % 8 else 1) + copy, count
+    if layout != "contiguous":
+        assert result.is_contiguous(memory_format=torch.channels_last)
+    db = None if b is None else b.double()
+    want = F.conv2d(x.double(), w.double(), db, stride, 1, 1, groups)
+    mag = F.conv2d(x.double().abs(), w.double().abs(), None if db is None else db.abs(), stride, 1, 1, groups)
+    assert result.shape == want.shape and result.dtype == dtype
+    err = ((result.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
+    assert err <= 0.5, float(err)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("n, c, co, hw, k, stride, pad, dil, layout", [
     (2, 16, 32, (16, 16), (3, 3), 1, 1, 1, "contiguous"),
     (3, 64, 64, (8, 8), (3, 3), 1, 1, 1, "contiguous"),

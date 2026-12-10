@@ -63,6 +63,8 @@ struct Params
     uint kc;    // 96  k per piece (SPLIT; a multiple of BK)
     uint splits; // 100 Z (SPLIT)
     float* ws;  // 104 [N, Z, Co, OH OW] (SPLIT)
+    uint Cx;    // 112 x's channels (C GROUPS)
+    uint mo;    // 116 y's channels (Co GROUPS)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -80,6 +82,10 @@ struct Params
 // what PyTorch makes of a channels-last input's result).
 [vk::constant_id(2)] const int YL = 0;
 [vk::constant_id(3)] const int SPLIT = 0;
+// GROUPS (M113): workgroup z takes group z, whose m = Co / groups output
+// channels are its rows of the weight and of y, and whose C = Cx / groups
+// input channels start at channel z C of x.
+[vk::constant_id(4)] const int GROUPS = 0;
 
 // gemmcm.slang's tiles
 #define LANES 32
@@ -115,10 +121,10 @@ groupshared uint4 Bs[BN * RK];  // [n][k]
 groupshared float Cs[WG / LANES * 256];
 
 // The 8 weights of row gm from gk (a multiple of 8), zeros past the edges.
-uint4 load_a(uint gm, uint gk)
+uint4 load_a(uint gm, uint gk, uint grp)
 {
     if (gm < p.m && gk < p.k)
-        return loadAligned<16>((uint4*)(p.w + (int(gm) * int(p.k) + int(gk))));
+        return loadAligned<16>((uint4*)(p.w + (int(grp * p.m + gm) * int(p.k) + int(gk))));
     return uint4(0u);
 }
 
@@ -159,7 +165,7 @@ uint4 load_b(int base, int ih0, int iw0, uint gk)
     if (ih < 0 || ih >= int(p.H) || iw < 0 || iw >= int(p.W))
         return uint4(0u);
     if (CF == 0)
-        return loadAligned<16>((uint4*)(p.x + (base + (ih * int(p.W) + iw) * int(p.C) + int(c))));
+        return loadAligned<16>((uint4*)(p.x + (base + (ih * int(p.W) + iw) * int(p.Cx) + int(c))));
     int plane = int(p.H * p.W), at = base + int(c) * plane + ih * int(p.W) + iw;
     uint h[8];
     [ForceUnroll]
@@ -176,6 +182,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     uint row0 = gid.y * BM, col0 = gid.x * BN;
     uint wr = (sg / SG_COLS) * WM * 16, wc = (sg % SG_COLS) * WN * 16;  // the subgroup's block of the tile
     uint klo = SPLIT != 0 ? gid.z * p.kc : 0u, khi = SPLIT != 0 ? min(klo + p.kc, p.k) : p.k;
+    uint grp = GROUPS != 0 ? gid.z : 0u;
 
     // Each thread's pieces: of A, row ao and k offset aii; of B, the output
     // position bo (its sample's base and window corner, found once) and k
@@ -199,7 +206,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         if (j < p.n)
         {
             uint nj = j / p.L, l = j - nj * p.L, oh = l / p.OW, ow = l - oh * p.OW;
-            bbase[s] = int(nj * p.H * p.W * p.C);
+            bbase[s] = int(nj * p.H * p.W * p.Cx + grp * p.C * (CF == 0 ? 1u : p.H * p.W));
             bih[s] = int(oh * p.sh) - p.ph;
             biw[s] = int(ow * p.sw) - p.pw;
         }
@@ -223,7 +230,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     // and only pieces that start before k)
     [ForceUnroll]
     for (uint s = 0; s < PA; s++)
-        ra[s] = load_a(row0 + ao[s], klo + aii[s]);
+        ra[s] = load_a(row0 + ao[s], klo + aii[s], grp);
     [ForceUnroll]
     for (uint s = 0; s < PB; s++)
         rb[s] = load_b(bbase[s], bih[s], biw[s], klo + bii[s]);
@@ -243,7 +250,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             // the next block's pieces, in flight during the products
             [ForceUnroll]
             for (uint s = 0; s < PA; s++)
-                ra[s] = load_a(row0 + ao[s], k1 + aii[s]);
+                ra[s] = load_a(row0 + ao[s], k1 + aii[s], grp);
             [ForceUnroll]
             for (uint s = 0; s < PB; s++)
                 rb[s] = load_b(bbase[s], bih[s], biw[s], k1 + bii[s]);
@@ -288,10 +295,11 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 else if (gm < p.m && gn < p.n)
                 {
                     float v = Cs[sg * 256 + e];
+                    uint co = grp * p.m + gm;
                     if (USE_BIAS != 0)
-                        v += to_f(p.bias[gm]);
+                        v += to_f(p.bias[co]);
                     uint nj = gn / p.L, l = gn - nj * p.L;
-                    p.y[int(YL != 0 ? (nj * p.L + l) * p.m + gm : (nj * p.m + gm) * p.L + l)] = from_f(v);
+                    p.y[int(YL != 0 ? (nj * p.L + l) * p.mo + co : (nj * p.mo + co) * p.L + l)] = from_f(v);
                 }
             }
             GroupMemoryBarrierWithWaveSync();
