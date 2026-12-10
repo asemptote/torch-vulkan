@@ -36,10 +36,21 @@ old widening path.
 | float16 | 32 × 32000 | 1 | 0.502 → 0.317 | 0.738 → 0.555 |
 | float16 | 4096 × 4096 | 1 | 3.05 → 0.90 | 2.85 → 0.66 |
 
+On the L40S, the same comparison:
+
+| dtype | shape | dim | argmax, ms | max, ms |
+|---|---|--:|--:|--:|
+| bfloat16 | 1 × 151936 | 1 | 0.019 → 0.014 | 0.022 → 0.016 |
+| bfloat16 | 32 × 32000 | 1 | 0.028 → 0.015 | 0.030 → 0.017 |
+| bfloat16 | 4096 × 4096 | 0 | 0.309 → 0.143 | 0.312 → 0.147 |
+| bfloat16 | 4096 × 4096 | 1 | 0.078 → 0.034 | 0.081 → 0.036 |
+| float16 | 4096 × 4096 | 0 | 0.305 → 0.142 | 0.307 → 0.145 |
+| float16 | 4096 × 4096 | 1 | 0.086 → 0.040 | 0.089 → 0.042 |
+
 `max(dim)` still takes three launches, not one: `store` copies the
 reduction's values and indices into the caller's outputs. Writing them in
 place is a separate change.
 
 Not changed here, and worth a look: reducing a 4096 × 4096 tensor over its
-first dimension takes about 30 ms on this GPU in either precision, against
-about 1 ms over its last.
+first dimension takes about 30 ms on the AMD GPU in either precision,
+against about 1 ms over its last (on the L40S, 0.14 against 0.04 ms).
