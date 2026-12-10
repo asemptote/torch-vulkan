@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import torch_vulkan as tv
-from _util import ALL, COMPLEX, FLOATS, HAS_FLOAT64, NUMERIC, WIDE, check, make, make_complex, on_gpu
+from _util import ALL, COMPLEX, FLOATS, HAS_FLOAT64, NUMERIC, WIDE, check, last_line, make, make_complex, on_gpu
 
 
 def mm_tol(dtype, k):
@@ -229,7 +229,7 @@ def test_subgroup_gemm_kernel(env):
     out = subprocess.run([sys.executable, "-c", SUBGROUP_GEMM_SCRIPT], env=dict(os.environ, **env), capture_output=True,
                          text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    assert float(out.stdout.strip().splitlines()[-1]) < 1.0  # (errors in units of 1e-5 / 1e-13 of the largest entry)
+    assert float(last_line(out.stdout)) < 1.0  # (errors in units of 1e-5 / 1e-13 of the largest entry)
 
 
 def test_float4_subgroup_coverage():
@@ -260,7 +260,7 @@ def test_float4_gemm_kernel(env):
     out = subprocess.run([sys.executable, "-c", GEMM4_SCRIPT], env=dict(os.environ, **env), capture_output=True,
                          text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    assert float(out.stdout.strip().splitlines()[-1]) < 1e-5
+    assert float(last_line(out.stdout)) < 1e-5
 
 
 GEMM4S_16BIT_SCRIPT = r"""
@@ -305,7 +305,7 @@ def test_float4_gemm_16bit():
     out = subprocess.run([sys.executable, "-c", GEMM4S_16BIT_SCRIPT], env=dict(os.environ, TORCH_VK_GEMM="float4"),
                          capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    last = out.stdout.strip().splitlines()[-1]
+    last = last_line(out.stdout)
     if last == "skip":
         pytest.skip("no 16-lane subgroups with shuffles")
     assert float(last) <= 1.0
@@ -433,7 +433,7 @@ def test_split_k_gemm(env):
     out = subprocess.run([sys.executable, "-c", SPLIT_K_SCRIPT], env=dict(os.environ, **env), capture_output=True,
                          text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    assert float(out.stdout.strip().splitlines()[-1]) <= 1.0  # (errors in units of the tolerance)
+    assert float(last_line(out.stdout)) <= 1.0  # (errors in units of the tolerance)
 
 
 def test_coopmat_coverage():
@@ -500,7 +500,7 @@ def float32_precision_run(precision, env=None, bound=None):
     out = subprocess.run([sys.executable, "-c", PRECISION_SCRIPT, precision, repr(bound)],
                          env=dict(os.environ, **(env or {})), capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
-    return float(out.stdout.strip().splitlines()[-1])
+    return float(last_line(out.stdout))
 
 
 @pytest.mark.parametrize("precision", ["high", "medium"])

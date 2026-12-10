@@ -66,3 +66,10 @@ def make_complex(shape, dtype, seed=0):
 def check(vk_result, cpu_result, **tol):
     assert vk_result.device.type == "vk", vk_result.device
     torch.testing.assert_close(vk_result.cpu(), cpu_result, **tol)
+
+
+def last_line(stdout):
+    """The last line a test's subprocess printed, past Termux's OpenBLAS
+    messages ("BLAS : Bad memory unallocation!", at exit, #165)."""
+    lines = [s for s in stdout.strip().splitlines() if not s.startswith("BLAS : ")]
+    return lines[-1] if lines else ""
