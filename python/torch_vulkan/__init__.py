@@ -93,7 +93,12 @@ from . import _nofloat64  # noqa: E402
 # input), for GPUs without float64.
 _python_kernels += _nofloat64.register()
 
+from ._graphs import VkGraph, graph, is_current_stream_capturing  # noqa: E402
+
 __all__ = [
+    "VkGraph",
+    "graph",
+    "is_current_stream_capturing",
     "device_count",
     "device_name",
     "cpu_fallback_enabled",
@@ -280,6 +285,10 @@ def _device_module():
     mod.set_rng_state_all = lambda states: set_rng_state(states[0])
     # (torch.autocast("vk"): CUDA's policy, csrc/autocast.cpp; float16 by default)
     mod.get_amp_supported_dtype = lambda: [torch.float16, torch.bfloat16, torch.float32]
+    # (graph capture, as torch.cuda's: docs/log/M66)
+    mod.VkGraph = VkGraph
+    mod.graph = graph
+    mod.is_current_stream_capturing = is_current_stream_capturing
     mod._lazy_init = lambda: None
     return mod
 
