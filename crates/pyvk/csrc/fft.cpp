@@ -6,9 +6,9 @@
 // - n a power of two: Stockham FFTs, the whole row in shared memory up to
 //   fft.slang's LOCAL_MAX, radix-r passes (shaders/fft_radix.slang, r <= 128)
 //   beyond, with twiddles exp(-2 pi i t / n) computed on the host in float64;
-// - n = 2^a 3^b 5^c 7^d up to LOCAL_MAX: mixed-radix Stockham passes in
-//   shared memory (fft.slang FFT_MIXED, M86); longer such n as two shorter
-//   transforms (the four-step FFT, M87);
+// - n = 2^a 3^b 5^c 7^d 11^e 13^f up to LOCAL_MAX: mixed-radix Stockham
+//   passes in shared memory (fft.slang FFT_MIXED, M86, M140); longer such n
+//   as two shorter transforms (the four-step FFT, M87);
 // - any other n: Bluestein's algorithm, a convolution with the chirp
 //   w_k = exp(-+ i pi k^2 / n) done with power-of-two FFTs of length >= 2n - 1.
 // r2c and c2r of even length run at half length (fft.slang FFT_R2C /
@@ -310,12 +310,12 @@ std::pair<at::Tensor, at::Tensor> bluestein_tables(int64_t n, int64_t m, at::Sca
 }
 
 // fft.slang's FFT_MIXED radices of n, 4 bits each from the lowest (4s, then
-// 2, 3, 5 and 7), or 0 where n has another prime factor or would take more
+// 2, 3, 5, 7, 11 and 13), or 0 where n has another prime factor or would take more
 // than 8 passes.
 uint32_t mixed_radices(int64_t n) {
   uint32_t codes = 0;
   int shift = 0;
-  for (int64_t r : {4, 2, 3, 5, 7}) {
+  for (int64_t r : {4, 2, 3, 5, 7, 11, 13}) {
     while (n % r == 0 && shift < 32) {
       codes |= static_cast<uint32_t>(r) << shift;
       shift += 4;
@@ -345,9 +345,9 @@ at::Tensor fft_mixed(const at::Tensor& x, int64_t batch, int64_t n, uint32_t rad
   return out;
 }
 
-// Whether n has no prime factor above 7.
+// Whether n has no prime factor above 13.
 bool smooth(int64_t n) {
-  for (int64_t r : {2, 3, 5, 7}) {
+  for (int64_t r : {2, 3, 5, 7, 11, 13}) {
     while (n % r == 0) {
       n /= r;
     }
@@ -411,7 +411,7 @@ at::Tensor fft_rows(const at::Tensor& x, bool inverse) {
   if (is_pow2(n)) {
     return fft_pow2(x, batch, n, inverse);
   }
-  // Lengths with only the factors 2, 3, 5 and 7 that fit in shared memory:
+  // Lengths with only the factors 2, 3, 5, 7, 11 and 13 that fit in shared memory:
   // one launch of mixed-radix passes (M86), in place of Bluestein's three
   // transforms of twice the length or more; longer ones as two shorter
   // transforms (fft_four_step, M87).
