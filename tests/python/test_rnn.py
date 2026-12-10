@@ -1,0 +1,190 @@
+"""LSTM and GRU layers, and the fused cells they call at every time step
+(_thnn_fused_lstm_cell, _thnn_fused_gru_cell and their backwards:
+shaders/rnncell.slang, csrc/rnn.cpp), against the CPU and against the
+element-wise composite the cells replace."""
+
+import pytest
+import torch
+
+import torch_vulkan as tv
+from _util import on_gpu
+
+HAS16 = (tv._native.capabilities() & 12) == 12
+
+
+def gen(seed):
+    return torch.Generator().manual_seed(seed)
+
+
+def lstm_composite(ig, hg, cx, bi, bh):
+    gates = ig + hg
+    if bi is not None:
+        gates = gates + bi + bh
+    i, f, g, o = gates.chunk(4, 1)
+    i, f, g, o = i.sigmoid(), f.sigmoid(), g.tanh(), o.sigmoid()
+    cy = f * cx + i * g
+    return o * cy.tanh(), cy, torch.cat([i, f, g, o], 1)
+
+
+def lstm_backward_composite(ghy, gcy, cx, cy, ws):
+    i, f, g, o = ws.chunk(4, 1)
+    tcy = cy.tanh()
+    gcy = gcy if gcy is not None else torch.zeros_like(cy)
+    go = torch.zeros_like(o)
+    if ghy is not None:
+        gcy = gcy + ghy * o * (1 - tcy * tcy)
+        go = ghy * tcy * o * (1 - o)
+    return torch.cat([gcy * g * i * (1 - i), gcy * cx * f * (1 - f), gcy * i * (1 - g * g), go], 1), gcy * f
+
+
+def gru_composite(ig, hg, hx, bi, bh):
+    if bi is not None:
+        ig, hg = ig + bi, hg + bh
+    ir, iz, in_ = ig.chunk(3, 1)
+    hr, hz, hn = hg.chunk(3, 1)
+    r = (ir + hr).sigmoid()
+    z = (iz + hz).sigmoid()
+    n = (in_ + r * hn).tanh()
+    return n + z * (hx - n), torch.cat([r, z, n, hx, hn], 1)
+
+
+def gru_backward_composite(ghy, ws):
+    r, z, n, hx, hn = ws.chunk(5, 1)
+    gn = ghy * (1 - z) * (1 - n * n)
+    gz = ghy * (hx - n) * z * (1 - z)
+    gr = gn * hn * r * (1 - r)
+    return torch.cat([gr, gz, gn], 1), torch.cat([gr, gz, gn * r], 1), ghy * z
+
+
+def rand(shape, dtype, seed):
+    return torch.randn(shape, generator=gen(seed), dtype=torch.float64).to(dtype).to("vk")
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("B,H", [(1, 1), (5, 7), (64, 768), (3, 300)])
+def test_lstm_cell_one_launch(dtype, bias, B, H):
+    # the composite's bits, in one launch forward and one backward (plus the
+    # bias gradient's sum)
+    ig, hg = rand((B, 4 * H), dtype, 1) * 2, rand((B, 4 * H), dtype, 2) * 2
+    cx = rand((B, H), dtype, 3)
+    bi, bh = (rand((4 * H,), dtype, 4), rand((4 * H,), dtype, 5)) if bias else (None, None)
+    with on_gpu():
+        before = tv._native.dispatch_count()
+        hy, cy, ws = torch.ops.aten._thnn_fused_lstm_cell(ig, hg, cx, bi, bh)
+        assert tv._native.dispatch_count() - before == 1
+        want = lstm_composite(ig, hg, cx, bi, bh)
+        for got, w in zip((hy, cy, ws), want):
+            assert torch.equal(got.cpu(), w.cpu())
+        ghy, gcy = rand((B, H), dtype, 6), rand((B, H), dtype, 7)
+        for gh, gc in ((ghy, gcy), (ghy, None), (None, gcy)):
+            before = tv._native.dispatch_count()
+            gg, gcx, gb = torch.ops.aten._thnn_fused_lstm_cell_backward_impl(gh, gc, cx, cy, ws, bias)
+            assert tv._native.dispatch_count() - before == (2 if bias else 1)
+            wg, wcx = lstm_backward_composite(gh, gc, cx, cy, ws)
+            assert torch.equal(gg.cpu(), wg.cpu()) and torch.equal(gcx.cpu(), wcx.cpu())
+            if bias:
+                torch.testing.assert_close(gb.cpu(), wg.sum(0).cpu())
+            else:
+                assert gb.numel() == 0
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("bias", [True, False])
+@pytest.mark.parametrize("B,H", [(1, 1), (5, 7), (64, 512)])
+def test_gru_cell_one_launch(dtype, bias, B, H):
+    ig, hg = rand((B, 3 * H), dtype, 1) * 2, rand((B, 3 * H), dtype, 2) * 2
+    hx = rand((B, H), dtype, 3)
+    bi, bh = (rand((3 * H,), dtype, 4), rand((3 * H,), dtype, 5)) if bias else (None, None)
+    with on_gpu():
+        before = tv._native.dispatch_count()
+        hy, ws = torch.ops.aten._thnn_fused_gru_cell(ig, hg, hx, bi, bh)
+        assert tv._native.dispatch_count() - before == 1
+        whx, wws = gru_composite(ig, hg, hx, bi, bh)
+        assert torch.equal(hy.cpu(), whx.cpu()) and torch.equal(ws.cpu(), wws.cpu())
+        ghy = rand((B, H), dtype, 6)
+        gi, gh, ghx, gbi, gbh = torch.ops.aten._thnn_fused_gru_cell_backward(ghy, ws, bias)
+        wi, wh, whx = gru_backward_composite(ghy, ws)
+        for got, w in zip((gi, gh, ghx), (wi, wh, whx)):
+            assert torch.equal(got.cpu(), w.cpu())
+        if bias:
+            torch.testing.assert_close(gbi.cpu(), wi.sum(0).cpu())
+            torch.testing.assert_close(gbh.cpu(), wh.sum(0).cpu())
+
+
+@pytest.mark.skipif(not HAS16, reason="no 16-bit storage")
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_cells_16bit(dtype):
+    # float32 arithmetic rounded once per output: within an ulp or two of the
+    # float32 cell's rounded result
+    B, H = 33, 50
+    ig, hg = rand((B, 4 * H), dtype, 1), rand((B, 4 * H), dtype, 2)
+    cx, bi, bh = rand((B, H), dtype, 3), rand((4 * H,), dtype, 4), rand((4 * H,), dtype, 5)
+    with on_gpu():
+        got = torch.ops.aten._thnn_fused_lstm_cell(ig, hg, cx, bi, bh)
+        want = torch.ops.aten._thnn_fused_lstm_cell(ig.float(), hg.float(), cx.float(), bi.float(), bh.float())
+        for g, w in zip(got, want):
+            assert g.dtype == dtype
+            torch.testing.assert_close(g.float().cpu(), w.cpu(), rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
+        ghy, gcy = rand((B, H), dtype, 6), rand((B, H), dtype, 7)
+        gg, gcx, _ = torch.ops.aten._thnn_fused_lstm_cell_backward_impl(ghy, gcy, cx, got[1], got[2], True)
+        wg, wcx, _ = torch.ops.aten._thnn_fused_lstm_cell_backward_impl(
+            ghy.float(), gcy.float(), cx.float(), got[1].float(), got[2].float(), True)
+        torch.testing.assert_close(gg.float().cpu(), wg.cpu(), rtol=2 * torch.finfo(dtype).eps, atol=1e-5)
+        torch.testing.assert_close(gcx.float().cpu(), wcx.cpu(), rtol=2 * torch.finfo(dtype).eps, atol=1e-5)
+        ig3, hg3, hx3 = ig[:, : 3 * H], hg[:, : 3 * H], cx
+        g3 = torch.ops.aten._thnn_fused_gru_cell(ig3, hg3, hx3, bi[: 3 * H], bh[: 3 * H])
+        w3 = torch.ops.aten._thnn_fused_gru_cell(ig3.float(), hg3.float(), hx3.float(), bi[: 3 * H].float(), bh[: 3 * H].float())
+        torch.testing.assert_close(g3[0].float().cpu(), w3[0].cpu(), rtol=2 * torch.finfo(dtype).eps, atol=1e-6)
+
+
+@pytest.mark.parametrize("kind", ["LSTM", "GRU"])
+@pytest.mark.parametrize("config", [
+    dict(),
+    dict(num_layers=2, batch_first=True),
+    dict(bidirectional=True, bias=False),
+    dict(num_layers=2, proj_size=5),
+])
+def test_layers_against_cpu(kind, config):
+    # whole layers, forward and backward (float64: the CPU's results to
+    # rounding)
+    if kind == "GRU" and "proj_size" in config:
+        pytest.skip("GRU has no projections")
+    torch.manual_seed(0)
+    m = getattr(torch.nn, kind)(6, 9, **config).double()
+    mv = getattr(torch.nn, kind)(6, 9, **config).double()
+    mv.load_state_dict(m.state_dict())
+    mv = mv.to("vk")
+    shape = (4, 7, 6) if config.get("batch_first") else (7, 4, 6)
+    x = torch.randn(shape, generator=gen(1), dtype=torch.float64, requires_grad=True)
+    xv = x.detach().to("vk").requires_grad_()
+    with on_gpu():
+        out, _ = mv(xv)
+        out.square().sum().backward()
+    want, _ = m(x)
+    want.square().sum().backward()
+    torch.testing.assert_close(out.cpu(), want, rtol=1e-10, atol=1e-12)
+    torch.testing.assert_close(xv.grad.cpu(), x.grad, rtol=1e-9, atol=1e-11)
+    for (name, p), pv in zip(m.named_parameters(), mv.parameters()):
+        torch.testing.assert_close(pv.grad.cpu(), p.grad, rtol=1e-9, atol=1e-11, msg=name)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_lstm_step_launches(dtype):
+    # an LSTM layer's time steps: the input and hidden products, the cell (one
+    # launch, where the composite took a dozen) and the step's output copy
+    if dtype == torch.bfloat16 and not HAS16:
+        pytest.skip("no 16-bit storage")
+    m = torch.nn.LSTM(16, 32, batch_first=True).to("vk", dtype).eval()
+
+    def launches(steps):
+        x = torch.randn(8, steps, 16).to("vk", dtype)
+        with torch.no_grad(), on_gpu():
+            m(x)
+            tv.synchronize()
+            before = tv._native.dispatch_count()
+            m(x)
+            return tv._native.dispatch_count() - before
+
+    per_step = (launches(20) - launches(10)) / 10
+    assert per_step <= 4, per_step
