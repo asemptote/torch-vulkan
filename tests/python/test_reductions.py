@@ -11,6 +11,9 @@ import torch_vulkan as tv
 from _util import ALL, COMPLEX, FLOATS, NUMERIC, WIDE, check, make, make_complex, on_gpu
 
 
+_HALF16 = {torch.float16: 4, torch.bfloat16: 2}  # (capability bits: 4 float16, 2 int16 storage)
+
+
 def red_tol(dtype, n=1000):
     """float32 sums are compared with a tolerance that grows with the length."""
     # Both the GPU and the CPU round; their difference grows like sqrt(n).
@@ -91,6 +94,32 @@ def test_max_dim_and_argmax_with_ties(dtype):
     check(an, x.argmin(0))
     check(af, x.argmax())
 
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("shape,dim", [((300, 4096), 0), ((2, 1000, 300), 1), ((5000, 256), 0), ((40, 512), 0)])
+def test_column_argmax_per_thread_mode(dtype, shape, dim):
+    # max, min, argmax and argmin over a strided dim with many adjacent
+    # outputs: one thread per (output, chunk), adjacent threads on adjacent
+    # columns, the chunks' partials then reduced by index, so ties and NaN
+    # still resolve to the first index across chunks.
+    if dtype in _HALF16 and not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip(f"no {dtype} storage")
+    x = make(shape, torch.float32).mul(2).round()
+    if dtype.is_floating_point:
+        x.view(-1)[::173] = float("nan")
+    x = x.to(dtype)
+    v = x.to("vk")
+    with on_gpu():
+        mv, mi = v.max(dim)
+        nv, ni = v.min(dim)
+        am, an = v.argmax(dim), v.argmin(dim)
+    wmv, wmi = x.max(dim)
+    wnv, wni = x.min(dim)
+    torch.testing.assert_close(mv.cpu(), wmv, equal_nan=True, rtol=0, atol=0)
+    torch.testing.assert_close(nv.cpu(), wnv, equal_nan=True, rtol=0, atol=0)
+    assert torch.equal(mi.cpu(), wmi) and torch.equal(ni.cpu(), wni)
+    assert torch.equal(am.cpu(), x.argmax(dim)) and torch.equal(an.cpu(), x.argmin(dim))
 
 def test_nan_propagation_in_max():
     x = torch.tensor([[1.0, float("nan"), 3.0], [4.0, 5.0, 6.0]])

@@ -52,7 +52,9 @@ struct Params
 [vk::constant_id(0)] const int OP = ARGREDUCE_MAX;
 [vk::constant_id(1)] const int LEVEL0 = 1;
 // One thread per (output, chunk) instead of a workgroup: for many outputs of
-// a few elements each (a workgroup would leave most of its lanes idle).
+// a few elements each (a workgroup would leave most of its lanes idle), and
+// for strided reduced dims with adjacent outputs (e.g. argmax over a column:
+// neighbouring threads read neighbouring addresses), as in reduce.slang.
 [vk::constant_id(2)] const int PER_THREAD = 0;
 
 static const uint WG = 256;
@@ -98,10 +100,13 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     uint work = p.n_out * p.nchunks;
     if (PER_THREAD != 0)
     {
-        for (uint w = gid.x * WG + tid.x; w < work; w += p.ngroups * WG)
+        for (uint t = gid.x * WG + tid.x; t < work; t += p.ngroups * WG)
         {
-            uint o = w / p.nchunks;
-            uint c = w % p.nchunks;
+            // Adjacent threads take adjacent outputs (coalesced reads); the
+            // partials go out as [n_out, nchunks], as the next pass reads them.
+            uint o = t % p.n_out;
+            uint c = t / p.n_out;
+            uint w = o * p.nchunks + c;
             int base = offset(o, p.ond, p.osz, p.ost);
             uint end = min((c + 1) * p.chunk, p.n_red);
             T bv = T(0);
