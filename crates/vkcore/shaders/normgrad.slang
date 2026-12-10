@@ -83,6 +83,33 @@ T scalar(uint2 w)
 static const uint G = 256;
 groupshared T shared_[G];
 
+// Thread tid's walk over slice o's K L elements, i = tid, tid + G, ...,
+// i = k L + j at offset (k O + o) L + j, without a division per element:
+// the offset grows by a fixed step, and by O L - L more when j wraps.
+struct SliceWalk
+{
+    uint j, off, dj, step, wrap, L;
+    __init(uint tid, uint o, uint O, uint L)
+    {
+        uint k = tid / L;
+        j = tid - k * L;
+        off = (k * O + o) * L + j;
+        uint dk = G / L;
+        dj = G - dk * L;
+        step = dk * O * L + dj;
+        wrap = O * L - L;
+        this.L = L;
+    }
+    [mutating] void next()
+    {
+        j += dj;
+        off += step;
+        uint c = select(j >= L, 1u, 0u);
+        j -= c * L;
+        off += c * wrap;
+    }
+};
+
 T reduce_sum(T v, uint tid)
 {
     shared_[tid] = v;
@@ -110,17 +137,15 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         for (uint o = gid.x; o < O; o += p.ngroups)
         {
             T s = T(0);
-            for (uint i = tid; i < count; i += G)
-            {
-                uint k = i / L, j = i - k * L;
-                s += LOAD(p.x[(k * O + o) * L + j]);
-            }
+            SliceWalk w = SliceWalk(tid, o, O, L);
+            for (uint i = tid; i < count; i += G, w.next())
+                s += LOAD(p.x[w.off]);
             T mean = reduce_sum(s, tid) / T(count);
             T q = T(0);
-            for (uint i = tid; i < count; i += G)
+            w = SliceWalk(tid, o, O, L);
+            for (uint i = tid; i < count; i += G, w.next())
             {
-                uint k = i / L, j = i - k * L;
-                T d = LOAD(p.x[(k * O + o) * L + j]) - mean;
+                T d = LOAD(p.x[w.off]) - mean;
                 q += d * d;
             }
             T var = reduce_sum(q, tid) / T(count);
@@ -139,13 +164,12 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         {
             T ctr = HAS_CENTER != 0 ? p.center[o] : T(0);
             T sg = T(0), sgx = T(0);
-            for (uint i = tid; i < count; i += G)
+            SliceWalk w = SliceWalk(tid, o, O, L);
+            for (uint i = tid; i < count; i += G, w.next())
             {
-                uint k = i / L, j = i - k * L;
-                uint off = (k * O + o) * L + j;
-                T gv = LOAD(p.g[off]);
+                T gv = LOAD(p.g[w.off]);
                 sg += gv;
-                sgx += gv * (LOAD(p.x[off]) - ctr);
+                sgx += gv * (LOAD(p.x[w.off]) - ctr);
             }
             sg = reduce_sum(sg, tid);
             sgx = reduce_sum(sgx, tid);
@@ -187,9 +211,20 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         return;
     }
     uint total = p.outer * O * L;
-    for (uint i = gid.x * G + tid; i < total; i += p.ngroups * G)
+    uint i0 = gid.x * G + tid, stride = p.ngroups * G;
+    uint q0 = i0 / L, sq = stride / L;
+    uint j = i0 - q0 * L, o = q0 % O;
+    uint dj = stride - sq * L, dout = sq % O;
+    for (uint i = i0; i < total; i += stride)
     {
-        uint o = (i / L) % O;
+        if (i != i0)  // (o, j) for i: slice (i / L) % O, position i % L
+        {
+            j += dj;
+            uint c = select(j >= L, 1u, 0u);
+            j -= c * L;
+            o += dout + c;
+            o -= select(o >= O, O, 0u);
+        }
         if (OP == NORMGRAD_AFFINE)
         {
             p.out[i] = STORE(LOAD(p.x[i]) * p.a[o] + p.c[o]);

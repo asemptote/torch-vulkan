@@ -627,6 +627,37 @@ def test_16bit_reductions_to_float32(dtype):
         assert torch.equal(got.cpu(), r.cpu())
 
 
+@pytest.mark.parametrize("shape", [(2, 3, 1, 1), (3, 5, 7, 1), (2, 4, 16, 16), (5, 3, 17, 19), (2, 2, 300, 3),
+                                   (300, 2, 1, 1), (1, 1, 513, 1)], ids=str)
+def test_norm_kernels_walk_every_element(shape):
+    # normgrad.slang's loops step their indices without a division per
+    # element (M82): slices shorter than, equal to and longer than the
+    # 256-thread step, one sample or many, batch norm (training forward and
+    # backward) and group norm against the CPU.
+    x = make(shape, torch.float32, 1) * 2 + 1
+    gy = make(shape, torch.float32, 2)
+    c = shape[1]
+    w, b = make((c,), torch.float32, 3), make((c,), torch.float32, 4)
+    xv, gv = x.to("vk").requires_grad_(), gy.to("vk")
+    xc = x.clone().requires_grad_()
+    with on_gpu():
+        out = F.batch_norm(xv, None, None, w.to("vk"), b.to("vk"), training=True)
+        out.backward(gv)
+    ref = F.batch_norm(xc, None, None, w, b, training=True)
+    ref.backward(gy)
+    torch.testing.assert_close(out.detach().cpu(), ref.detach(), atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(xv.grad.cpu(), xc.grad, atol=1e-4, rtol=1e-4)
+    if shape[1] * shape[2] * shape[3] >= 16:  # (group norm over fewer values is ill-conditioned)
+        xv.grad = xc.grad = None
+        with on_gpu():
+            out = F.group_norm(xv, 1, w.to("vk"), b.to("vk"))
+            out.backward(gv)
+        ref = F.group_norm(xc, 1, w, b)
+        ref.backward(gy)
+        torch.testing.assert_close(out.detach().cpu(), ref.detach(), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(xv.grad.cpu(), xc.grad, atol=1e-4, rtol=1e-4)
+
+
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
     for dtype in (torch.int64, torch.uint8, torch.bool):
