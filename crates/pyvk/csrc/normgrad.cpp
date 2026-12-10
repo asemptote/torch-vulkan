@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstring>
 
 namespace vk {
 namespace {
@@ -25,8 +26,11 @@ namespace {
 struct NormGradParams {
   uint64_t x, g, center, a, b, c, out, sum_g, sum_gx;
   uint32_t outer, slices, inner, ngroups;
+  uint64_t invstd = 0, weight = 0, gb16 = 0, norm = 0;  // (batch norm's FINISH)
+  uint32_t flags = 0, pad = 0;
 };
-static_assert(sizeof(NormGradParams) == 88 && offsetof(NormGradParams, outer) == 72,
+static_assert(sizeof(NormGradParams) == 128 && offsetof(NormGradParams, outer) == 72 &&
+                  offsetof(NormGradParams, flags) == 120,
               "must match shaders/normgrad.slang");
 
 bool defined(const std::optional<at::Tensor>& t) {
@@ -80,9 +84,61 @@ std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g
   p.inner = static_cast<uint32_t>(L);
   int64_t groups = std::min<int64_t>(O, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u}, p,
+  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u, 0u}, p,
            static_cast<uint32_t>(groups));
   return {sg, sgx};
+}
+
+// T's bits, as the kernels' scalar() reads them.
+uint64_t scalar_bits(double v, at::ScalarType t) {
+  uint64_t bits = 0;
+  if (t == at::kDouble) {
+    std::memcpy(&bits, &v, sizeof v);
+  } else {
+    float f = static_cast<float>(v);
+    uint32_t b32;
+    std::memcpy(&b32, &f, sizeof f);
+    bits = b32;
+  }
+  return bits;
+}
+
+// Batch norm's training backward statistics and per-channel coefficients in
+// one launch (NORMGRAD_STATS with FINISH): what stats() and eight small
+// element-wise launches gave, with the same bits (#161). gw16 and gb16
+// defined: the 16-bit grad_weight and grad_bias, written too (W16).
+struct BnCoefficients {
+  at::Tensor scale, proj, gmean, gb, gw;
+};
+BnCoefficients bn_backward_coefficients(const at::Tensor& x, const at::Tensor& g, const at::Tensor& mean,
+                                        const at::Tensor& invstd, const at::Tensor& weight, const at::Tensor& gw16,
+                                        const at::Tensor& gb16, at::ScalarType t, int64_t K, int64_t O, int64_t L) {
+  auto opts = slice_options(x);
+  BnCoefficients r{at::empty({O}, opts), at::empty({O}, opts), at::empty({O}, opts), at::empty({O}, opts),
+                   at::empty({O}, opts)};
+  bool w16 = gw16.defined();
+  NormGradParams p{};
+  p.x = gpu_address(x);
+  p.g = gpu_address(g);
+  p.center = gpu_address(mean);
+  p.a = gpu_address_out(r.scale);
+  p.b = gpu_address_out(r.proj);
+  p.c = gpu_address_out(r.gmean);
+  p.sum_g = gpu_address_out(r.gb);
+  p.sum_gx = gpu_address_out(r.gw);
+  p.out = w16 ? gpu_address_out(gw16) : 0;
+  p.gb16 = w16 ? gpu_address_out(gb16) : 0;
+  p.invstd = gpu_address(invstd);
+  p.weight = weight.defined() ? gpu_address(weight) : 0;
+  p.norm = scalar_bits(1.0 / static_cast<double>(K * L), t);
+  p.flags = (weight.defined() ? 1u : 0u) | (w16 ? 2u : 0u);
+  p.outer = static_cast<uint32_t>(K);
+  p.slices = static_cast<uint32_t>(O);
+  p.inner = static_cast<uint32_t>(L);
+  int64_t groups = std::min<int64_t>(O, kMaxGroups);
+  p.ngroups = static_cast<uint32_t>(groups);
+  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, 1u, 1u, 1u}, p, static_cast<uint32_t>(groups));
+  return r;
 }
 
 at::Tensor apply(uint32_t op, const at::Tensor& x, const at::Tensor& g, const at::Tensor& center, const at::Tensor& a,
@@ -101,7 +157,8 @@ at::Tensor apply(uint32_t op, const at::Tensor& x, const at::Tensor& g, const at
   p.inner = static_cast<uint32_t>(L);
   int64_t groups = std::clamp<int64_t>((K * O * L + 255) / 256, 1, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x), {op, center.defined() ? 1u : 0u, train ? 1u : 0u}, p, static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x), {op, center.defined() ? 1u : 0u, train ? 1u : 0u, 0u}, p,
+           static_cast<uint32_t>(groups));
   return out;
 }
 
@@ -136,6 +193,29 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_backward(
     mean = running_mean->to(t).contiguous().view({C});
     invstd = at::rsqrt(running_var->to(t).view({C}) + eps);
   }
+  // (the parameters' dtype: float32 for a 16-bit input with float32 parameters)
+  at::ScalarType wt = input.scalar_type();
+  for (const auto* s : {&save_invstd, &save_mean, &running_var, &running_mean, &weight}) {
+    if (defined(*s)) wt = (*s)->scalar_type();
+  }
+  // Training: the statistics and every per-channel value in one launch, the
+  // weight read as it is (float32, or the 16-bit x's dtype; a strided
+  // weight takes the separate launches).
+  bool w16 = wt != t;
+  if (train && (!w16 || x.scalar_type() == wt) &&
+      (!defined(weight) || (weight->scalar_type() == wt && weight->is_contiguous()))) {
+    at::Tensor w = defined(weight) ? weight->view({C}) : at::Tensor();
+    at::Tensor gw16 = w16 ? at::empty({C}, input.options().dtype(wt)) : at::Tensor();
+    at::Tensor gb16 = w16 ? at::empty({C}, input.options().dtype(wt)) : at::Tensor();
+    BnCoefficients k = bn_backward_coefficients(x, g, mean, invstd, w, gw16, gb16, t, K, C, L);
+    at::Tensor gx;
+    if (mask[0]) {
+      gx = apply(op::NORMGRAD_APPLY_BN, x, g, mean, k.scale, k.proj, k.gmean, true, K, C, L)
+               .to(input.scalar_type())
+               .contiguous(input.suggest_memory_format());
+    }
+    return {gx, mask[1] ? (w16 ? gw16 : k.gw) : at::Tensor(), mask[2] ? (w16 ? gb16 : k.gb) : at::Tensor()};
+  }
   at::Tensor sum_g, dot_p;
   if (mask[1] || mask[2] || (mask[0] && train)) {
     std::tie(sum_g, dot_p) = stats(x, g, mean, K, C, L);
@@ -152,11 +232,6 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_backward(
     gx = apply(op::NORMGRAD_APPLY_BN, x, g, mean, scale.contiguous(), proj, gmean, train, K, C, L)
              .to(input.scalar_type())
              .contiguous(input.suggest_memory_format());  // (the input's memory format, as the CPU's)
-  }
-  // (the parameters' dtype: float32 for a 16-bit input with float32 parameters)
-  at::ScalarType wt = input.scalar_type();
-  for (const auto* s : {&save_invstd, &save_mean, &running_var, &running_mean, &weight}) {
-    if (defined(*s)) wt = (*s)->scalar_type();
   }
   if (mask[1]) gw = (dot_p * invstd).to(wt);
   if (mask[2]) gb = sum_g.to(wt);
