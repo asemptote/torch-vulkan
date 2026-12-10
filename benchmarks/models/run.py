@@ -49,8 +49,10 @@ and the CPU's float64 outputs as the reference for the error).
 
 --record FILE writes one JSON object: the run's status, the first error (the
 innermost exception: on vk with the CPU fallback off, usually the op with no
-Vulkan kernel), the runner's output row (latency), and on vk the ops that ran
-on the CPU (torch_vulkan.fallback_counts(), with TORCH_VK_CPU_FALLBACK=1).
+Vulkan kernel), the runner's output row (latency), on vk the ops that ran
+on the CPU (torch_vulkan.fallback_counts(), with TORCH_VK_CPU_FALLBACK=1),
+and for the HF LLMs the number of new tokens of each model.generate call
+("new_tokens", warm-up calls included).
 """
 
 import argparse
@@ -239,6 +241,26 @@ def install_capture(common, runner_cls, opts):
     runner_cls.check_accuracy = check_accuracy
 
 
+def count_new_tokens(runner):
+    """Records in RECORD["new_tokens"] how many tokens each of the runner's
+    model.generate calls (the HF LLMs' latency) produced, warm-up calls
+    included: a generation ends at an end-of-sequence token, so its time
+    means little without its length (#168)."""
+    import torch
+
+    generate = runner.generate
+
+    def generate_counted(model, example_inputs, collect_outputs=True):
+        out = generate(model, example_inputs, collect_outputs)
+        seq = getattr(out, "sequences", out)  # (a tensor unless return_dict_in_generate)
+        prompt = example_inputs.get("input_ids", example_inputs.get("decoder_input_ids"))
+        if isinstance(seq, torch.Tensor) and prompt is not None:
+            RECORD.setdefault("new_tokens", []).append(int(seq.shape[-1] - prompt.shape[-1]))
+        return out
+
+    runner.generate = generate_counted
+
+
 def main():
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("suite", choices=sorted(SUITES))
@@ -304,11 +326,14 @@ def main():
 
     def load_model_rec(self, *args, **kwargs):
         try:
-            return load_model(self, *args, **kwargs)
+            loaded = load_model(self, *args, **kwargs)
         except Exception as e:
             note_error(e, "load_model (the runner's first eager run)")
             RECORD["status"] = "eager_fail_to_run"
             raise
+        if getattr(self, "hf_llm", False):
+            count_new_tokens(self)
+        return loaded
 
     runner_cls.load_model = load_model_rec
     sys.argv = [os.path.join(dynamo_dir, module_name + ".py")] + rest

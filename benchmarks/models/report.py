@@ -104,6 +104,13 @@ def summarise(r):
     # (the HF LLMs' latency is model.generate's, whose length ends at an
     # end-of-sequence token: the devices can generate different lengths)
     s["generate"] = s["suite"] == "huggingface" and "/" in s["model"]
+    # (run.py records each generate call's new tokens, warm-up included: the
+    # median, and the time per token, compare runs and devices, #168)
+    for dev, rec in (("cuda", perf_cuda), ("vk", perf_vk)):
+        counts = sorted((rec or {}).get("new_tokens") or [])
+        s[f"{dev}_tokens"] = counts[len(counts) // 2] if counts else None
+        ms = s[f"{dev}_ms"]
+        s[f"{dev}_ms_per_token"] = ms / s[f"{dev}_tokens"] if ms and s[f"{dev}_tokens"] else None
     s["gpu"] = r.get("gpu") or "NVIDIA L40S"  # (the rows from before sweep.py recorded it)
     s["batch_size"] = ((perf_vk or {}).get("row") or (perf_cuda or {}).get("row") or {}).get("batch_size")
     s["cuda_error"] = short_error(next((x.get("error") or status(x) for x, ok in zip(cuda_steps, cuda_ok)
@@ -207,7 +214,15 @@ def markdown(rows, title, notes):
                 vk_ms = fmt(s["vk_ms"], ".2f")
                 if not vk_ms and s["vk_ms_fallback"]:
                     vk_ms = f"({s['vk_ms_fallback']:.2f}, fallback on)"
-                out.append(f"| {s['model']}{' (generate)' if s['generate'] else ''} | {s['batch_size'] or ''} | {runs} | {s['vk_error'] if not s['runs_on_vk'] else ''} "
+                gen = ""
+                if s["generate"]:
+                    gen = " (generate"
+                    if s["cuda_tokens"] is not None or s["vk_tokens"] is not None:
+                        gen += f": {fmt(s['cuda_tokens'], 'd') or '?'} / {fmt(s['vk_tokens'], 'd') or '?'} tokens"
+                        if s["cuda_ms_per_token"] and s["vk_ms_per_token"]:
+                            gen += f", {s['vk_ms_per_token'] / s['cuda_ms_per_token']:.2f} per token"
+                    gen += ")"
+                out.append(f"| {s['model']}{gen} | {s['batch_size'] or ''} | {runs} | {s['vk_error'] if not s['runs_on_vk'] else ''} "
                            f"| {ops} | {acc} | {err} | {fmt(s['cuda_ms'], '.2f')} | {vk_ms} | {fmt(s['ratio'], '.2f')} |")
             out.append("")
     return "\n".join(out)
@@ -216,7 +231,7 @@ def markdown(rows, title, notes):
 COLUMNS = ["suite", "model", "mode", "precision", "gpu", "batch_size", "cuda_fails", "runs_on_vk", "vk_error",
            "cpu_ops", "fallback_run", "fallback_error", "accuracy", "accuracy_with_fallback", "err_vk", "err_cuda",
            "deterministic_vk", "tol", "cuda_ms", "vk_ms", "vk_ms_fallback",
-           "ratio", "cuda_error"]
+           "ratio", "cuda_error", "cuda_tokens", "vk_tokens", "cuda_ms_per_token", "vk_ms_per_token"]
 
 
 def main():
