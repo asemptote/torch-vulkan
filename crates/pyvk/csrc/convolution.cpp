@@ -453,43 +453,33 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     }
     return y.view(out_shape);
   }
-  if (half || std::getenv("TV_POS") != nullptr) {
-    // Grouped with a batch, in 16 bits (#161): the rows layout with the
-    // batch among the positions, out[g] [Cog, N L] = W_g [Cog, Cg*K] @
-    // cols[g] [Cg*K, N L], and the bias as the product's beta, so that the
-    // sum is rounded to 16 bits once; then [G, Cog, N, L] to [N, G Cog, L].
-    // (The columns layout below adds the bias to the rounded product.)
-    int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
-    std::vector<int64_t> sizes = {C}, strides = {xp.stride(1)};
-    for (int64_t d = 0; d < s; ++d) {
-      sizes.push_back(k[d]);
-      strides.push_back(xp.stride(2 + d) * dilation[d]);
-    }
-    sizes.push_back(N);
-    strides.push_back(xp.stride(0));
-    for (int64_t d = 0; d < s; ++d) {
-      sizes.push_back(out[d]);
-      strides.push_back(xp.stride(2 + d) * stride[d]);
-    }
-    at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
-    rows.narrow(1, 0, NL).view(sizes).copy_(xp.as_strided(sizes, strides, xp.storage_offset()));
-    at::Tensor wg = w.reshape({groups, Cog, Cg * Kp});
-    at::Tensor cg = rows.view({groups, Cg * Kp, NL8}).narrow(2, 0, NL);
-    at::Tensor y = bias.has_value() && bias->defined()
-                       ? at::baddbmm(bias->view({groups, Cog, 1}).expand({groups, Cog, NL}), wg, cg)
-                       : at::bmm(wg, cg);
-    return y.view({groups, Cog, N, L}).permute({2, 0, 1, 3}).reshape(out_shape);
+  // Grouped with a batch (#161): the rows layout with the batch among the
+  // positions, out[g] [Cog, N L] = W_g [Cog, Cg*K] @ cols[g] [Cg*K, N L],
+  // and the bias as the product's beta (one rounding: so 16-bit products
+  // can run on cooperative matrices); then [G, Cog, N, L] to
+  // [N, G Cog, L]. On the L40S 1.2-1.8 times as fast in float32 as
+  // the columns layout ([G, N L, Cg*K] @ [G, Cg*K, Cog], bias added after)
+  // it replaces (M74).
+  int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
+  std::vector<int64_t> sizes = {C}, strides = {xp.stride(1)};
+  for (int64_t d = 0; d < s; ++d) {
+    sizes.push_back(k[d]);
+    strides.push_back(xp.stride(2 + d) * dilation[d]);
   }
-  at::Tensor cols = im2col_view(xp, k, stride, dilation, out);       // [N, L, C*K] (c-major, then k)
-  cols = cols.view({N, L, groups, Cg * Kp}).permute({2, 0, 1, 3});   // [G, N, L, Cg*K]
-  cols = cols.reshape({groups, N * L, Cg * Kp});
-  at::Tensor wg = w.reshape({groups, Cog, Cg * Kp}).transpose(1, 2);  // [G, Cg*K, Cog]
-  at::Tensor y = at::bmm(cols, wg);                                   // [G, N*L, Cog]
-  y = y.view({groups, N, L, Cog}).permute({1, 0, 3, 2}).reshape({N, Co, L});
-  if (bias.has_value() && bias->defined()) {
-    y = y + bias->view({1, Co, 1});
+  sizes.push_back(N);
+  strides.push_back(xp.stride(0));
+  for (int64_t d = 0; d < s; ++d) {
+    sizes.push_back(out[d]);
+    strides.push_back(xp.stride(2 + d) * stride[d]);
   }
-  return y.reshape(out_shape);
+  at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
+  rows.narrow(1, 0, NL).view(sizes).copy_(xp.as_strided(sizes, strides, xp.storage_offset()));
+  at::Tensor wg = w.reshape({groups, Cog, Cg * Kp});
+  at::Tensor cg = rows.view({groups, Cg * Kp, NL8}).narrow(2, 0, NL);
+  at::Tensor y = bias.has_value() && bias->defined()
+                     ? at::baddbmm(bias->view({groups, Cog, 1}).expand({groups, Cog, NL}), wg, cg)
+                     : at::bmm(wg, cg);
+  return y.view({groups, Cog, N, L}).permute({2, 0, 1, 3}).reshape(out_shape);
 }
 
 // Transposed convolution with a stride, by phases (sub-pixel convolution):
