@@ -121,7 +121,7 @@ for x in inputs:
 - A graph's commands always run in one submission: keep a graph well under
   a second of GPU time (Windows cancels a submission after 2 s).
 
-Design and limitations: docs/log/M70.
+Design and limitations: docs/log/M80.
 
 ## Dtypes
 

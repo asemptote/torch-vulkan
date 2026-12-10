@@ -1,4 +1,4 @@
-"""Graph capture and replay for "vk" (docs/log/M70), like CUDA graphs.
+"""Graph capture and replay for "vk" (docs/log/M80), like CUDA graphs.
 
 A fixed-shape step (an LSTM time step, a decoder's per-token step, a
 training step) runs the same kernels on the same memory every time; eagerly

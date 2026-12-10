@@ -205,7 +205,7 @@ pub struct Pool {
     /// heap full): tensors' new blocks are unmapped until a mapped block is
     /// released, rather than each first failing a mapped allocation.
     mapped_full: bool,
-    /// The graph being captured (stream.rs; docs/log/M70), if any: the
+    /// The graph being captured (stream.rs; docs/log/M80), if any: the
     /// allocations made meanwhile are pinned to it.
     capturing: Option<u64>,
     /// Pinned allocations (GPU address -> graph): a graph's replays write
@@ -257,7 +257,7 @@ impl Pool {
             // allocation of the same size, the most recently freed first, as
             // the free lists would give it in eager mode: the graph's own
             // barriers order the two uses, and its kernels then overlap as
-            // the same step's would eagerly (docs/log/M70).
+            // the same step's would eagerly (docs/log/M80).
             let rounded = round_up(size.max(1), ALIGNMENT);
             if let Some(list) = self.held.get_mut(&g) {
                 if let Some(i) = list.iter().rposition(|a| a.size == rounded) {

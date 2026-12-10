@@ -15,7 +15,7 @@
 //! A capture ([`Stream::begin_capture`]) records commands into secondary
 //! command buffers that are kept rather than submitted, as a graph that
 //! [`Stream::replay`] runs again as one command of the batch being recorded,
-//! like a CUDA graph (docs/log/M70).
+//! like a CUDA graph (docs/log/M80).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;

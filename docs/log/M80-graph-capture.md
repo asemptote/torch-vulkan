@@ -1,4 +1,4 @@
-# M70: graph capture and replay
+# M80: graph capture and replay
 
 Issue #78. A training or inference step with fixed shapes records the same
 kernels, with the same buffers, every time it runs. In eager mode each of

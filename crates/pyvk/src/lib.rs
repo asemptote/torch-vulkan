@@ -285,7 +285,7 @@ fn rt_err(e: Box<dyn std::error::Error>) -> PyErr {
     PyRuntimeError::new_err(e.to_string())
 }
 
-/// Starts capturing a graph (torch_vulkan.VkGraph; docs/log/M70): queued
+/// Starts capturing a graph (torch_vulkan.VkGraph; docs/log/M80): queued
 /// work is submitted, then commands are recorded for the graph instead of
 /// run. Returns the graph's id.
 #[pyfunction]

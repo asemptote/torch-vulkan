@@ -1,4 +1,4 @@
-"""Graph capture and replay (torch_vulkan.VkGraph; docs/log/M70)."""
+"""Graph capture and replay (torch_vulkan.VkGraph; docs/log/M80)."""
 
 import pytest
 import torch

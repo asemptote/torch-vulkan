@@ -1,5 +1,5 @@
 """torch.compile(backend="vk_graphs"): Dynamo's graphs replayed as vk graphs
-(python/torch_vulkan/_compile.py; docs/log/M70)."""
+(python/torch_vulkan/_compile.py; docs/log/M80)."""
 
 import pytest
 import torch

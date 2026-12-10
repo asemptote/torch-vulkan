@@ -1,5 +1,5 @@
 """torch.compile backend "vk_graphs": the graphs Dynamo captures run as
-replayed vk graphs (docs/log/M70), like ``mode="reduce-overhead"`` on CUDA.
+replayed vk graphs (docs/log/M80), like ``mode="reduce-overhead"`` on CUDA.
 
     model = torch.compile(model, backend="vk_graphs")
 
