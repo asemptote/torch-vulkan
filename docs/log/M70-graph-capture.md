@@ -1,4 +1,4 @@
-# M66: graph capture and replay
+# M70: graph capture and replay
 
 Issue #78. A training or inference step with fixed shapes records the same
 kernels, with the same buffers, every time it runs. In eager mode each of
@@ -28,27 +28,42 @@ answers whether a capture is under way.
 ## How it works
 
 **Recording.** `begin_capture` flushes the stream, then switches it into
-capture mode. In capture mode, command buffers come from the pool fresh
-(never from the recycled spares) and begin with `SIMULTANEOUS_USE`, so the
-same buffers can be submitted again while an earlier replay is still running.
-When a batch fills, or the capture ends, its command buffer is closed and
-kept, not submitted. Pacing (M59) is off while capturing: there are no
-timestamp queries and no isolated submissions, since none of it would mean
-anything when the buffers are replayed later.
+capture mode. In capture mode, commands go into secondary command buffers,
+allocated fresh and begun with `SIMULTANEOUS_USE`, so that one graph can be
+executed several times in one batch or while an earlier replay still runs.
+When one fills (256 commands, as a batch), or the capture ends, it is closed
+and kept, not submitted. Pacing (M59) is off while capturing: there are no
+timestamp queries and no isolated submissions. Instead the capture adds up
+its kernels' estimated GPU times, from the cost table eager runs fill, and
+notes the kernels not timed yet, so a replay can count toward the bounds.
 
-**Barriers at the edges.** Inside the graph, the stream's usual barrier
-tracking applies, so the captured step has exactly the barriers eager mode
-would have. At the edges nothing is known: the first command buffer starts
-with a full compute-and-transfer barrier, so a replay waits for whatever ran
-before it, and every captured command buffer ends with the same host barrier
-a normal batch ends with. After a capture or a replay, the stream treats the
-previous work as foreign: the next eager command gets a full barrier.
+**Barriers.** Inside the graph, the stream's usual barrier tracking applies,
+starting from a clean slate: the captured step has the barriers eager mode
+would give it if nothing came before. The capture also merges every
+command's declared accesses into one list (or gives up, if a command was
+undeclared or the list passes `MAX_UNSYNCED` ranges). When the capture ends,
+the stream's tracking state from before it is restored: nothing captured has
+run.
 
-**Replay.** All of a graph's command buffers go in one `vkQueueSubmit`,
-signalling the stream's timeline semaphore like any batch, so `synchronize`,
-`.cpu()` and the error word work unchanged after it. The submission is
-tracked like a batch but is never recycled: the graph's command buffers are
-freed only when the graph is released.
+**Replay.** A replay is one command of the batch being recorded:
+`vkCmdExecuteCommands` of the graph's secondary command buffers, placed by
+the tracker like any other command, with the merged accesses as its
+declaration. So a barrier goes before it only where the graph touches
+memory that commands since the last barrier wrote, or writes memory they
+read; after it, the graph's accesses are pending for the commands that
+follow. Replays and eager commands share batches: a loop of replays costs
+one submission per batch, not one per replay. The graph's estimated GPU
+time, commands and workgroups count toward the batch's bounds and the
+queue's back-pressure as its kernels would, so a batch of replays still
+stays under the time bound per submission (TORCH_VK_MAX_BATCH_MS).
+
+A first version submitted each replay's (primary) command buffers on their
+own, with a full barrier at the start and the host barrier at the end. On
+the L40S that made a replay of a two-kernel graph cost about 40 us against
+about 33 us for the same kernels eagerly (the eager loop put several steps
+in one submission), and lost the overlap between consecutive steps' kernels
+that the tracked barriers allow, so a two-layer LSTM step at hidden size
+1024 took 0.44 ms replayed against 0.23 ms eagerly.
 
 **Memory.** A captured kernel writes the same addresses on every replay. If
 memory the capture allocated went back to the pool when its tensor was freed,
@@ -78,9 +93,10 @@ capture starts, because creating it needs a synchronise.
   them alive and update them in place.
 - **No data-dependent shapes or host round trips** inside the capture, as
   with CUDA graphs.
-- **One submission per replay.** A graph longer than a driver's watchdog
-  (i915's 20 s) would be cancelled. Steps worth capturing are short, but
-  M59's per-submission bound does not split a replay.
+- **A graph is not split.** A batch of replays is bounded like any batch,
+  but one graph's commands always run in one submission: a graph longer
+  than a driver's watchdog (i915's 20 s, Windows' 2 s) would be cancelled.
+  Steps worth capturing are far shorter.
 - **One stream.** vk has one queue, so there is no capture on a side stream
   and no graph pools shared between graphs.
 

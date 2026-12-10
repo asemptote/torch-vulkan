@@ -1,4 +1,4 @@
-"""Graph capture and replay (torch_vulkan.VkGraph; docs/log/M66)."""
+"""Graph capture and replay (torch_vulkan.VkGraph; docs/log/M70)."""
 
 import pytest
 import torch
@@ -56,6 +56,30 @@ def test_recurrence_through_replays():
             g.replay()
             s = torch.tanh(s @ w)
         check(sv, s, rtol=1e-5, atol=1e-5)
+
+
+def test_replays_and_eager_work_interleave():
+    # Replays join the batch being recorded: eager kernels that write a
+    # graph's inputs before a replay, or read its outputs after one, are
+    # ordered against it by the stream's barriers.
+    torch.manual_seed(4)
+    a0 = torch.randn(64, 64) * 0.1
+    with on_gpu():
+        a = a0.to("vk")
+        g = tv.VkGraph()
+        with tv.graph(g):
+            b = torch.tanh(a @ a) + 1
+        got = []
+        for _ in range(20):
+            a.add_(0.01)            # eager write of the input
+            g.replay()
+            got.append(b * 2)       # eager read of the output
+        want, a = [], a0
+        for _ in range(20):
+            a = a + 0.01
+            want.append((torch.tanh(a @ a) + 1) * 2)
+        for x, y in zip(got, want):
+            check(x, y, rtol=1e-4, atol=1e-5)
 
 
 def test_graph_memory_is_not_reused():

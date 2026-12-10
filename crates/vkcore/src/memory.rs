@@ -205,7 +205,7 @@ pub struct Pool {
     /// heap full): tensors' new blocks are unmapped until a mapped block is
     /// released, rather than each first failing a mapped allocation.
     mapped_full: bool,
-    /// The graph being captured (stream.rs; docs/log/M66), if any: the
+    /// The graph being captured (stream.rs; docs/log/M70), if any: the
     /// allocations made meanwhile are pinned to it.
     capturing: Option<u64>,
     /// Pinned allocations (GPU address -> graph): a graph's replays write
@@ -252,6 +252,21 @@ impl Pool {
     /// has room. Releasing cached blocks first calls `wait_idle`, which must
     /// wait for queued GPU work: a freed allocation may still be in use by it.
     pub fn alloc(&mut self, size: u64, wait_idle: &mut dyn FnMut() -> Result<()>) -> Result<Allocation> {
+        if let Some(g) = self.capturing {
+            // While capturing, memory the capture freed is reused for a later
+            // allocation of the same size, the most recently freed first, as
+            // the free lists would give it in eager mode: the graph's own
+            // barriers order the two uses, and its kernels then overlap as
+            // the same step's would eagerly (docs/log/M70).
+            let rounded = round_up(size.max(1), ALIGNMENT);
+            if let Some(list) = self.held.get_mut(&g) {
+                if let Some(i) = list.iter().rposition(|a| a.size == rounded) {
+                    let a = list.remove(i);
+                    self.pins.insert(a.address, g);
+                    return Ok(a);
+                }
+            }
+        }
         let unmapped_ok = cfg!(target_pointer_width = "64");
         let order: &[Placement] = if all_unmapped() && unmapped_ok {
             &[Placement::Unmapped]

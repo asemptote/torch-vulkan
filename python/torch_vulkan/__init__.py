@@ -285,7 +285,7 @@ def _device_module():
     mod.set_rng_state_all = lambda states: set_rng_state(states[0])
     # (torch.autocast("vk"): CUDA's policy, csrc/autocast.cpp; float16 by default)
     mod.get_amp_supported_dtype = lambda: [torch.float16, torch.bfloat16, torch.float32]
-    # (graph capture, as torch.cuda's: docs/log/M66)
+    # (graph capture, as torch.cuda's: docs/log/M70)
     mod.VkGraph = VkGraph
     mod.graph = graph
     mod.is_current_stream_capturing = is_current_stream_capturing

@@ -1,5 +1,5 @@
 """Time per step of a small fixed-shape step, eager against a replayed
-graph (torch_vulkan.VkGraph, docs/log/M66).
+graph (torch_vulkan.VkGraph, docs/log/M70).
 
     python benchmarks/graph_replay.py [--steps 200] [--hidden 256] [--layers 2]
 

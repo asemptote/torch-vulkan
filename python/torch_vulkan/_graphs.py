@@ -1,10 +1,10 @@
-"""Graph capture and replay for "vk" (docs/log/M66), like CUDA graphs.
+"""Graph capture and replay for "vk" (docs/log/M70), like CUDA graphs.
 
 A fixed-shape step (an LSTM time step, a decoder's per-token step, a
 training step) runs the same kernels on the same memory every time; eagerly
 it pays the host's dispatch and recording cost for each kernel, every step.
-Captured once, it is replayed with one submission of the command buffers
-the capture recorded::
+Captured once, it is replayed as one command that executes the command
+buffers the capture recorded::
 
     g = torch_vulkan.VkGraph()
     static_x = torch.zeros(64, 128, device="vk")
@@ -30,8 +30,9 @@ As for CUDA graphs:
   is part of the recorded commands); a warning says so.
 - Warm up eagerly first, so that lazily created state (kernels, caches,
   autograd's buffers) exists before the capture.
-- A replay is one submission: on Intel GPUs under Linux, whose driver
-  cancels work after 20 s, keep a graph well under that.
+- A graph's commands always run in one submission: keep a graph well under
+  a second of GPU time (drivers cancel long submissions: Windows after
+  2 s, Intel's under Linux after 20 s).
 """
 
 import contextlib

@@ -265,7 +265,7 @@ impl Runtime {
         self.stream.lock().unwrap().synchronize()
     }
 
-    /// Starts capturing a graph (docs/log/M66): the commands queued from now
+    /// Starts capturing a graph (docs/log/M70): the commands queued from now
     /// until [`Self::end_capture`] are recorded, not run, and the memory
     /// allocated meanwhile is pinned to the graph. Returns its id.
     pub fn begin_capture(&self) -> Result<u64> {

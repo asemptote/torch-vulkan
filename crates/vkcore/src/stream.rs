@@ -12,9 +12,10 @@
 //! GPU already: by estimated GPU time, from kernels timed with timestamp
 //! queries, and by submissions in flight ([`crate::pacing`], docs/log/M59).
 //!
-//! A capture ([`Stream::begin_capture`]) records commands into command
-//! buffers that are kept rather than submitted, as a graph that
-//! [`Stream::replay`] submits again, like a CUDA graph (docs/log/M66).
+//! A capture ([`Stream::begin_capture`]) records commands into secondary
+//! command buffers that are kept rather than submitted, as a graph that
+//! [`Stream::replay`] runs again as one command of the batch being recorded,
+//! like a CUDA graph (docs/log/M70).
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -208,27 +209,61 @@ struct Submission {
     fence: vk::Fence,
     at: std::time::Instant,
     cost: BatchCost,
-    /// A graph's replay: its command buffers belong to the graph, not the
-    /// stream's spares.
-    graph: bool,
 }
 
-/// A captured graph's command buffers, submitted together by each replay.
+/// A captured graph: its secondary command buffers, which each replay
+/// executes, and what the stream needs to place it among other commands.
+#[derive(Default)]
 struct Graph {
     cbs: Vec<vk::CommandBuffer>,
-    /// Whether it holds transfer commands (later barriers then include the
-    /// transfer stage).
+    /// The memory its commands touch (merged), or None where one of them was
+    /// undeclared or there were too many ranges to keep: a replay is then
+    /// ordered as an undeclared command.
+    acc: Option<Vec<Access>>,
+    /// Whether it holds transfer commands.
     transfers: bool,
-    /// Timeline value of its newest replay (0: never replayed).
+    /// Whether its last command is a transfer (None: no commands).
+    last_transfer: Option<bool>,
+    /// Estimated GPU time (ns) of its kernels whose class was timed, and its
+    /// kernels of classes not timed yet ([`BatchCost`]).
+    ns: f64,
+    unknown: Vec<(CostKey, u64)>,
+    /// Its workgroups and commands.
+    groups: u64,
+    commands: u32,
+    /// Timeline value of the newest batch that executes it (0: none).
     last: u64,
 }
 
-/// The capture in progress: its graph's id and the command buffers recorded
-/// so far.
+/// The capture in progress: its graph so far, and the stream's barrier
+/// tracking state from before it (restored when it ends: nothing captured
+/// has run).
 struct Capture {
     id: u64,
-    cbs: Vec<vk::CommandBuffer>,
-    transfers: bool,
+    graph: Graph,
+    saved: (Vec<Access>, bool, bool, Option<bool>),
+}
+
+impl Graph {
+    /// Adds a captured command's accesses (None: undeclared).
+    fn note(&mut self, acc: Option<&[Access]>) {
+        let Some(kept) = self.acc.as_mut() else { return };
+        let Some(a) = acc else {
+            self.acc = None;
+            return;
+        };
+        for x in a.iter().filter(|x| x.lo < x.hi) {
+            match kept.iter_mut().find(|u| u.lo == x.lo && u.hi == x.hi) {
+                Some(u) => u.write |= x.write,
+                None => kept.push(*x),
+            }
+        }
+        // (more ranges than the stream keeps between barriers: ordered as an
+        // undeclared command instead)
+        if kept.len() > MAX_UNSYNCED {
+            self.acc = None;
+        }
+    }
 }
 
 pub struct Stream {
@@ -366,28 +401,26 @@ impl Stream {
         }
         let ctx = self.ctx.clone();
         let d = &ctx.device;
+        if let Some(c) = self.capture.as_mut() {
+            c.graph.note(acc);
+        }
         let cb = match self.recording {
             Some(slot) => slot.cb,
             None if self.capture.is_some() => unsafe {
-                // A graph's command buffer: kept and submitted again by each
-                // replay (SIMULTANEOUS_USE: a replay may be queued while the
-                // previous one runs), without timestamp queries.
+                // A graph's command buffer: a secondary one, executed by each
+                // replay (SIMULTANEOUS_USE: several replays may be queued or
+                // in one batch), without timestamp queries.
                 let cb = d.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
                         .command_pool(self.pool)
-                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .level(vk::CommandBufferLevel::SECONDARY)
                         .command_buffer_count(1),
                 )?[0];
-                d.begin_command_buffer(cb, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE))?;
-                if self.capture.as_ref().unwrap().cbs.is_empty() {
-                    // The graph's first command: ordered after everything
-                    // submitted before a replay, whatever that is.
-                    full_barrier(d, cb);
-                    self.stats.barriers += 1;
-                    self.unsynced.clear();
-                    self.pending = false;
-                    self.opaque = false;
-                }
+                let inheritance = vk::CommandBufferInheritanceInfo::default();
+                d.begin_command_buffer(
+                    cb,
+                    &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE).inheritance_info(&inheritance),
+                )?;
                 self.recording = Some(Slot { cb, queries: vk::QueryPool::null() });
                 self.bound = vk::Pipeline::null();
                 cb
@@ -542,7 +575,9 @@ impl Stream {
     /// submission of its own (`isolated`: [`Pacing::isolate`]).
     fn end_command(&mut self, isolated: bool) -> Result<()> {
         self.commands += 1;
-        if self.capture.is_some() {
+        if let Some(c) = self.capture.as_mut() {
+            c.graph.commands += 1;
+            c.graph.last_transfer = self.last_transfer;
             // (a capture's command buffers: up to max_batch commands each)
             if self.commands >= self.max_batch {
                 self.flush()?;
@@ -607,6 +642,15 @@ impl Stream {
         }
         let cb = self.begin_command(false, acc)?;
         self.batch_groups += total;
+        if let Some(c) = self.capture.as_mut() {
+            // (its estimated cost, for the batches its replays join)
+            c.graph.groups += total;
+            match self.pacing.costs.estimate(key, total) {
+                Some(ns) => c.graph.ns += ns,
+                None if self.pacing.timing => c.graph.unknown.push((key, total)),
+                None => {}
+            }
+        }
         let query = match self.recording {
             Some(slot) if time && (self.batch.timed.len() as u32) < TIMED_PER_BATCH => Some((slot.queries, 2 * self.batch.timed.len() as u32)),
             _ => None,
@@ -653,7 +697,7 @@ impl Stream {
         ];
         let cb = self.begin_command(true, Some(&acc))?;
         if let Some(c) = self.capture.as_mut() {
-            c.transfers = true;
+            c.graph.transfers = true;
         }
         let region = vk::BufferCopy::default().src_offset(src.offset + src_offset).dst_offset(dst.offset + dst_offset).size(bytes);
         unsafe { self.ctx.device.cmd_copy_buffer(cb, src.buffer, dst.buffer, &[region]) };
@@ -670,7 +714,7 @@ impl Stream {
         let acc = [Access { lo: dst.address + offset, hi: dst.address + offset + bytes, write: true }];
         let cb = self.begin_command(true, Some(&acc))?;
         if let Some(c) = self.capture.as_mut() {
-            c.transfers = true;
+            c.graph.transfers = true;
         }
         unsafe { self.ctx.device.cmd_fill_buffer(cb, dst.buffer, dst.offset + offset, bytes, value) };
         self.end_command(false)
@@ -683,14 +727,11 @@ impl Stream {
             return Ok(self.submitted);
         }
         if let Some(capture) = &mut self.capture {
-            // Capturing: the command buffer is ended and kept, not submitted.
+            // Capturing: the command buffer is ended and kept, not submitted
+            // (the batches that execute it end with the host barrier).
             let slot = self.recording.take().unwrap();
-            unsafe {
-                // (as a batch: its writes visible to the host once it completes)
-                host_barrier(&self.ctx.device, slot.cb);
-                self.ctx.device.end_command_buffer(slot.cb)?;
-            }
-            capture.cbs.push(slot.cb);
+            unsafe { self.ctx.device.end_command_buffer(slot.cb)? };
+            capture.graph.cbs.push(slot.cb);
             self.batch = BatchCost::default();
             self.commands = 0;
             self.batch_groups = 0;
@@ -716,7 +757,7 @@ impl Stream {
             let at = std::time::Instant::now();
             d.queue_submit(self.ctx.queue, &[submit], fence)?;
             self.submitted = value;
-            self.in_flight.push_back(Submission { value, slot, fence, at, cost, graph: false });
+            self.in_flight.push_back(Submission { value, slot, fence, at, cost });
         }
         self.commands = 0;
         self.batch_groups = 0;
@@ -890,21 +931,26 @@ impl Stream {
             return Err(format!("torch_vulkan: graph {id} exists already").into());
         }
         self.flush()?;
-        self.capture = Some(Capture { id, cbs: Vec::new(), transfers: false });
+        // The graph's barriers are placed as if nothing came before it: each
+        // replay is ordered after earlier commands by a barrier outside it,
+        // where it touches what they touch (Self::replay).
+        let saved = (std::mem::take(&mut self.unsynced), self.pending, self.opaque, self.last_transfer);
+        self.pending = false;
+        self.opaque = false;
+        self.capture = Some(Capture { id, graph: Graph { acc: Some(Vec::new()), ..Graph::default() }, saved });
         Ok(())
     }
 
     /// Ends the capture in progress, keeping its graph (also when it is
-    /// empty), and returns its id. The next command is ordered after
-    /// everything before it, as after an undeclared command.
+    /// empty), and returns its id.
     pub fn end_capture(&mut self) -> Result<u64> {
         if self.capture.is_none() {
             return Err("torch_vulkan: no graph capture in progress".into());
         }
         self.flush()?;
         let c = self.capture.take().unwrap();
-        self.graphs.insert(c.id, Graph { cbs: c.cbs, transfers: c.transfers, last: 0 });
-        self.after_foreign_commands(c.transfers);
+        (self.unsynced, self.pending, self.opaque, self.last_transfer) = c.saved;
+        self.graphs.insert(c.id, c.graph);
         Ok(c.id)
     }
 
@@ -918,39 +964,62 @@ impl Stream {
         self.graphs.get(&id).map(|g| g.cbs.len())
     }
 
-    /// Queues graph `id` again: its command buffers, in one submission after
-    /// the work recorded so far (which is submitted first).
+    /// Queues graph `id` again: one command of the batch being recorded,
+    /// which executes the graph's command buffers, after a barrier where the
+    /// graph touches memory that commands since the last barrier wrote (or
+    /// writes memory they read), as for any command. Replays and eager
+    /// commands share batches, and the graph's estimated GPU time counts
+    /// toward the batch's and the queue's bounds (docs/log/M59).
     pub fn replay(&mut self, id: u64) -> Result<()> {
         if self.capture.is_some() {
             return Err("torch_vulkan: a graph cannot be replayed while a capture is in progress".into());
         }
-        let Some(g) = self.graphs.get(&id) else { return Err(format!("torch_vulkan: no graph {id}").into()) };
+        let Some(g) = self.graphs.get_mut(&id) else { return Err(format!("torch_vulkan: no graph {id}").into()) };
         if g.cbs.is_empty() {
             return Ok(());
         }
-        let (cbs, transfers) = (g.cbs.clone(), g.transfers);
-        self.flush()?;
-        self.pace()?;
-        let fence = self.fence()?;
-        let value = self.submitted + 1;
-        unsafe {
-            let values = [value];
-            let semaphores = [self.timeline];
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default().signal_semaphore_values(&values);
-            let submit = vk::SubmitInfo::default().command_buffers(&cbs).signal_semaphores(&semaphores).push_next(&mut timeline);
-            self.ctx.device.queue_submit(self.ctx.queue, &[submit], fence)?;
+        if !g.unknown.is_empty() {
+            let ns = &mut g.ns;
+            let costs = &self.pacing.costs;
+            g.unknown.retain(|&(k, n)| match costs.estimate(k, n) {
+                Some(e) => {
+                    *ns += e;
+                    false
+                }
+                None => true,
+            });
         }
-        self.submitted = value;
-        let slot = Slot { cb: cbs[0], queries: vk::QueryPool::null() };
-        self.in_flight.push_back(Submission { value, slot, fence, at: std::time::Instant::now(), cost: BatchCost::default(), graph: true });
-        self.graphs.get_mut(&id).unwrap().last = value;
-        self.after_foreign_commands(transfers);
-        Ok(())
+        let (cbs, acc, transfers, last_transfer, ns, groups, commands) =
+            (g.cbs.clone(), g.acc.clone(), g.transfers, g.last_transfer, g.ns, g.groups, g.commands);
+        let cb = self.begin_command(transfers, acc.as_deref())?;
+        let d = &self.ctx.device;
+        unsafe {
+            if !self.mode.tracked() {
+                // (TORCH_VK_BARRIERS=every and full: the barrier begin_command
+                // put in covers the kind of command passed; this one, all)
+                full_barrier(d, cb);
+                self.stats.barriers += 1;
+            }
+            d.cmd_execute_commands(cb, &cbs);
+        }
+        // (state the graph's commands set is undefined after them)
+        self.bound = vk::Pipeline::null();
+        self.last_transfer = last_transfer;
+        self.batch.ns += ns;
+        self.batch_groups += groups;
+        // (counted as its commands toward the batch's length)
+        self.commands += commands.saturating_sub(1);
+        self.graphs.get_mut(&id).unwrap().last = self.submitted + 1;
+        self.end_command(false)
     }
 
-    /// Releases graph `id`'s command buffers, once its last replay finished.
+    /// Releases graph `id`'s command buffers, once the batches that execute
+    /// it have finished.
     pub fn release_graph(&mut self, id: u64) -> Result<()> {
         let Some(g) = self.graphs.remove(&id) else { return Ok(()) };
+        if g.last > self.submitted {
+            self.flush()?;
+        }
         if g.last > 0 {
             self.wait(g.last)?;
         }
@@ -967,28 +1036,15 @@ impl Stream {
                 unsafe {
                     let _ = self.ctx.device.end_command_buffer(slot.cb);
                 }
-                c.cbs.push(slot.cb);
+                c.graph.cbs.push(slot.cb);
             }
-            if !c.cbs.is_empty() {
-                unsafe { self.ctx.device.free_command_buffers(self.pool, &c.cbs) };
+            if !c.graph.cbs.is_empty() {
+                unsafe { self.ctx.device.free_command_buffers(self.pool, &c.graph.cbs) };
             }
             self.batch = BatchCost::default();
             self.commands = 0;
             self.batch_groups = 0;
-            self.after_foreign_commands(c.transfers);
-        }
-    }
-
-    /// The barrier tracking state after commands it did not see run (a
-    /// replayed graph's, or a capture's, which were never submitted): the
-    /// next command is ordered after all of them.
-    fn after_foreign_commands(&mut self, transfers: bool) {
-        self.unsynced.clear();
-        self.pending = true;
-        self.opaque = true;
-        self.transfers |= transfers;
-        if self.last_transfer.is_none() {
-            self.last_transfer = Some(false);
+            (self.unsynced, self.pending, self.opaque, self.last_transfer) = c.saved;
         }
     }
 
@@ -1011,10 +1067,8 @@ impl Stream {
         while self.in_flight.front().is_some_and(|s| s.value <= done) {
             let s = self.in_flight.pop_front().unwrap();
             learned |= self.learn(&s);
-            if !s.graph {
-                unsafe { self.ctx.device.reset_command_buffer(s.slot.cb, vk::CommandBufferResetFlags::empty())? };
-                self.spare.push(s.slot);
-            }
+            unsafe { self.ctx.device.reset_command_buffer(s.slot.cb, vk::CommandBufferResetFlags::empty())? };
+            self.spare.push(s.slot);
             if s.fence != vk::Fence::null() {
                 match self.fence_error(&s) {
                     Ok(error) => {
@@ -1074,9 +1128,7 @@ impl Drop for Stream {
             let d = &self.ctx.device;
             for s in self.in_flight.drain(..) {
                 self.spare_fences.push(s.fence);
-                if !s.graph {
-                    self.spare.push(s.slot);
-                }
+                self.spare.push(s.slot);
             }
             self.spare.extend(self.recording.take());
             for f in self.spare_fences.drain(..).filter(|&f| f != vk::Fence::null()) {

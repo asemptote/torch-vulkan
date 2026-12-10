@@ -32,7 +32,7 @@ a `python-torch` upgrade, install the matching build or rebuild).
 | `initial_seed()` | The seed the generator started from. |
 | `get_rng_state(device="vk")` / `set_rng_state(state, device="vk")` | The generator's state (seed and offset) as a `uint8` tensor, and restoring it. |
 | `set_fp16_arithmetic(enabled)` / `get_fp16_arithmetic()` | Lets float16 matrix products and convolutions multiply and add in float16 instead of float32 (off by default; see [float16 arithmetic](#float16-arithmetic)). Applies to calls made after it. |
-| `VkGraph()`, `graph(g)` | Captures a fixed-shape step once and replays it with one submission, like `torch.cuda.CUDAGraph` and `torch.cuda.graph`; see [Graphs](#graphs). |
+| `VkGraph()`, `graph(g)` | Captures a fixed-shape step once and replays it as one command, like `torch.cuda.CUDAGraph` and `torch.cuda.graph`; see [Graphs](#graphs). |
 | `is_current_stream_capturing()` | Whether a graph capture is in progress. |
 
 `torch.accelerator`'s memory functions work for `"vk"` too:
@@ -118,10 +118,10 @@ for x in inputs:
   copies from the CPU, ops with data-dependent output shapes and
   `synchronize()` raise, and the capture is abandoned.
 - Random ops repeat the same numbers on every replay; a warning says so.
-- A replay is one submission: on Intel GPUs under Linux keep a graph well
-  under the driver's 20 s limit.
+- A graph's commands always run in one submission: keep a graph well under
+  a second of GPU time (Windows cancels a submission after 2 s).
 
-Design and limitations: docs/log/M66.
+Design and limitations: docs/log/M70.
 
 ## Dtypes
 
