@@ -413,3 +413,37 @@ def test_16bit_float32_mixed_one_launch(dtype, name):
     got.add_(h)
     want.add_(h.float())
     assert torch.equal(got.cpu().view(torch.int32), want.cpu().view(torch.int32))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("op", ["threshold", "hardtanh"])
+def test_activation_backward_kernels(dtype, op):
+    # threshold_backward (relu's backward) and hardtanh_backward in one
+    # binary launch, 16-bit tensors read as they are (#161): the CPU's bits,
+    # with values on the thresholds, NaN, infinities, a threshold that the
+    # dtype does not represent (compared unrounded, as the CPU), and strided
+    # operands.
+    if dtype != torch.float32 and not tv._native.capabilities() & (4 if dtype == torch.float16 else 2):
+        pytest.skip(f"no {dtype} storage")
+    x = make((64, 50), torch.float32).mul(2).round().div(4)
+    x.view(-1)[::17] = float("nan")
+    x.view(-1)[3::31] = float("inf")
+    x.view(-1)[5::29] = 0.0999
+    x = x.to(dtype)
+    g = make((64, 50), torch.float32, 1).to(dtype)
+    if op == "threshold":
+        fn = lambda gg, xx: torch.ops.aten.threshold_backward(gg, xx, 0.0999 if dtype != torch.float32 else 0)
+    else:
+        fn = lambda gg, xx: torch.ops.aten.hardtanh_backward(gg, xx, -0.5, 0.0999)
+    for gg, xx in ((g, x), (g.t(), x.t()), (g[::2], x[::2])):
+        gv, xv = gg.to("vk"), xx.to("vk")
+        with on_gpu():
+            fn(gv, xv)
+            before = tv._native.dispatch_count()
+            got = fn(gv, xv)
+            launches = tv._native.dispatch_count() - before
+        want = fn(gg, xx)
+        assert got.dtype == want.dtype
+        assert torch.equal(got.cpu().view(torch.int16 if dtype != torch.float32 else torch.int32),
+                           want.view(torch.int16 if dtype != torch.float32 else torch.int32))
+        assert launches == 1
