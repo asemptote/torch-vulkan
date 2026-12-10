@@ -216,10 +216,16 @@ struct Submission {
 #[derive(Default)]
 struct Graph {
     cbs: Vec<vk::CommandBuffer>,
-    /// The memory its commands touch (merged), or None where one of them was
-    /// undeclared or there were too many ranges to keep: a replay is then
-    /// ordered as an undeclared command.
-    acc: Option<Vec<Access>>,
+    /// The memory touched by its commands before its first barrier (`head`)
+    /// and after its last one (`tail`), merged; None where one of them was
+    /// undeclared, or there were too many ranges to keep. Only the head can
+    /// race with commands before a replay, and only the tail with commands
+    /// after it: a barrier orders everything before it in submission order.
+    head: Option<Vec<Access>>,
+    tail: Option<Vec<Access>>,
+    /// Whether it has a barrier between its commands (else head and tail are
+    /// the same: all of it).
+    inner_barrier: bool,
     /// Whether it holds transfer commands.
     transfers: bool,
     /// Whether its last command is a transfer (None: no commands).
@@ -245,24 +251,36 @@ struct Capture {
 }
 
 impl Graph {
-    /// Adds a captured command's accesses (None: undeclared).
-    fn note(&mut self, acc: Option<&[Access]>) {
-        let Some(kept) = self.acc.as_mut() else { return };
-        let Some(a) = acc else {
-            self.acc = None;
-            return;
-        };
-        for x in a.iter().filter(|x| x.lo < x.hi) {
-            match kept.iter_mut().find(|u| u.lo == x.lo && u.hi == x.hi) {
-                Some(u) => u.write |= x.write,
-                None => kept.push(*x),
-            }
+    /// Notes a captured command: whether a barrier went before it, and its
+    /// accesses (None: undeclared).
+    fn note(&mut self, barrier: bool, acc: Option<&[Access]>) {
+        if barrier {
+            self.inner_barrier = true;
+            self.tail = Some(Vec::new());
         }
-        // (more ranges than the stream keeps between barriers: ordered as an
-        // undeclared command instead)
-        if kept.len() > MAX_UNSYNCED {
-            self.acc = None;
+        if !self.inner_barrier {
+            merge(&mut self.head, acc);
         }
+        merge(&mut self.tail, acc);
+    }
+}
+
+/// Adds accesses to a merged list (None: anything; also past
+/// [`MAX_UNSYNCED`] ranges).
+fn merge(kept: &mut Option<Vec<Access>>, acc: Option<&[Access]>) {
+    let Some(list) = kept.as_mut() else { return };
+    let Some(a) = acc else {
+        *kept = None;
+        return;
+    };
+    for x in a.iter().filter(|x| x.lo < x.hi) {
+        match list.iter_mut().find(|u| u.lo == x.lo && u.hi == x.hi) {
+            Some(u) => u.write |= x.write,
+            None => list.push(*x),
+        }
+    }
+    if list.len() > MAX_UNSYNCED {
+        *kept = None;
     }
 }
 
@@ -401,9 +419,6 @@ impl Stream {
         }
         let ctx = self.ctx.clone();
         let d = &ctx.device;
-        if let Some(c) = self.capture.as_mut() {
-            c.graph.note(acc);
-        }
         let cb = match self.recording {
             Some(slot) => slot.cb,
             None if self.capture.is_some() => unsafe {
@@ -547,6 +562,9 @@ impl Stream {
             self.stats.barriers += 1;
             self.unsynced.clear();
             self.opaque = false;
+        }
+        if let Some(c) = self.capture.as_mut() {
+            c.graph.note(need, acc);
         }
         match acc {
             None => self.opaque = true,
@@ -937,7 +955,10 @@ impl Stream {
         let saved = (std::mem::take(&mut self.unsynced), self.pending, self.opaque, self.last_transfer);
         self.pending = false;
         self.opaque = false;
-        self.capture = Some(Capture { id, graph: Graph { acc: Some(Vec::new()), ..Graph::default() }, saved });
+        // (the graph's barriers must order transfers before a replay too, such
+        // as a copy into its input, whatever was recorded before the capture)
+        self.transfers = true;
+        self.capture = Some(Capture { id, graph: Graph { head: Some(Vec::new()), tail: Some(Vec::new()), ..Graph::default() }, saved });
         Ok(())
     }
 
@@ -966,8 +987,9 @@ impl Stream {
 
     /// Queues graph `id` again: one command of the batch being recorded,
     /// which executes the graph's command buffers, after a barrier where the
-    /// graph touches memory that commands since the last barrier wrote (or
-    /// writes memory they read), as for any command. Replays and eager
+    /// graph's first commands (those before its first barrier) touch memory
+    /// that commands since the last barrier wrote, or write memory they read;
+    /// the commands after its last barrier are then the ones pending. Replays and eager
     /// commands share batches, and the graph's estimated GPU time counts
     /// toward the batch's and the queue's bounds (docs/log/M59).
     pub fn replay(&mut self, id: u64) -> Result<()> {
@@ -989,9 +1011,9 @@ impl Stream {
                 None => true,
             });
         }
-        let (cbs, acc, transfers, last_transfer, ns, groups, commands) =
-            (g.cbs.clone(), g.acc.clone(), g.transfers, g.last_transfer, g.ns, g.groups, g.commands);
-        let cb = self.begin_command(transfers, acc.as_deref())?;
+        let (cbs, head, tail, inner_barrier, transfers, last_transfer, ns, groups, commands) =
+            (g.cbs.clone(), g.head.clone(), g.tail.clone(), g.inner_barrier, g.transfers, g.last_transfer, g.ns, g.groups, g.commands);
+        let cb = self.begin_command(transfers, head.as_deref())?;
         let d = &self.ctx.device;
         unsafe {
             if !self.mode.tracked() {
@@ -1001,6 +1023,12 @@ impl Stream {
                 self.stats.barriers += 1;
             }
             d.cmd_execute_commands(cb, &cbs);
+        }
+        if inner_barrier && self.mode.tracked() {
+            // (the graph's barriers ordered everything before them)
+            self.opaque = tail.is_none();
+            self.unsynced = tail.unwrap_or_default();
+            self.pending = true;
         }
         // (state the graph's commands set is undefined after them)
         self.bound = vk::Pipeline::null();

@@ -39,23 +39,40 @@ notes the kernels not timed yet, so a replay can count toward the bounds.
 
 **Barriers.** Inside the graph, the stream's usual barrier tracking applies,
 starting from a clean slate: the captured step has the barriers eager mode
-would give it if nothing came before. The capture also merges every
-command's declared accesses into one list (or gives up, if a command was
-undeclared or the list passes `MAX_UNSYNCED` ranges). When the capture ends,
-the stream's tracking state from before it is restored: nothing captured has
-run.
+would give it if nothing came before. The capture also keeps two merged
+access lists: the head, what the commands before the graph's first barrier
+touch, and the tail, what those after its last barrier touch (None if one
+of them was undeclared, or past `MAX_UNSYNCED` ranges). The graph's
+barriers include the transfer stage, so that they order a copy into an
+input made before a replay. When the capture ends, the stream's tracking
+state from before it is restored: nothing captured has run.
 
 **Replay.** A replay is one command of the batch being recorded:
-`vkCmdExecuteCommands` of the graph's secondary command buffers, placed by
-the tracker like any other command, with the merged accesses as its
-declaration. So a barrier goes before it only where the graph touches
-memory that commands since the last barrier wrote, or writes memory they
-read; after it, the graph's accesses are pending for the commands that
-follow. Replays and eager commands share batches: a loop of replays costs
-one submission per batch, not one per replay. The graph's estimated GPU
-time, commands and workgroups count toward the batch's bounds and the
-queue's back-pressure as its kernels would, so a batch of replays still
-stays under the time bound per submission (TORCH_VK_MAX_BATCH_MS).
+`vkCmdExecuteCommands` of the graph's secondary command buffers. Only the
+graph's head can race with the commands before it, since each of the
+graph's barriers orders everything before it in submission order: so the
+replay is placed by the tracker with the head as its declaration, and a
+barrier goes before it only where the head touches memory that commands
+since the last barrier wrote, or writes memory they read. After it, the
+tail is what is pending for the commands that follow. A step's first
+kernels can then overlap the previous step's last ones, or the eager work
+around it, wherever they touch disjoint memory, as eagerly. Replays and
+eager commands share batches: a loop of replays costs one submission per
+batch, not one per replay. The graph's estimated GPU time, commands and
+workgroups count toward the batch's bounds and the queue's back-pressure
+as its kernels would, so a batch of replays stays under the time bound per
+submission (TORCH_VK_MAX_BATCH_MS).
+
+**Memory reuse within a capture.** Memory the capture frees is reused for
+its later allocations of the same size, the most recently freed first, as
+eager mode's free lists would. Without it, every temporary of the captured
+step had its own memory, and kernels that eagerly were ordered by a
+write-after-read barrier on reused memory ran concurrently instead. On the
+L40S that made a replayed LSTM cell at hidden size 1024 (batch 32) take
+twice as long as the eager one, 0.20 against 0.10 ms per step, while with
+`TORCH_VK_BARRIERS=full`, where nothing overlaps, the two took the same
+time. Probably the overlapping matrix products, each split to fill the GPU
+by itself, ran slower together than one after the other.
 
 A first version submitted each replay's (primary) command buffers on their
 own, with a full barrier at the start and the host barrier at the end. On

@@ -82,6 +82,25 @@ def test_replays_and_eager_work_interleave():
             check(x, y, rtol=1e-4, atol=1e-5)
 
 
+def test_input_read_after_the_graphs_first_barrier():
+    # A replay is ordered against earlier commands only where its first
+    # commands (before its first barrier) need it; inputs its later commands
+    # read are ordered by the graph's own barriers, transfers included.
+    torch.manual_seed(5)
+    a = torch.randn(32, 32, device="vk")
+    c = torch.zeros(32, 32, device="vk")
+    g = tv.VkGraph()
+    with tv.graph(g):
+        t = a @ a                  # first segment: does not touch c
+        out = (t + 1) * c          # after a barrier (reads t): reads c
+    want_t = (a @ a).cpu() + 1
+    for i in range(5):
+        src = torch.full((32, 32), float(i + 1), device="vk")
+        c.copy_(src)               # a copy (transfer) into the input
+        g.replay()
+        check(out, want_t * (i + 1), rtol=1e-4, atol=1e-4)
+
+
 def test_graph_memory_is_not_reused():
     # Temporaries freed during the capture, and outputs freed afterwards,
     # stay the graph's: eager work between replays cannot take that memory.
