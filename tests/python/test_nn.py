@@ -551,6 +551,11 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     (3, 32, 136, (14, 14), (3, 3), 1, 1, 1, "channels_last"),
     (64, 8, 16, (9, 9), (3, 3), 1, 1, 1, "contiguous"),        # several pieces, each ending mid-row
     (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),        # fewer than 64 positions: the rows
+    # C not a multiple of 8: x read channels first, each value under its own
+    # tap, at any stride (M112)
+    (2, 3, 64, (40, 36), (7, 7), 2, 3, 1, "contiguous"),       # an image's channels (ResNet's stem)
+    (2, 5, 16, (13, 17), (3, 3), 1, 1, 1, "contiguous"),
+    (3, 12, 24, (20, 20), (3, 3), 2, 1, 2, "channels_last"),
 ])
 def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, dil, layout):
     # Where 16-bit products run on cooperative matrices, 2-D weight gradients

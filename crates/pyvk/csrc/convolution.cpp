@@ -476,8 +476,9 @@ static_assert(sizeof(ConvcmwParams) == 88, "must match shaders/convcmw.slang");
 // im2col rows. The sum over the N OH OW output positions is split into
 // pieces enough to fill the GPU, whose float32 sums are added up
 // in a fixed order (a sum over the pieces) and rounded once as they are
-// copied into the weight's layout. Needs C a multiple of 8 and stride 1
-// (OH OW not a multiple of 8, at least 64: g read one value at a time, M112).
+// copied into the weight's layout. Needs stride 1 and C a multiple of 8, or
+// C not one (any stride; x read one value at a time), and OH OW a multiple
+// of 8 or at least 64 (g read one value at a time) (M112).
 // Returns an undefined tensor where it does not apply.
 at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize,
                                 at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
@@ -491,15 +492,19 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3), Co = g.size(1), KH = wsize[2],
           KW = wsize[3], OW = g.size(3), L = g.size(2) * OW;
   int64_t n = KH * KW * C, k = N * L;
-  // (stride 1 only: with a stride, the rows are a quarter as large, and the
-  // implicit product was no faster on the L40S: 64 to 128 channels from
-  // 56 x 56 at stride 2, 0.122 ms with the rows, 0.132 without)
-  if (C % 8 != 0 || KH * KW < 2 || k == 0 || stride[0] != 1 || stride[1] != 1 ||
-      x.numel() >= kKernelOffsets || g.numel() >= kKernelOffsets) {
+  // (C not a multiple of 8, e.g. an image's 3 channels: x read channels
+  // first, one value at a time, each under its own tap; M112)
+  bool bf = C % 8 != 0;
+  // (stride 1 only, but for bf: with a stride, the rows are a quarter as
+  // large, and the implicit product was no faster on the L40S: 64 to 128
+  // channels from 56 x 56 at stride 2, 0.122 ms with the rows, 0.132
+  // without; ResNet's stem, 3 channels at stride 2, see M112)
+  if (KH * KW < 2 || k == 0 || (!bf && (stride[0] != 1 || stride[1] != 1)) || x.numel() >= kKernelOffsets ||
+      g.numel() >= kKernelOffsets) {
     return {};
   }
-  at::Tensor xl = x.permute({0, 2, 3, 1});
-  at::Tensor xc = xl.contiguous(), gc = g.contiguous();  // [N, H, W, C], [N, Co, OH, OW]
+  // ([N, H, W, C], or [N, C, H, W] for bf; [N, Co, OH, OW])
+  at::Tensor xc = bf ? x.contiguous() : x.permute({0, 2, 3, 1}).contiguous(), gc = g.contiguous();
   // (OH OW not a multiple of 8: g read one value at a time, which for
   // ResNet's 14 x 14 outputs took 0.190 ms against the rows' 0.215 on the
   // L40S, but for its 7 x 7 ones 0.214 against 0.185: not for fewer than 64
@@ -509,7 +514,7 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   if (!aligned && L < 64) {
     return {};
   }
-  if (gpu_address(xc) % 16 != 0 || (aligned && gpu_address(gc) % 16 != 0)) {
+  if ((!bf && gpu_address(xc) % 16 != 0) || (aligned && gpu_address(gc) % 16 != 0)) {
     return {};
   }
   // (the small tile for 64 channels or fewer: half the large tile's rows would be empty)
@@ -552,7 +557,7 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   p.ph = static_cast<int32_t>(pad[0].first);
   p.pw = static_cast<int32_t>(pad[1].first);
   dispatch(std::string(t == at::kHalf ? "convcmw_f16_" : "convcmw_bf16_") + (small ? "s" : "l"),
-           {aligned ? 1u : 0u}, p,
+           {aligned ? 1u : 0u, bf ? 1u : 0u}, p,
            static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)),
            static_cast<uint32_t>(splits));
   at::Tensor sum = splits > 1 ? ws.sum(0) : ws[0];  // [Co, KH KW C], float32
