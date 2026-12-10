@@ -17,6 +17,7 @@
 #include <ATen/native/Resize.h>
 #include <torch/library.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdlib>
 #include <memory>
@@ -571,6 +572,18 @@ int64_t fill_splits(int64_t groups, int64_t slots, int64_t k, int64_t min_k, int
   return 1;
 }
 
+// More pieces where fill_splits' cap bound and k is long: products with few
+// workgroups and k in the tens of thousands, as a convolution's weight
+// gradient [Co, N L] x [N L, C K], left most of the GPU idle at the cap (on
+// the L40S, bfloat16 [64, 100352] x [100352, 576] took 1.09 ms in 8 pieces,
+// 0.29 in 48). Up to kLongKPieces pieces of at least 768 values, filling
+// `slots` (M84).
+constexpr int64_t kLongKPieces = 48;
+int64_t long_k_splits(int64_t s, int64_t cap, int64_t groups, int64_t slots, int64_t k) {
+  if (s < cap || groups <= 0) return s;
+  return std::max(s, std::min({slots / groups, k / 768, kLongKPieces}));
+}
+
 // The pieces k is split into (TORCH_VK_SPLIT_K, else `wanted`), at most one
 // per 256 values of k, and the k of each (kc, a multiple of 256; the last
 // piece may be shorter): 1 for no split.
@@ -665,7 +678,7 @@ CoopPlan coop_plan(int64_t m, int64_t n, int64_t k, int64_t batch) {
     auto full = [&](int64_t t) { return double(t) / double(ceil_div(t, units) * units); };
     return {full(tm) >= full(tl) + 0.1 ? &medium : &large, 1};
   }
-  int64_t s = fill_splits(tl, units, k, 2048, 8);
+  int64_t s = long_k_splits(fill_splits(tl, units, k, 2048, 8), 8, tl, 2 * units, k);
   if (s > 1 || 3 * tl > 2 * units) {
     return {&large, s};
   }
@@ -843,7 +856,9 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
       std::string kernel = std::string("gemmsg_") + dtype_label(c.scalar_type());
       std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, 0u};
       int64_t kc = 0;
-      int64_t splits = split_pieces(fill_splits(sx * sy * batch, kSgOccupancy * compute_units(), k, 1024, 16), k, kc);
+      int64_t sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+      int64_t splits = split_pieces(
+          long_k_splits(fill_splits(sg_groups, sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k), k, kc);
       if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, c.scalar_type())) {
         return true;
       }

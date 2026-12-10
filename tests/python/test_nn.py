@@ -121,6 +121,43 @@ def test_conv_transpose_phases(dims, n, cin, cout, k, stride, pad, dil, groups, 
     compare_with_cpu(lambda x, w: conv(x, w, None, stride, pad, outpad, groups, dil), x, w)
 
 
+@pytest.mark.parametrize("dims,n,cin,cout,k,stride,pad,dil,groups,outpad,length", [
+    (1, 2, 4, 6, 1, 2, 0, 1, 1, 0, 9),
+    (1, 1, 3, 3, 1, 3, 1, 2, 3, 2, 8),
+    (2, 2, 8, 6, 1, 2, 0, 1, 2, 1, 7),
+    (2, 1, 4, 4, (1, 3), (2, 1), (0, 1), (1, 2), 1, (1, 0), 6),
+    (2, 1, 4, 4, 1, (3, 2), (1, 0), 1, 1, (2, 1), 5),
+    (3, 1, 2, 3, 1, 2, 0, 1, 1, 1, 4),
+])
+def test_conv_transpose_single_taps(dims, n, cin, cout, k, stride, pad, dil, groups, outpad, length):
+    # strided dims with a 1-tap kernel (ResNet's downsampling convolutions'
+    # input gradients): a stride-1 product scattered into every s-th output
+    # (convolution.cpp: conv_transpose_single_taps, M83)
+    spatial = (length, length - 1, length - 2)[:dims]
+    x = make((n, cin) + spatial, torch.float32)
+    ks = k if isinstance(k, tuple) else (k,) * dims
+    w = make((cin, cout // groups) + ks, torch.float32, 1)
+    b = make((cout,), torch.float32, 2)
+    conv = [F.conv_transpose1d, F.conv_transpose2d, F.conv_transpose3d][dims - 1]
+    compare_with_cpu(lambda x, w, b: conv(x, w, b, stride, pad, outpad, groups, dil), x, w, b)
+    compare_with_cpu(lambda x, w: conv(x, w, None, stride, pad, outpad, groups, dil), x, w)
+
+
+def test_strided_1x1_conv_backward():
+    # the input gradient of a strided 1 x 1 convolution, as ResNet's
+    # downsampling: single taps, not the zero-inserted gradient
+    x = make((4, 16, 14, 14), torch.float32)
+    w = make((32, 16, 1, 1), torch.float32, 1)
+    g = make((4, 32, 7, 7), torch.float32, 2)
+    args = ([0], [2, 2], [0, 0], [1, 1], False, [0, 0], 1, [True, True, False])
+    with on_gpu():
+        gi, gw, _ = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), *args)
+    ei, ew, _ = torch.ops.aten.convolution_backward(g.float(), x.float(), w.float(), *args)
+    torch.testing.assert_close(gi.cpu(), ei, rtol=1e-4, atol=1e-4)
+    torch.testing.assert_close(gw.cpu(), ew, rtol=1e-4, atol=1e-4)
+    assert gi.cpu()[:, :, 1::2].abs().sum() == 0 and gi.cpu()[:, :, :, 1::2].abs().sum() == 0
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.int32])
 def test_conv_transpose_phases_dtypes(dtype):
     x = make((1, 8, 23), torch.float32)
@@ -372,6 +409,33 @@ def test_conv_float64():
     x, w = make((2, 3, 10, 10), torch.float64), make((4, 3, 3, 3), torch.float64, 1)
     compare_with_cpu(lambda x, w: F.conv2d(x, w, padding=1), x, w, tol=dict(rtol=1e-10, atol=1e-10))
 
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16] + ([torch.float64] if HAS_FLOAT64 else []))
+@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced"])
+def test_conv_rows_kernel(dtype, case):
+    # 2-D convolutions' rows by shaders/im2col.slang (M90): padding read as
+    # zeros (symmetric, and asymmetric 'same' for an even kernel), stride and
+    # dilation, strided inputs (channels-last; a slice with an offset), one
+    # sample (the per-sample rows) and a batch (positions), each element size
+    n = 1 if case == "one_sample" else 3
+    x = make((n, 5, 13, 11), torch.float32, 1)
+    w = make((24, 5, 4, 3) if case == "same" else (24, 5, 3, 3), torch.float32, 2)
+    b = make((24,), torch.float32, 3)  # (past the few-outputs route)
+    kw = dict(same=dict(padding="same", dilation=(2, 1)), strided=dict(stride=(2, 3), padding=(2, 1), dilation=2),
+              channels_last=dict(padding=1), one_sample=dict(padding=(1, 2), stride=2),
+              sliced=dict(padding=(0, 1)))[case]
+    xr, wr, br = (t.to(dtype).double() for t in (x, w, b))
+    xv = x.to(dtype).to("vk")
+    if case == "channels_last":
+        xv = xv.to(memory_format=torch.channels_last)
+    if case == "sliced":
+        xr, xv = xr[:, :, 1:-1, 2:], xv[:, :, 1:-1, 2:]
+    ref = F.conv2d(xr, wr, br, **kw)
+    with on_gpu():
+        got = F.conv2d(xv, w.to(dtype).to("vk"), b.to(dtype).to("vk"), **kw)
+    tol = dict(atol=1e-4, rtol=1e-4) if dtype in (torch.float32, torch.float64) else dict(atol=0.1, rtol=0.02)
+    torch.testing.assert_close(got.cpu().double(), ref, **tol)
 
 def test_norm_layers():
     x = make((4, 6, 5, 3), torch.float32)
@@ -657,6 +721,48 @@ def test_norm_kernels_walk_every_element(shape):
         torch.testing.assert_close(out.detach().cpu(), ref.detach(), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(xv.grad.cpu(), xc.grad, atol=1e-4, rtol=1e-4)
 
+
+
+@pytest.mark.parametrize("shape", [(32, 16, 48, 48), (7, 3, 100, 100), (10, 100, 70, 100), (2, 2, 300, 300)], ids=str)
+@pytest.mark.parametrize("dtype,wdtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16),
+                                          (torch.bfloat16, torch.float32)], ids=str)
+def test_batch_norm_statistics_in_parts(shape, dtype, wdtype):
+    # few long channels: the forward's batch statistics and the backward's
+    # sums in parts of the batch, then combined (normgrad.slang _PART and
+    # _MERGE, M88): parts of 1 and several samples, an empty last part (10
+    # samples in 6 parts of 2), a mean far from 0, the backward's one-launch
+    # coefficients and (float32 weight for a bfloat16 input) its separate
+    # launches; against the CPU in float32
+    x = make(shape, torch.float32, 6) * 3 + 20
+    gy = make(shape, torch.float32, 9)
+    c = shape[1]
+    w, b = make((c,), torch.float32, 7), make((c,), torch.float32, 8)
+    xr, gr = x.to(dtype).float(), gy.to(dtype).float()
+    wr, br = w.to(wdtype).float(), b.to(wdtype).float()
+    xc, wc, bc = (t.clone().requires_grad_() for t in (xr, wr, br))
+    rm, rv = torch.zeros(c), torch.ones(c)
+    ref = F.batch_norm(xc, rm, rv, wc, bc, training=True)
+    ref.backward(gr)
+    xv = xr.to(dtype).to("vk").requires_grad_()
+    wv = wr.to(wdtype).to("vk").requires_grad_()
+    bv = br.to(wdtype).to("vk").requires_grad_()
+    rmv, rvv = torch.zeros(c, dtype=wdtype, device="vk"), torch.ones(c, dtype=wdtype, device="vk")
+    with on_gpu():
+        out = F.batch_norm(xv, rmv, rvv, wv, bv, training=True)
+        out.backward(gr.to(dtype).to("vk"))
+    if dtype == torch.float32:
+        tol, gtol = dict(atol=1e-4, rtol=1e-4), dict(atol=1e-3, rtol=1e-4)
+    else:
+        tol, gtol = dict(atol=2e-2, rtol=2e-2), dict(atol=5e-2, rtol=2e-2)
+    rtol = dict(atol=1e-4, rtol=1e-4) if wdtype == torch.float32 else dict(atol=1e-3, rtol=1e-2)
+    torch.testing.assert_close(rmv.cpu().float(), rm, **rtol)
+    torch.testing.assert_close(rvv.cpu().float(), rv, **rtol)
+    torch.testing.assert_close(out.detach().cpu().float(), ref.detach(), **tol)
+    torch.testing.assert_close(xv.grad.cpu().float(), xc.grad, **tol)
+    # (sums over up to 70000 values: relative to their size)
+    for got, want in ((wv.grad, wc.grad), (bv.grad, bc.grad)):
+        scale = want.abs().max().item() + 1
+        torch.testing.assert_close(got.cpu().float() / scale, want / scale, **gtol)
 
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)

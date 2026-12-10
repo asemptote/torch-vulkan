@@ -27,7 +27,7 @@ struct NormGradParams {
   uint64_t x, g, center, a, b, c, out, sum_g, sum_gx;
   uint32_t outer, slices, inner, ngroups;
   uint64_t invstd = 0, weight = 0, gb16 = 0, norm = 0;  // (batch norm's FINISH)
-  uint32_t flags = 0, pad = 0;
+  uint32_t flags = 0, parts = 0;
 };
 static_assert(sizeof(NormGradParams) == 128 && offsetof(NormGradParams, outer) == 72 &&
                   offsetof(NormGradParams, flags) == 120,
@@ -68,6 +68,37 @@ bool all_vk_float(std::initializer_list<const std::optional<at::Tensor>*> ts) {
   return true;
 }
 
+// Parts of the batch per slice for the _PART and _MERGE launches (M88), or
+// 1. A workgroup per slice leaves most of the GPU idle where there are few
+// long slices (batch norm's first layers: 64 channels of 32 x 112 x 112):
+// there, P parts per slice, at least 512 workgroups in all, and a second
+// launch to combine them.
+int64_t batch_parts(int64_t K, int64_t O, int64_t L) {
+  int64_t parts = std::min<int64_t>(K, (512 + O - 1) / O);
+  return parts >= 2 && K * L >= 65536 ? parts : 1;
+}
+
+// NORMGRAD_STATS_PART over P parts of the batch into scratch, then
+// NORMGRAD_STATS_MERGE (with FINISH as given) with the rest of p as the
+// one-launch NORMGRAD_STATS would have it.
+void stats_in_parts(const at::Tensor& x, NormGradParams p, int64_t parts, bool center, uint32_t finish) {
+  int64_t O = p.slices;
+  at::Tensor psg = at::empty({O * parts}, slice_options(x)), psgx = at::empty({O * parts}, slice_options(x));
+  NormGradParams q = p;
+  q.sum_g = gpu_address_out(psg);
+  q.sum_gx = gpu_address_out(psgx);
+  q.parts = static_cast<uint32_t>(parts);
+  int64_t groups = std::min<int64_t>(O * parts, kMaxGroups);
+  q.ngroups = static_cast<uint32_t>(groups);
+  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS_PART, center ? 1u : 0u, 1u, 0u}, q, static_cast<uint32_t>(groups));
+  p.x = gpu_address(psg);
+  p.g = gpu_address(psgx);
+  p.parts = static_cast<uint32_t>(parts);
+  int64_t merge = std::min<int64_t>((O + 255) / 256, kMaxGroups);
+  p.ngroups = static_cast<uint32_t>(merge);
+  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS_MERGE, 0u, 1u, finish}, p, static_cast<uint32_t>(merge));
+}
+
 // x, g: [K, O, L] contiguous, of the compute type or both of one 16-bit
 // dtype. (sum_g, sum_gx) per slice, in the compute type.
 std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g, const at::Tensor& center,
@@ -82,6 +113,10 @@ std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
+  if (int64_t parts = batch_parts(K, O, L); parts > 1) {
+    stats_in_parts(x, p, parts, center.defined(), 0u);
+    return {sg, sgx};
+  }
   int64_t groups = std::min<int64_t>(O, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u, 0u}, p,
@@ -135,6 +170,10 @@ BnCoefficients bn_backward_coefficients(const at::Tensor& x, const at::Tensor& g
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
+  if (int64_t parts = batch_parts(K, O, L); parts > 1) {
+    stats_in_parts(x, p, parts, true, 1u);
+    return r;
+  }
   int64_t groups = std::min<int64_t>(O, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, 1u, 1u, 1u}, p, static_cast<uint32_t>(groups));
@@ -371,6 +410,20 @@ std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
+  // (in parts of the batch where there are few long slices: batch_parts)
+  if (int64_t parts = batch_parts(K, O, L); parts > 1) {
+    at::Tensor pm = at::empty({O * parts}, slice_options(x3)), pq = at::empty({O * parts}, slice_options(x3));
+    p.a = gpu_address_out(pm);
+    p.b = gpu_address_out(pq);
+    p.parts = static_cast<uint32_t>(parts);
+    int64_t groups = std::min<int64_t>(O * parts, kMaxGroups);
+    p.ngroups = static_cast<uint32_t>(groups);
+    dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS_PART, 0u, 1u}, p, static_cast<uint32_t>(groups));
+    int64_t merge = std::min<int64_t>((O + 255) / 256, kMaxGroups);
+    p.ngroups = static_cast<uint32_t>(merge);
+    dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS_MERGE, 0u, 1u}, p, static_cast<uint32_t>(merge));
+    return {mean, var};
+  }
   int64_t groups = std::min<int64_t>(O, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS, 0u, 1u}, p, static_cast<uint32_t>(groups));
