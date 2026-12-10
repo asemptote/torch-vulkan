@@ -1126,6 +1126,22 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
     at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
     if (im2col_rows(x, rows, NL8, k, stride, pad, dilation, out)) {
+      static const bool sum_on = [] {
+        const char* env = std::getenv("TORCH_VK_GW_ROWS_SUM");
+        return env == nullptr || std::strcmp(env, "0") != 0;
+      }();
+      if (half && sum_on && N > 1 && L % 8 == 0) {
+        // gw [Co, C K] = sum_n g[n] [Co, L] @ rows[:, n L : (n + 1) L]^T: g
+        // read in place, not copied to [N L, Co], and the batch as split-k
+        // pieces summed in float32 (coop_bmm_sum, M97). (Positions a
+        // multiple of 8, so that each sample's rows start 16-byte aligned for
+        // gemmcm.slang's staged loads: elsewhere it ran 1.7-5.5x slower.)
+        at::Tensor gw = at::empty({Co, C * Kp}, x.options());
+        at::Tensor rt = rows.as_strided({N, L, C * Kp}, {L, 1, NL8});
+        if (coop_bmm_sum(g.reshape({N, Co, L}), rt, gw)) {
+          return gw.view(wsize);
+        }
+      }
       at::Tensor gt = g.reshape({N, Co, L}).permute({0, 2, 1}).reshape({NL, Co});
       return at::mm(rows.narrow(1, 0, NL), gt).t().reshape(wsize);
     }

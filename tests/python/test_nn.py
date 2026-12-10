@@ -470,9 +470,13 @@ def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
-@pytest.mark.parametrize("groups, n, stride, transposed", [(1, 2, 1, False), (1, 3, 2, False), (4, 2, 1, False),
-                                                           (16, 2, 1, False), (1, 2, 2, True), (2, 2, 1, True)])
-def test_conv_backward_16bit_cooperative_matrices(dtype, groups, n, stride, transposed):
+@pytest.mark.parametrize("groups, n, stride, transposed, hw", [
+    (1, 2, 1, False, (13, 11)), (1, 3, 2, False, (13, 11)), (4, 2, 1, False, (13, 11)), (16, 2, 1, False, (13, 11)),
+    (1, 2, 2, True, (13, 11)), (2, 2, 1, True, (13, 11)),
+    # output positions a multiple of 8: the weight's gradient from the rows,
+    # summed over the batch in float32 (coop_bmm_sum, M97)
+    (1, 3, 1, False, (16, 16)), (1, 2, 2, False, (16, 24))])
+def test_conv_backward_16bit_cooperative_matrices(dtype, groups, n, stride, transposed, hw):
     # Where 16-bit products run on cooperative matrices (#161), a 16-bit
     # convolution's gradients are computed in 16-bit storage too, each
     # product accumulated in float32 and rounded once: within half an ulp of
@@ -481,7 +485,7 @@ def test_conv_backward_16bit_cooperative_matrices(dtype, groups, n, stride, tran
         pytest.skip("no cooperative matrices of this dtype")
     g = torch.Generator().manual_seed(4)
     conv = F.conv_transpose2d if transposed else F.conv2d
-    x = torch.randn(n, 16, 13, 11, generator=g).to(dtype)
+    x = torch.randn((n, 16) + hw, generator=g).to(dtype)
     wshape = (16, 32 // groups, 3, 3) if transposed else (32, 16 // groups, 3, 3)
     w = (torch.randn(wshape, generator=g) / 12).to(dtype)
     b = torch.randn(32, generator=g).to(dtype)
