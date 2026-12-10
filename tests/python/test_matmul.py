@@ -415,6 +415,8 @@ for dt in dtypes:
     worst = max(worst, close(torch.addmm(nan.to("vk"), a[0].to("vk"), b[0].to("vk"), beta=0).cpu(), a[0], b[0]))
     x = torch.randn(1200, 64, dtype=dt)  # (a weight gradient's x.t() @ y)
     worst = max(worst, close((x.to("vk").t() @ x.to("vk")).cpu(), x.t(), x))
+    a, b = torch.randn(37, 50000, dtype=dt), torch.randn(50000, 20, dtype=dt)  # (long k, few workgroups: M84, M98)
+    worst = max(worst, close((a.to("vk") @ b.to("vk")).cpu(), a, b))
 print(worst)
 """
 

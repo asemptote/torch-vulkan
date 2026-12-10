@@ -578,10 +578,22 @@ int64_t fill_splits(int64_t groups, int64_t slots, int64_t k, int64_t min_k, int
 // the L40S, bfloat16 [64, 100352] x [100352, 576] took 1.09 ms in 8 pieces,
 // 0.29 in 48). Up to kLongKPieces pieces of at least 768 values, filling
 // `slots` (M84).
+// gemmsg.slang's products (float32 without cooperative matrices) with very
+// few workgroups take up to long_k_pieces_sg(groups) pieces instead, up to
+// 144 while the pieces of all its workgroups stay within 720: at 48 pieces
+// float32 [147, 401408] x [401408, 64] (ResNet-18's stem weight gradient at
+// batch 32, 5 workgroups) took 1.20 ms on the L40S, 0.84 in 143, but
+// [64, 100352] x [100352, 576] (10 workgroups) was slower in 113 (M98;
+// TORCH_VK_LONG_K_PIECES_SG=n sets the 720 for testing).
 constexpr int64_t kLongKPieces = 48;
-int64_t long_k_splits(int64_t s, int64_t cap, int64_t groups, int64_t slots, int64_t k) {
+int64_t long_k_splits(int64_t s, int64_t cap, int64_t groups, int64_t slots, int64_t k,
+                      int64_t most = kLongKPieces) {
   if (s < cap || groups <= 0) return s;
-  return std::max(s, std::min({slots / groups, k / 768, kLongKPieces}));
+  return std::max(s, std::min({slots / groups, k / 768, most}));
+}
+int64_t long_k_pieces_sg(int64_t groups) {
+  static const int64_t total = env_int("TORCH_VK_LONG_K_PIECES_SG", 720);
+  return std::clamp<int64_t>(total / std::max<int64_t>(groups, 1), kLongKPieces, 144);
 }
 
 // The pieces k is split into (TORCH_VK_SPLIT_K, else `wanted`), at most one
@@ -902,7 +914,9 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
       int64_t kc = 0;
       int64_t sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
       int64_t splits = split_pieces(
-          long_k_splits(fill_splits(sg_groups, sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k), k, kc);
+          long_k_splits(fill_splits(sg_groups, sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
+                        long_k_pieces_sg(sg_groups)),
+          k, kc);
       if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, c.scalar_type())) {
         return true;
       }
