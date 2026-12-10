@@ -232,3 +232,17 @@ def test_real_transforms_mixed_radix(dtype, n):
         back = torch.fft.irfft(spec, n)
     check(spec, torch.fft.rfft(x), **fft_tol(dtype, n))
     check(back, x, **fft_tol(dtype, n))
+
+
+@pytest.mark.parametrize("dtype", COMPLEX)
+@pytest.mark.parametrize("n", [1050, 2187, 2500, 6144, 10000, 44100, 3**9 * 5])
+def test_fft_four_step(dtype, n):
+    # smooth lengths past shared memory as two shorter transforms
+    # (csrc/fft.cpp fft_four_step: n1 n2 with both in shared memory, a
+    # power of two, or itself split)
+    x = make_complex((3, n), dtype, 5)
+    with on_gpu():
+        got = torch.fft.fft(x.to("vk"))
+        back = torch.fft.ifft(got)
+    check(got, torch.fft.fft(x), **fft_tol(dtype, n))
+    check(back, x, **fft_tol(dtype, n))
