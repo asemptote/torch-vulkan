@@ -93,6 +93,27 @@ def test_fused_matches_math(dtype, shape):
     torch.testing.assert_close(fused.cpu(), math.cpu(), **TOL[dtype])
 
 
+@pytest.mark.skipif(not INT16, reason="16-bit storage")
+@pytest.mark.parametrize("E", [64, 256])
+def test_fused_float16_rounding(E):
+    # with q = 0 every weight is 1/2, so each output is (v0 + v1) / 2, exact
+    # in float32, then rounded to float16 (attention.slang's branch-free
+    # rounding, #144): subnormal, normal and near-overflow values, ties
+    g = torch.Generator().manual_seed(4)
+    bits = torch.randint(0, 0x7c00, (2, 4 * E), generator=g, dtype=torch.int32)
+    bits[:, :8] = torch.tensor([[0x0001, 0x0003, 0x03ff, 0x0400, 0x7bff, 0x7bff, 0x3c00, 0x0001],
+                                [0x0000, 0x0000, 0x0400, 0x0401, 0x7bfe, 0x7bff, 0x3c01, 0x8001]])
+    sign = torch.randint(0, 2, (2, 4 * E), generator=g, dtype=torch.int32) << 15
+    sign[:, :8] = 0
+    v = (bits | sign).to(torch.int16).view(torch.float16).view(2, 4, E).permute(1, 0, 2).reshape(1, 4, 2, E)
+    q = torch.zeros(1, 4, 3, E, dtype=torch.float16)
+    k = torch.randn(1, 4, 2, E, generator=g).to(torch.float16)
+    want = ((v[:, :, 0].float() + v[:, :, 1].float()) / 2).half().unsqueeze(2).expand(1, 4, 3, E)
+    with on_gpu():
+        got = run(SDPBackend.OVERRIDEABLE, q.to("vk"), k.to("vk"), v.to("vk"))
+    assert torch.equal(got.cpu().view(torch.int16), want.contiguous().view(torch.int16))
+
+
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("shape", [SHAPES[0], SHAPES[2], SHAPES[4], SHAPES[7]])
 @pytest.mark.parametrize("causal", [False, True])
