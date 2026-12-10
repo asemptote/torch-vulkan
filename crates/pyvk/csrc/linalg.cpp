@@ -757,6 +757,21 @@ bool coop_gemm(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor&
 
 }  // namespace
 
+const char* coop_tile(int64_t m, int64_t n, int64_t k, int64_t& bm, int64_t& bn) {
+  CoopPlan plan = coop_plan(m, n, k, 1);
+  const CoopTile& small = kCoopTiles[2];
+  if (plan.splits > 1 && forced_tile().empty()) {
+    // (too few tiles to fill the GPU, where gemm() would split k: the small
+    // tile's more workgroups if they fill it, else none)
+    if (ceil_div(m, small.bm) * ceil_div(n, small.bn) < compute_units()) return nullptr;
+    plan.tile = &small;
+  }
+  const CoopTile& tile = *plan.tile;
+  bm = tile.bm;
+  bn = tile.bn;
+  return tile.label;
+}
+
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k] and b [B, k, n] on
 // cooperative matrices: gemmcm.slang's split-k pass with the batch as more
 // pieces (z = i * splits + s), each piece's float32 sums written to the

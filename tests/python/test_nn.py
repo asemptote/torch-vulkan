@@ -468,6 +468,102 @@ def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
     assert err <= 0.5, float(err)
 
 
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("n, c, co, hw, k, stride, pad, dil, bias, layout", [
+    (2, 16, 32, (21, 19), (3, 3), 1, 1, 1, True, "contiguous"),
+    (3, 64, 64, (14, 14), (3, 3), 1, 1, 1, False, "contiguous"),
+    (1, 8, 40, (9, 30), (3, 3), 1, 1, 1, True, "contiguous"),       # Co not a multiple of 16
+    (4, 32, 48, (17, 15), (3, 3), 2, 1, 1, True, "contiguous"),     # stride 2, odd sizes
+    (2, 24, 16, (12, 12), (2, 2), 2, 0, 1, False, "contiguous"),    # 2 x 2 taps, stride 2, no padding
+    (2, 16, 24, (11, 13), (5, 3), 1, (2, 1), 1, True, "contiguous"),
+    (2, 16, 16, (15, 15), (3, 3), 1, 2, 2, True, "contiguous"),     # dilation 2
+    (2, 32, 64, (16, 16), (3, 3), 1, 1, 1, True, "channels_last"),  # read in place
+    (2, 16, 32, (10, 9), (3, 3), 1, 1, 1, False, "offset"),         # channels last at an odd offset
+    (300, 8, 16, (6, 6), (3, 3), 1, 0, 1, True, "contiguous"),      # many tiles of positions
+    (4, 16, 136, (20, 20), (3, 3), 1, 1, 1, True, "contiguous"),    # tiles of 128 output channels
+    (8, 32, 256, (16, 24), (3, 3), 1, 1, 1, False, "channels_last"),
+    # C not a multiple of 8: each value of a piece under its own tap
+    (4, 3, 64, (40, 36), (7, 7), 2, 3, 1, True, "contiguous"),      # an image's channels (ResNet's stem)
+    (2, 5, 24, (13, 17), (3, 3), 1, 1, 1, False, "contiguous"),
+    (2, 12, 16, (11, 18), (3, 3), 2, 1, 2, True, "channels_last"),
+])
+def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, layout):
+    # Where 16-bit products run on cooperative matrices, 2-D convolutions
+    # with C a multiple of 8 read their windows in place (convcm.slang, M110):
+    # no im2col columns, the output written as [N, Co, OH, OW]; float32 sums
+    # rounded once, within half an ulp of the format at the sum's magnitude.
+    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
+        pytest.skip("no cooperative matrices of this dtype")
+    g = torch.Generator().manual_seed(11)
+    x = torch.randn(n, c, *hw, generator=g).to(dtype)
+    w = (torch.randn(co, c, *k, generator=g) / (c * k[0] * k[1]) ** 0.5).to(dtype)
+    b = torch.randn(co, generator=g).to(dtype) if bias else None
+    xv, wv, bv = x.to("vk"), w.to("vk"), None if b is None else b.to("vk")
+    if layout == "channels_last":
+        xv = xv.to(memory_format=torch.channels_last)
+    elif layout == "offset":
+        # (channels last at an element offset: not 16-byte aligned, so another path)
+        xl = torch.cat([torch.zeros(1, dtype=dtype), x.permute(0, 2, 3, 1).flatten()]).to("vk")[1:]
+        xv = xl.view(n, hw[0], hw[1], c).permute(0, 3, 1, 2)
+    f = lambda: F.conv2d(xv, wv, bv, stride, pad, dil)
+    f()
+    tv.synchronize()
+    result, count = launches(f)
+    # (the product and the weight with its taps outer, its rows padded in
+    # two launches where C is not a multiple of 8; the input read in place,
+    # channels first or last, but copied channels last for outputs narrower
+    # than 16, and copied where it is at an odd offset, or channels last with
+    # C not a multiple of 8)
+    ow = result.shape[-1]
+    copy = (layout == "offset" or (layout == "channels_last" and c % 8 != 0)
+            or (layout == "contiguous" and c % 8 == 0 and ow < 16))
+    assert count <= 1 + (2 if c % 8 else 1) + copy, count
+    if layout != "contiguous":  # (channels last in, channels last out, as on the CPU)
+        assert result.is_contiguous(memory_format=torch.channels_last)
+    db = None if b is None else b.double()
+    want = F.conv2d(x.double(), w.double(), db, stride, pad, dil)
+    mag = F.conv2d(x.double().abs(), w.double().abs(), None if db is None else db.abs(), stride, pad, dil)
+    assert result.shape == want.shape and result.dtype == dtype
+    err = ((result.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
+    assert err <= 0.5, float(err)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("n, c, co, hw, k, stride, pad, dil, layout", [
+    (2, 16, 32, (16, 16), (3, 3), 1, 1, 1, "contiguous"),
+    (3, 64, 64, (8, 8), (3, 3), 1, 1, 1, "contiguous"),
+    (2, 8, 136, (8, 12), (3, 3), 1, 1, 1, "contiguous"),       # Co past one large tile, not a multiple of 16
+    (4, 32, 48, (16, 15), (3, 3), 2, 1, 1, "contiguous"),      # stride 2: the rows (8 x 8 outputs)
+    (2, 24, 16, (16, 17), (2, 2), 1, 0, 1, "contiguous"),      # 2 x 2 taps: 15 x 16 outputs
+    (2, 16, 24, (12, 10), (5, 3), 1, (2, 1), 1, "contiguous"),
+    (2, 16, 16, (12, 12), (3, 3), 1, 2, 2, "contiguous"),      # dilation 2
+    (2, 32, 64, (16, 16), (3, 3), 1, 1, 1, "channels_last"),
+    (64, 8, 16, (8, 8), (3, 3), 1, 1, 1, "contiguous"),        # a long sum: several pieces
+])
+def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, dil, layout):
+    # Where 16-bit products run on cooperative matrices, 2-D weight gradients
+    # with stride 1 and C and OH OW multiples of 8 read g and the input's windows in place
+    # (convcmw.slang, M110), summed in float32 in pieces and rounded once:
+    # within half an ulp of the format at the sum's magnitude.
+    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
+        pytest.skip("no cooperative matrices of this dtype")
+    gen = torch.Generator().manual_seed(12)
+    x = torch.randn(n, c, *hw, generator=gen).to(dtype)
+    w = torch.randn(co, c, *k, generator=gen).to(dtype)
+    pad2 = pad if isinstance(pad, tuple) else (pad, pad)
+    y = F.conv2d(x.double(), w.double(), None, stride, pad2, dil)
+    gy = torch.randn(y.shape, generator=gen).to(dtype)
+    args = (None, [stride] * 2, list(pad2), [dil] * 2, False, [0, 0], 1, [False, True, False])
+    want = torch.ops.aten.convolution_backward(gy.double(), x.double(), w.double(), *args)[1]
+    mag = torch.ops.aten.convolution_backward(gy.double().abs(), x.double().abs(), w.double(), *args)[1]
+    xv = x.to("vk")
+    if layout == "channels_last":
+        xv = xv.to(memory_format=torch.channels_last)
+    got = torch.ops.aten.convolution_backward(gy.to("vk"), xv, w.to("vk"), *args)[1]
+    assert got.shape == want.shape and got.dtype == dtype
+    err = ((got.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
+    assert err <= 0.5, float(err)
+
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("groups, n, stride, transposed, hw", [
