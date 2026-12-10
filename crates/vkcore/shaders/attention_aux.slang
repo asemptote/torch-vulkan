@@ -34,14 +34,16 @@ struct Params
 
 // float16's bits widened exactly with integer ops (f16tof32 becomes a
 // half conversion, which needs shaderFloat16).
+// Without branches (#144): selects, so that the H100's compiler treats
+// float16's widening as it does bfloat16's and keeps the accumulators in
+// registers. Infinities and NaN (e = 31) take exponent 255 = 31 + 224;
+// subnormals (e = 0) are m 2^-24, a normal float32.
 float f16_bits_to_float(uint h)
 {
     uint s = (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
-    if (e == 0u)
-        return asfloat(s | asuint(float(m) * 5.9604644775390625e-8f));  // subnormal: m 2^-24
-    if (e == 31u)
-        return asfloat(s | 0x7f800000u | (m << 13));
-    return asfloat(s | ((e + 112u) << 23) | (m << 13));
+    uint normal = s | ((e + select(e == 31u, 224u, 112u)) << 23) | (m << 13);
+    uint subnormal = s | asuint(float(m) * 5.9604644775390625e-8f);
+    return asfloat(select(e == 0u, subnormal, normal));
 }
 
 float ld(T v)

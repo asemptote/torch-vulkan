@@ -11,6 +11,9 @@ import torch_vulkan as tv
 from _util import ALL, COMPLEX, FLOATS, NUMERIC, WIDE, check, make, make_complex, on_gpu
 
 
+_HALF16 = {torch.float16: 4, torch.bfloat16: 2}  # (capability bits: 4 float16, 2 int16 storage)
+
+
 def red_tol(dtype, n=1000):
     """float32 sums are compared with a tolerance that grows with the length."""
     # Both the GPU and the CPU round; their difference grows like sqrt(n).
@@ -92,6 +95,32 @@ def test_max_dim_and_argmax_with_ties(dtype):
     check(af, x.argmax())
 
 
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("shape,dim", [((300, 4096), 0), ((2, 1000, 300), 1), ((5000, 256), 0), ((40, 512), 0)])
+def test_column_argmax_per_thread_mode(dtype, shape, dim):
+    # max, min, argmax and argmin over a strided dim with many adjacent
+    # outputs: one thread per (output, chunk), adjacent threads on adjacent
+    # columns, the chunks' partials then reduced by index, so ties and NaN
+    # still resolve to the first index across chunks.
+    if dtype in _HALF16 and not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip(f"no {dtype} storage")
+    x = make(shape, torch.float32).mul(2).round()
+    if dtype.is_floating_point:
+        x.view(-1)[::173] = float("nan")
+    x = x.to(dtype)
+    v = x.to("vk")
+    with on_gpu():
+        mv, mi = v.max(dim)
+        nv, ni = v.min(dim)
+        am, an = v.argmax(dim), v.argmin(dim)
+    wmv, wmi = x.max(dim)
+    wnv, wni = x.min(dim)
+    torch.testing.assert_close(mv.cpu(), wmv, equal_nan=True, rtol=0, atol=0)
+    torch.testing.assert_close(nv.cpu(), wnv, equal_nan=True, rtol=0, atol=0)
+    assert torch.equal(mi.cpu(), wmi) and torch.equal(ni.cpu(), wni)
+    assert torch.equal(am.cpu(), x.argmax(dim)) and torch.equal(an.cpu(), x.argmin(dim))
+
 def test_nan_propagation_in_max():
     x = torch.tensor([[1.0, float("nan"), 3.0], [4.0, 5.0, 6.0]])
     v = x.to("vk")
@@ -133,6 +162,31 @@ def test_cumsum(dtype, shape, dim):
     check(got, want, **red_tol(dtype, x.size(dim)))
 
 
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape,dim", [((5000,), 0), ((3, 2500), 1), ((70, 6), 0), ((4, 3, 1100), 1)])
+def test_16bit_cumsum_and_cumprod_read_their_input_as_it_is(dtype, shape, dim):
+    # cumsum and cumprod read float16 and bfloat16 as they are (scan.slang's
+    # 16-bit variants, #161), accumulating in float32: the bits of the
+    # widening route they replace, in fewer launches.
+    x = make(shape, torch.float32).to(dtype)
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip(f"no {dtype} storage")
+    v = x.to("vk")
+    p = (1 + x.float() / 64).to(dtype).to("vk")  # products that stay finite
+    with on_gpu():
+        before = tv._native.dispatch_count()
+        s = v.cumsum(dim)
+        launches = tv._native.dispatch_count() - before
+        c = p.cumprod(dim)
+        ws = v.float().cumsum(dim).to(dtype)
+        wc = p.float().cumprod(dim).to(dtype)
+    assert s.dtype == dtype and c.dtype == dtype
+    assert torch.equal(s.cpu(), ws.cpu()) and torch.equal(c.cpu(), wc.cpu())
+    check(s, x.cumsum(dim), **red_tol(dtype, x.size(dim)))
+    if x.size(dim) <= 1024:  # one chunk: the scan and the copy into out
+        assert launches <= 2
+
 @pytest.mark.float64
 def test_cumprod():
     x = 1 + 0.001 * make((4, 3000), torch.float64)
@@ -173,3 +227,67 @@ def test_column_reductions_per_thread_mode(dtype):
         with on_gpu():
             got = v.var(0)
         check(got, x.var(0), **red_tol(dtype, 3000))
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("shape,dim", [((5, 300, 4), 1), ((7, 1000), 1), ((1000, 7), 0), ((3, 4, 5), 2)])
+def test_16bit_max_and_argmax_read_their_input_as_it_is(dtype, shape, dim):
+    # max/min/argmax/argmin along a dimension read float16 and bfloat16 in
+    # one argreduce launch (its 16-bit variants), with no widening copy first,
+    # and agree with the CPU on ties, NaN and infinities.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip(f"no {dtype} storage")
+    x = make(shape, torch.float32).mul(3).round().to(dtype)
+    flat = x.view(-1)
+    flat[::37] = float("nan")
+    flat[5::41] = float("inf")
+    flat[9::43] = -float("inf")
+    for t in (x, x.transpose(0, -1)):  # contiguous and strided
+        d = dim if t is x else (len(shape) - 1 - dim if dim in (0, len(shape) - 1) else dim)
+        v = t.to("vk")
+        with on_gpu():
+            before = tv._native.dispatch_count()
+            mv, mi = v.max(d)
+            launches = tv._native.dispatch_count() - before
+            nv, ni = v.min(d, keepdim=True)
+            am, an = v.argmax(d), v.argmin(d)
+        wmv, wmi = t.max(d)
+        wnv, wni = t.min(d, keepdim=True)
+        assert mv.dtype == dtype and nv.dtype == dtype
+        torch.testing.assert_close(mv.cpu(), wmv, equal_nan=True, rtol=0, atol=0)
+        torch.testing.assert_close(nv.cpu(), wnv, equal_nan=True, rtol=0, atol=0)
+        assert torch.equal(mi.cpu(), wmi) and torch.equal(ni.cpu(), wni)
+        assert torch.equal(am.cpu(), t.argmax(d)) and torch.equal(an.cpu(), t.argmin(d))
+        if t is x:
+            assert launches == 1  # one argreduce, writing both outputs (M73); widening and the stores made four
+
+
+def test_reductions_write_their_result_in_place():
+    # A reduction with one pass writes its result into the output itself
+    # (direct_out): one launch, no copy; outputs it cannot use (a dtype that
+    # differs, a strided out, out overlapping the input) still get a copy.
+    x = make((32, 1000), torch.float32)
+    v = x.to("vk")
+    with on_gpu():
+        for f in (lambda t: t.sum(1), lambda t: t.mean(0), lambda t: t.amax(1), lambda t: t.argmax(1),
+                  lambda t: t.max(1), lambda t: t.var(1)):
+            f(v)
+            before = tv._native.dispatch_count()
+            got = f(v)
+            assert tv._native.dispatch_count() - before <= 2  # (var: its mean, then the sum)
+            want = f(x)
+            for g, w in zip(got if isinstance(got, tuple) else (got,), want if isinstance(want, tuple) else (want,)):
+                check(g, w, rtol=1e-5, atol=1e-5)
+        out = torch.empty(64, device="vk")[::2]  # strided: a copy
+        torch.sum(v, 1, out=out)
+        check(out, x.sum(1), rtol=1e-5, atol=1e-5)
+        z = v[:, :32].clone()
+        torch.sum(z, 1, out=z[0])  # overlapping: a copy
+    check(z[0], x[:, :32].sum(1), rtol=1e-5, atol=1e-5)
+    with on_gpu():
+        before = tv._native.dispatch_count()
+        v.sum(1)
+        assert tv._native.dispatch_count() - before == 1
+        before = tv._native.dispatch_count()
+        v.max(1)
+        assert tv._native.dispatch_count() - before == 1

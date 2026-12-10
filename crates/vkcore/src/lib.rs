@@ -265,6 +265,52 @@ impl Runtime {
         self.stream.lock().unwrap().synchronize()
     }
 
+    /// Starts capturing a graph (docs/log/M80): the commands queued from now
+    /// until [`Self::end_capture`] are recorded, not run, and the memory
+    /// allocated meanwhile is pinned to the graph. Returns its id.
+    pub fn begin_capture(&self) -> Result<u64> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // (lock order pool -> stream)
+        let mut pool = self.pool.lock().unwrap();
+        self.stream.lock().unwrap().begin_capture(id)?;
+        pool.begin_capture(id);
+        Ok(id)
+    }
+
+    /// Ends the capture in progress; returns its graph's id.
+    pub fn end_capture(&self) -> Result<u64> {
+        let mut pool = self.pool.lock().unwrap();
+        let id = self.stream.lock().unwrap().end_capture()?;
+        pool.end_capture();
+        Ok(id)
+    }
+
+    /// Abandons the capture in progress, if any (after an error in the
+    /// captured code), releasing its memory and commands.
+    pub fn abort_capture(&self) {
+        let mut pool = self.pool.lock().unwrap();
+        let mut stream = self.stream.lock().unwrap();
+        if let Some(id) = stream.capturing() {
+            stream.abort_capture();
+            pool.release_graph(id);
+        }
+    }
+
+    /// Queues graph `id`'s commands again.
+    pub fn replay(&self, id: u64) -> Result<()> {
+        self.stream.lock().unwrap().replay(id)
+    }
+
+    /// Releases graph `id`: its command buffers (after its last replay) and
+    /// its pinned memory.
+    pub fn release_graph(&self, id: u64) -> Result<()> {
+        let mut pool = self.pool.lock().unwrap();
+        let r = self.stream.lock().unwrap().release_graph(id);
+        pool.release_graph(id);
+        r
+    }
+
     /// Workgroup count and grid stride for a 1-D grid-stride kernel over `n`
     /// elements with `workgroup` threads per group.
     pub fn grid_1d(&self, n: u64, workgroup: u32) -> (u32, u32) {

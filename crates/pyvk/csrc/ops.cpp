@@ -731,6 +731,13 @@ bool act_param_gpu(uint32_t code, const at::Tensor& grad, const at::Tensor& x, a
   check_overlap(out, {&grad, &x});
   check_inplace_shape(out, shape, {&grad, &x});
   resize_elementwise_output(out, shape, like);
+  const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
+  if (label16 != nullptr && grad.scalar_type() == dtype && x.scalar_type() == dtype) {
+    // (16-bit throughout: binary.slang's 16-bit kernel, which computes as the
+    // float32 one does, in one launch where widening took four, #161)
+    launch_strided((std::string("binary_") + label16).c_str(), {code, 0}, out, &grad, &x, params);
+    return true;
+  }
   at::Tensor a = to_dtype(grad, wide), b = to_dtype(x, wide);
   std::string kernel = std::string("binary_") + label;
   with_output(out, wide, [&](const at::Tensor& target) { launch_strided(kernel.c_str(), {code, 0}, target, &a, &b, params); });
@@ -831,6 +838,22 @@ at::Tensor hardtanh_backward(const at::Tensor& grad, const at::Tensor& self, con
   return hardtanh_backward_out(grad, self, min_val, max_val, out);
 }
 
+// relu's backward among others: grad where self > threshold, else 0 (NaN
+// self keeps grad), compared in float32 for 16-bit and float32 inputs, as the
+// CPU does, with the threshold unrounded to the dtype.
+at::Tensor& threshold_backward_out(const at::Tensor& grad, const at::Tensor& self, const at::Scalar& threshold,
+                                   at::Tensor& grad_input) {
+  if (!act_param_gpu(op::BINARY_THRESHOLD_BACKWARD, grad, self, grad_input, {threshold})) {
+    on_cpu("aten::threshold_backward", "grad_input", grad, self, threshold, grad_input);
+  }
+  return grad_input;
+}
+
+at::Tensor threshold_backward(const at::Tensor& grad, const at::Tensor& self, const at::Scalar& threshold) {
+  at::Tensor out = act_result(grad, self);
+  return threshold_backward_out(grad, self, threshold, out);
+}
+
 at::Tensor& leaky_relu_backward_out(const at::Tensor& grad, const at::Tensor& self, const at::Scalar& negative_slope,
                                     bool self_is_result, at::Tensor& grad_input) {
   // (the CPU's check)
@@ -904,6 +927,15 @@ at::Tensor& pow_scalar_out(const at::Tensor& self, const at::Scalar& exponent, a
   if (at::isFloatingType(self.scalar_type()) && !exponent.isComplex() && exponent.toDouble() == 0.5 &&
       out.scalar_type() == self.scalar_type() && is_vk(self) && is_vk(out)) {
     return at::sqrt_out(out, self);  // (the CPU's x ** 0.5 is its sqrt)
+  }
+  if (at::isFloatingType(self.scalar_type()) && !exponent.isComplex() &&
+      (exponent.toDouble() == -0.5 || exponent.toDouble() == -2.0) && out.scalar_type() == self.scalar_type() &&
+      is_vk(self) && is_vk(out)) {
+    // (the CPU's x ** -0.5 is its rsqrt, 1 / sqrt(x), and x ** -2 is 1 / (x * x): #54)
+    at::Tensor r = exponent.toDouble() == -0.5 ? at::rsqrt(self) : at::reciprocal(at::mul(self, self));
+    at::native::resize_output(out, r.sizes());
+    out.copy_(r);
+    return out;
   }
   if (self.is_complex() && out.scalar_type() == self.scalar_type() && is_vk(self) && is_vk(out) &&
       (exponent.equal(2.0) || exponent.equal(3.0) || exponent.equal(-2.0))) {
@@ -1114,6 +1146,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
   m.impl("elu_backward", &vk::elu_backward);
   m.impl("elu_backward.grad_input", &elu_backward_out);
   m.impl("hardtanh_backward", &vk::hardtanh_backward);
+  m.impl("threshold_backward", &vk::threshold_backward);
+  m.impl("threshold_backward.grad_input", &threshold_backward_out);
   m.impl("hardtanh_backward.grad_input", &hardtanh_backward_out);
   m.impl("leaky_relu_backward", &vk::leaky_relu_backward);
   m.impl("leaky_relu_backward.grad_input", &leaky_relu_backward_out);

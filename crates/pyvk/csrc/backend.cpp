@@ -1978,6 +1978,12 @@ extern "C" int vkt_take_device_error() {
   return vk::take_device_error();
 }
 
+// Before a graph capture (graphs.py): the device's error word exists, as its
+// first user creates it with a synchronize, which a capture refuses.
+extern "C" void vkt_prepare_capture() {
+  (void)vk::device_error_address();
+}
+
 // Frees the device error word (called before the runtime shuts down).
 extern "C" void vkt_release_device_error_word() {
   if (vk::g_error_word != nullptr) {

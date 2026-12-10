@@ -9,7 +9,7 @@
 //! host itself must synchronize the stream before reading or writing memory
 //! that queued GPU work touches.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use ash::vk;
@@ -205,6 +205,15 @@ pub struct Pool {
     /// heap full): tensors' new blocks are unmapped until a mapped block is
     /// released, rather than each first failing a mapped allocation.
     mapped_full: bool,
+    /// The graph being captured (stream.rs; docs/log/M80), if any: the
+    /// allocations made meanwhile are pinned to it.
+    capturing: Option<u64>,
+    /// Pinned allocations (GPU address -> graph): a graph's replays write
+    /// them, so freeing one keeps its memory until the graph is released.
+    pins: HashMap<u64, u64>,
+    /// Pinned allocations freed, by graph: returned to the pool when the
+    /// graph is released.
+    held: HashMap<u64, Vec<Allocation>>,
 }
 
 /// What a GPU address points into (see [`Pool::locate`]).
@@ -224,7 +233,17 @@ unsafe impl Send for Pool {}
 
 impl Pool {
     pub fn new(ctx: Arc<Context>) -> Self {
-        Self { ctx, blocks: Vec::new(), allocated: 0, peak: 0, live: BTreeMap::new(), mapped_full: false }
+        Self {
+            ctx,
+            blocks: Vec::new(),
+            allocated: 0,
+            peak: 0,
+            live: BTreeMap::new(),
+            mapped_full: false,
+            capturing: None,
+            pins: HashMap::new(),
+            held: HashMap::new(),
+        }
     }
 
     /// Sub-allocates `size` bytes for a tensor: in mapped memory, or once
@@ -233,6 +252,21 @@ impl Pool {
     /// has room. Releasing cached blocks first calls `wait_idle`, which must
     /// wait for queued GPU work: a freed allocation may still be in use by it.
     pub fn alloc(&mut self, size: u64, wait_idle: &mut dyn FnMut() -> Result<()>) -> Result<Allocation> {
+        if let Some(g) = self.capturing {
+            // While capturing, memory the capture freed is reused for a later
+            // allocation of the same size, the most recently freed first, as
+            // the free lists would give it in eager mode: the graph's own
+            // barriers order the two uses, and its kernels then overlap as
+            // the same step's would eagerly (docs/log/M80).
+            let rounded = round_up(size.max(1), ALIGNMENT);
+            if let Some(list) = self.held.get_mut(&g) {
+                if let Some(i) = list.iter().rposition(|a| a.size == rounded) {
+                    let a = list.remove(i);
+                    self.pins.insert(a.address, g);
+                    return Ok(a);
+                }
+            }
+        }
         let unmapped_ok = cfg!(target_pointer_width = "64");
         let order: &[Placement] = if all_unmapped() && unmapped_ok {
             &[Placement::Unmapped]
@@ -376,6 +410,9 @@ impl Pool {
         self.allocated += size;
         self.peak = self.peak.max(self.allocated);
         self.live.insert(block.address + offset, size);
+        if let Some(g) = self.capturing {
+            self.pins.insert(block.address + offset, g);
+        }
         Some(Allocation {
             block: i as u32,
             offset,
@@ -388,6 +425,46 @@ impl Pool {
     }
 
     pub fn free(&mut self, a: Allocation) {
+        if let Some(&g) = self.pins.get(&a.address) {
+            // (a graph's memory: kept, still counted as allocated, until the
+            // graph is released)
+            self.pins.remove(&a.address);
+            self.held.entry(g).or_default().push(a);
+            return;
+        }
+        self.release(a);
+    }
+
+    /// Starts pinning new allocations to graph `id` (see [`Self::free`]).
+    pub fn begin_capture(&mut self, id: u64) {
+        self.capturing = Some(id);
+    }
+
+    /// Stops pinning new allocations (those made since
+    /// [`Self::begin_capture`] stay pinned).
+    pub fn end_capture(&mut self) {
+        self.capturing = None;
+    }
+
+    /// Graph `id` is gone: its pinned allocations become ordinary ones, and
+    /// those already freed return to the pool (stream-ordered, as any free:
+    /// its queued replays finish before later commands reuse the memory).
+    pub fn release_graph(&mut self, id: u64) {
+        if self.capturing == Some(id) {
+            self.capturing = None;
+        }
+        self.pins.retain(|_, g| *g != id);
+        for a in self.held.remove(&id).unwrap_or_default() {
+            self.release(a);
+        }
+    }
+
+    /// Bytes of freed allocations kept for graphs, and pinned live ones.
+    pub fn graph_memory(&self) -> (u64, usize) {
+        (self.held.values().flatten().map(|a| a.size).sum(), self.pins.len())
+    }
+
+    fn release(&mut self, a: Allocation) {
         let block = self.blocks[a.block as usize].as_mut().expect("allocation from a released block");
         block.ranges.free(a.offset - block.guard, a.size);
         self.allocated -= a.size;

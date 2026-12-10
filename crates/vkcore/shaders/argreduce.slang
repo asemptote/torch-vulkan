@@ -1,10 +1,27 @@
-// axis T: f32=float f64=double i32=int i64=I64
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float
 //
 // (value, index) reduction for argmax/argmin and max/min along a dim. Same
 // chunking scheme as reduce.slang: each workgroup writes the best
 // (value, index) of its chunk; later passes (LEVEL0 = 0) reduce those pairs,
 // reading indices from in_idx. Ties and NaNs resolve to the smallest index,
 // matching PyTorch (NaN counts as the maximum and the minimum).
+//
+// f16 and bf16: in and out are 16-bit tensors, read as float32 and compared
+// there (the values written back are 16-bit values, so exact); before, the
+// input was widened to a float32 copy first and the values narrowed after
+// (#161), the same bits in three launches and twice the memory.
+
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+typedef S16 X;  // in, out
+#define LOAD(v) load16(v)
+#define STORE(v) store16(v)
+#else
+typedef T X;
+#define LOAD(v) (v)
+#define STORE(v) (v)
+#endif
 
 #include "_int64.slang"  // (the i64 variant's T: _int64.slang)
 #include "opcodes.slang"
@@ -12,8 +29,8 @@
 
 struct Params
 {
-    T* in;              // 0
-    T* out;             // 8   values: partials [n_out, nchunks] or results [n_out]
+    X* in;              // 0
+    X* out;             // 8   values: partials [n_out, nchunks] or results [n_out]
     i64w* out_idx;      // 16  indices, same layout (int64 as words: _wide.slang)
     i64w* in_idx;       // 24  indices of `in` when LEVEL0 == 0
     uint ond;           // 32
@@ -35,7 +52,9 @@ struct Params
 [vk::constant_id(0)] const int OP = ARGREDUCE_MAX;
 [vk::constant_id(1)] const int LEVEL0 = 1;
 // One thread per (output, chunk) instead of a workgroup: for many outputs of
-// a few elements each (a workgroup would leave most of its lanes idle).
+// a few elements each (a workgroup would leave most of its lanes idle), and
+// for strided reduced dims with adjacent outputs (e.g. argmax over a column:
+// neighbouring threads read neighbouring addresses), as in reduce.slang.
 [vk::constant_id(2)] const int PER_THREAD = 0;
 
 static const uint WG = 256;
@@ -81,10 +100,13 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     uint work = p.n_out * p.nchunks;
     if (PER_THREAD != 0)
     {
-        for (uint w = gid.x * WG + tid.x; w < work; w += p.ngroups * WG)
+        for (uint t = gid.x * WG + tid.x; t < work; t += p.ngroups * WG)
         {
-            uint o = w / p.nchunks;
-            uint c = w % p.nchunks;
+            // Adjacent threads take adjacent outputs (coalesced reads); the
+            // partials go out as [n_out, nchunks], as the next pass reads them.
+            uint o = t % p.n_out;
+            uint c = t / p.n_out;
+            uint w = o * p.nchunks + c;
             int base = offset(o, p.ond, p.osz, p.ost);
             uint end = min((c + 1) * p.chunk, p.n_red);
             T bv = T(0);
@@ -92,7 +114,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             for (uint i = c * p.chunk; i < end; i++)
             {
                 int at = base + offset(i, p.rnd, p.rsz, p.rst);
-                T v = p.in[at];
+                T v = LOAD(p.in[at]);
                 int idx = LEVEL0 != 0 ? int(i) : i64w_int(p.in_idx[at]);
                 if (better(bv, bi, v, idx))
                 {
@@ -100,7 +122,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                     bi = idx;
                 }
             }
-            p.out[w] = bv;
+            p.out[w] = STORE(bv);
             p.out_idx[w] = i64w_from(bi);
         }
         return;
@@ -116,7 +138,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         for (uint i = c * p.chunk + tid.x; i < end; i += WG)
         {
             int at = base + offset(i, p.rnd, p.rsz, p.rst);
-            T v = p.in[at];
+            T v = LOAD(p.in[at]);
             int idx = LEVEL0 != 0 ? int(i) : i64w_int(p.in_idx[at]);
             if (better(bv, bi, v, idx))
             {
@@ -138,7 +160,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         }
         if (tid.x == 0)
         {
-            p.out[w] = svalue[0];
+            p.out[w] = STORE(svalue[0]);
             p.out_idx[w] = i64w_from(sindex[0]);
         }
         GroupMemoryBarrierWithGroupSync();

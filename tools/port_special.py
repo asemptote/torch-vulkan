@@ -192,6 +192,92 @@ FT polevl<let N : int>(FT x, FT c[N], int len)
 """
 
 
+# The special cases at the top of calc_igamma and calc_igammac (negative, zero
+# and infinite arguments), as ATen writes them, applied instead as selects
+# after the general part. With ATen's early returns, AMD's Windows driver gave
+# NaN for every float64 igamma and igammac, and for float32 igamma where it
+# takes 1 - igammac (through calc_igamma's inlined copy of calc_igammac's
+# special cases). Selected at the end, the results are right (#151; the same
+# kind of fix as acos64's in #154). calc_igamma's 1 - igammac calls only the
+# general part: its arguments are past the special cases there.
+IGAM_SPECIAL = {
+    "calc_igamma": ("""  if ((x < 0) || (a < 0)) {
+
+    return m_nan();
+  }
+  else if (a == 0) {
+    if (x > 0) {
+      return LIT(1.0);
+    }
+    else {
+      return m_nan();
+    }
+  }
+  else if (x == 0) {
+    return LIT(0.0);
+  }
+  else if (isinf(a)) {
+    if (isinf(x)) {
+      return m_nan();
+    }
+    return LIT(0.0);
+  }
+  else if (isinf(x)) {
+    return LIT(1.0);
+  }
+""", ("LIT(1.0)", "LIT(0.0)", "LIT(0.0)", "LIT(1.0)")),
+    "calc_igammac": ("""  if ((x < 0) || (a < 0)) {
+
+    return m_nan();
+  }
+  else if (a == 0) {
+    if (x > 0) {
+      return LIT(0.0);
+    }
+    else {
+      return m_nan();
+    }
+  }
+  else if (x == 0) {
+    return LIT(1.0);
+  }
+  else if (isinf(a)) {
+    if (isinf(x)) {
+      return m_nan();
+    }
+    return LIT(1.0);
+  }
+  else if (isinf(x)) {
+    return LIT(0.0);
+  }
+""", ("LIT(0.0)", "LIT(1.0)", "LIT(1.0)", "LIT(0.0)")),
+}
+
+
+def igam_special_last(name, code):
+    """calc_igamma or calc_igammac as _<name>_general, without the special
+    cases, and a wrapper that selects their values (see IGAM_SPECIAL)."""
+    prologue, (a0, x0, ainf, xinf) = IGAM_SPECIAL[name]
+    # (matched up to whitespace)
+    pattern = r"\s*".join(re.escape(t) for t in prologue.split())
+    code, found = re.subn(pattern, "", code)
+    assert found == 1, f"{name}: ATen's special cases changed; review IGAM_SPECIAL"
+    code = code.replace(f"FT {name}(FT a, FT x)", f"static FT _{name}_general(FT a, FT x)")
+    code = code.replace("calc_igammac(a, x)", "_calc_igammac_general(a, x)")
+    return code.rstrip() + f"""
+
+FT {name}(FT a, FT x) {{
+  // (ATen's special cases, selected after the general part: #151)
+  FT r = _{name}_general(a, x);
+  r = isinf(x) ? {xinf} : r;
+  r = isinf(a) ? (isinf(x) ? m_nan() : {ainf}) : r;
+  r = x == 0 ? {x0} : r;
+  r = a == 0 ? (x > 0 ? {a0} : m_nan()) : r;
+  return (x < 0) || (a < 0) ? m_nan() : r;
+}}
+"""
+
+
 def tabulate_erfcx(out):
     """erfcx_y100's 100-case switch of degree-6 polynomials as a coefficient
     table: some drivers crash compiling the switch in float64."""
@@ -247,6 +333,8 @@ def main():
             code = head + "{" + rest + "\n" + re.sub(r"(?<=[^\w])" + name + r"\((?=-)", name + "_once(", code)
         if name == "trigamma":
             code = code.replace("double", "FT")
+        if name in IGAM_SPECIAL:
+            code = igam_special_last(name, code)
         # Loops whose exit depends on the arguments get an iteration cap: a GPU
         # kernel that never finishes hangs the device (no watchdog on most
         # Linux compute drivers), and driver float optimizations may treat

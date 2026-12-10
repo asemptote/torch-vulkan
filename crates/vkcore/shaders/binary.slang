@@ -181,6 +181,7 @@ T apply(T a, T b)
         return b <= -delta ? -norm * a * delta : (b >= delta ? norm * a * delta : norm * b * a);
     }
     case BINARY_LEAKY_RELU_BACKWARD: return b > T(0) ? a : a * T(alpha());
+    case BINARY_THRESHOLD_BACKWARD: return b <= T(alpha()) ? T(0) : a;  // (relu's backward: threshold 0)
     case BINARY_LOGIT_BACKWARD: {  // alpha: eps (< 0: none), beta: 1 - eps
         if (T(alpha()) < T(0))
             return (b < T(0) || b > T(1)) ? m_nan() : ((b == T(0) || b == T(1)) ? a * m_inf() : a / (b * (T(1) - b)));
