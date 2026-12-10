@@ -25,6 +25,12 @@ torch-vulkan's device: a script can look at the list and then set
 The choice is a pure function, `vkcore::choose_device`, over the devices'
 names and kinds, so its unit tests need no GPU.
 
+`vk:1` and up are now errors. Before, `torch.empty(3, device="vk:1")` and
+`.to("vk:1")` quietly gave a tensor on `vk:0`: the empty kernels ignored the
+device index, and the device guard's `exchangeDevice` did not check it as
+`setDevice` did. Both check it now, with a message that points to
+`TORCH_VK_DEVICE`.
+
 ## Why an index into the loader's order
 
 The loader's order is the one `vulkaninfo --summary` prints, and it does not
@@ -47,7 +53,8 @@ then becomes the order and selection of the visible devices, as
 
 `choose_device`'s unit tests (cargo test): the default order, indices, names
 and the error's listing. `tests/python/test_device_select.py` checks that
-`physical_devices()` lists the current device, and runs subprocesses that
+`physical_devices()` lists the current device, that `vk:1` is an error, and
+runs subprocesses that
 choose it by index, by its name in capitals and by part of its name, and two
 that choose no device. They choose only the device the tests already run
 on, since other devices the loader lists may not run torch-vulkan.

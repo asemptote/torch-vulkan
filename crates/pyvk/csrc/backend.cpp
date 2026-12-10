@@ -356,10 +356,14 @@ namespace {
 
 struct VkGuardImpl final : c10::impl::DeviceGuardImplInterface {
   c10::DeviceType type() const override { return kDevice; }
-  c10::Device exchangeDevice(c10::Device) const override { return {kDevice, 0}; }
+  c10::Device exchangeDevice(c10::Device d) const override {
+    setDevice(d);
+    return {kDevice, 0};
+  }
   c10::Device getDevice() const override { return {kDevice, 0}; }
   void setDevice(c10::Device d) const override {
-    TORCH_CHECK(d.index() <= 0, "torch_vulkan: only device vk:0 exists");
+    TORCH_CHECK(d.index() <= 0, "torch_vulkan: only device vk:0 exists (one device per process: TORCH_VK_DEVICE "
+                                "chooses which of physical_devices() it is)");
   }
   void uncheckedSetDevice(c10::Device) const noexcept override {}
   c10::Stream getStream(c10::Device) const override { return c10::Stream(c10::Stream::DEFAULT, {kDevice, 0}); }
@@ -459,9 +463,16 @@ void check_dtype_supported(at::ScalarType t) {
   }
 }
 
+// One device per process for now (#70): vk:1 and up are errors, not vk:0.
+static void check_device_index(std::optional<at::Device> device) {
+  TORCH_CHECK(!device.has_value() || device->index() <= 0, "torch_vulkan: only device vk:0 exists (one device per process: "
+              "TORCH_VK_DEVICE chooses which of physical_devices() it is)");
+}
+
 at::Tensor empty_memory_format(at::IntArrayRef size, std::optional<at::ScalarType> dtype, std::optional<at::Layout>,
-                               std::optional<at::Device>, std::optional<bool>,
+                               std::optional<at::Device> device, std::optional<bool>,
                                std::optional<at::MemoryFormat> memory_format) {
+  check_device_index(device);
   check_dtype_supported(c10::dtype_or_default(dtype));
   at::Tensor t = at::detail::empty_generic(size, allocator(), c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
                                            c10::dtype_or_default(dtype), memory_format);
@@ -470,7 +481,8 @@ at::Tensor empty_memory_format(at::IntArrayRef size, std::optional<at::ScalarTyp
 }
 
 at::Tensor empty_strided(at::IntArrayRef size, at::IntArrayRef stride, std::optional<at::ScalarType> dtype,
-                         std::optional<at::Layout>, std::optional<at::Device>, std::optional<bool>) {
+                         std::optional<at::Layout>, std::optional<at::Device> device, std::optional<bool>) {
+  check_device_index(device);
   check_dtype_supported(c10::dtype_or_default(dtype));
   at::Tensor t = at::detail::empty_strided_generic(size, stride, allocator(),
                                                    c10::DispatchKeySet(c10::DispatchKey::PrivateUse1),
