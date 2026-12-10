@@ -108,6 +108,16 @@ fn bounded_queued_time() -> Result<()> {
     }
     let n = 1 << 22;
     let y = rt.alloc(n as u64 * 8)?;
+    // (Cold costs kept out of the timed runs: the buffer's pages touched by
+    // the host, and the kernel run once at another size, another cost class.
+    // On lavapipe, whose memory is the host's, the first run otherwise pays
+    // for page faults, and the estimate, which a slower run replaces and a
+    // faster one only halves the gap to, stayed 2.6x the time alone.)
+    if y.mapped {
+        unsafe { y.as_slice_mut::<f64>() }.fill(0.0);
+    }
+    fill(&rt, y.address, 0.0, 1 << 10)?;
+    rt.synchronize()?;
     // Timed at its 1st, 2nd and 4th runs: the estimate is then known.
     let mut wall = f64::MAX;
     for i in 0..4 {
