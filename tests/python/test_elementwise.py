@@ -181,11 +181,10 @@ def test_every_float16_widens_as_the_cpu():
 
 
 def test_float16_narrowing_rounds_as_the_cpu():
-    # float32 -> float16 through the cast kernel (_half.slang's f16_bits_rne,
-    # without branches since M122): at, just below and just above every
-    # midpoint between neighbouring float16 values (ties to even), around
-    # the overflow threshold 65520, and for random bit patterns: the CPU's
-    # bits, NaN aside.
+    # float32 -> float16 through the cast kernel (_half.slang's f16_bits_rne):
+    # at, just below and just above every midpoint between neighbouring
+    # float16 values (ties to even), around the overflow threshold 65520,
+    # and for random bit patterns: the CPU's bits, NaN aside.
     h = torch.arange(0, 0x7C00, dtype=torch.int32).to(torch.int16).view(torch.float16).float()
     lo, hi = h[:-1], h[1:]
     mid = (lo + hi) / 2  # (exact: float16 has 11 significant bits)

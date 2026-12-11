@@ -6,26 +6,34 @@
 
 uint f16_bits_rne32(float f)
 {
-    // Without branches (as f32_from_f16_bits below): both roundings are
-    // computed on the bits and one selected (M122; the normal case as
-    // F. Giesen's float_to_half_fast3_rtne).
-    // - Normal halves: the exponent rebiased, then the 13 dropped bits
-    //   rounded to nearest even on the integer (0xfff plus the kept part's
-    //   lowest bit), a carry running into the exponent: 65520 and up become
-    //   inf (0x7c00), as they should.
-    // - Subnormal halves and zero (|f| < 2^-14): the float32 mantissa with
-    //   its leading 1, shifted right by s = 126 - e (at most 31: below
-    //   2^-25 everything rounds to 0), rounded to nearest even the same way.
-    // - 65536 and up: inf; NaN: the quiet NaN 0x7e00.
     uint x = bit_cast<uint>(f);
     uint sign = (x >> 16) & 0x8000u;
     uint ax = x & 0x7fffffffu;
-    uint normal = (ax + 0xc8000fffu + ((ax >> 13) & 1u)) >> 13;  // (0xc8000000: (15 - 127) << 23)
-    uint s = min(126u - min(ax >> 23, 126u), 31u);
-    uint mant = (ax & 0x7fffffu) | 0x800000u;
-    uint subnormal = (mant + ((1u << s) >> 1) - 1u + ((mant >> s) & 1u)) >> s;
-    uint q = select(ax < 0x38800000u, subnormal, normal);
-    q = select(ax >= 0x47800000u, select(ax > 0x7f800000u, 0x7e00u, 0x7c00u), q);
+    if (ax >= 0x7f800000u)
+        return sign | (ax > 0x7f800000u ? 0x7e00u : 0x7c00u);  // NaN, inf
+    if (ax >= 0x477ff000u)
+        return sign | 0x7c00u;  // >= 65520 rounds to inf
+    uint e = ax >> 23;
+    uint q, rem, halfway;
+    if (ax >= 0x38800000u)
+    {  // normal half
+        uint mant = ax & 0x7fffffu;
+        q = ((e - 112u) << 10) | (mant >> 13);
+        rem = mant & 0x1fffu;
+        halfway = 0x1000u;
+    }
+    else
+    {  // subnormal half (or zero): units of 2^-24
+        if (e < 102u)
+            return sign;
+        uint mant = (ax & 0x7fffffu) | 0x800000u;
+        uint s = 126u - e;
+        q = mant >> s;
+        rem = mant & ((1u << s) - 1u);
+        halfway = 1u << (s - 1u);
+    }
+    if (rem > halfway || (rem == halfway && (q & 1u) != 0u))
+        q += 1u;  // a carry into the exponent is still correct
     return sign | q;
 }
 
