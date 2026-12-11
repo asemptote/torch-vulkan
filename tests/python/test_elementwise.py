@@ -180,6 +180,31 @@ def test_every_float16_widens_as_the_cpu():
         assert got[nan].isnan().all()
 
 
+def test_float16_narrowing_rounds_as_the_cpu():
+    # float32 -> float16 through the cast kernel (_half.slang's f16_bits_rne):
+    # at, just below and just above every midpoint between neighbouring
+    # float16 values (ties to even), around the overflow threshold 65520,
+    # and for random bit patterns: the CPU's bits, NaN aside.
+    h = torch.arange(0, 0x7C00, dtype=torch.int32).to(torch.int16).view(torch.float16).float()
+    lo, hi = h[:-1], h[1:]
+    mid = (lo + hi) / 2  # (exact: float16 has 11 significant bits)
+    i32 = torch.int32
+    up = (mid.view(i32) + 1).view(torch.float32)
+    down = (mid.view(i32) - 1).view(torch.float32)
+    edge = torch.tensor([65504.0, 65519.0, 65519.996, 65520.0, 65520.004, 65536.0, 1e10, 2.0 ** -25,
+                         2.0 ** -25 * 1.0000001, 2.0 ** -26, 3 * 2.0 ** -26, 2.0 ** -14 - 2.0 ** -25])
+    rnd = torch.randint(-(1 << 31), 1 << 31, (1 << 20,), dtype=torch.int64,
+                        generator=torch.Generator().manual_seed(122)).to(i32).view(torch.float32)
+    x = torch.cat([h, mid, up, down, edge, rnd])
+    x = torch.cat([x, -x])
+    nan = x.isnan()
+    with on_gpu():
+        got = x.to("vk").half().cpu()
+    want = x.half()
+    assert torch.equal(got.view(torch.int16)[~nan], want.view(torch.int16)[~nan])
+    assert got[nan].isnan().all()
+
+
 def test_casts_keep_denormals():
     # (issue #126) conversions between float types give the CPU's bits for
     # values that are, come from or round to float32 or float16 denormals,
@@ -392,6 +417,38 @@ def test_16bit_elementwise_one_launch(dtype, name):
     assert tv._native.dispatch_count() - before == 1, name
     want = f(x.float(), y.float(), z.float()).to(dtype)
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_vectors_and_strided_agree(dtype):
+    # Contiguous float16/bfloat16 unary and binary ops whose length is a
+    # multiple of 4 run four values per uint2 (f16v, bf16v; M122); lengths
+    # that are not, unaligned starts (x[1:]) and strided views run the
+    # one-value kernels. The two give the same bits, NaN included.
+    # (test_16bit_elementwise_one_launch, 1008 contiguous values, checks the
+    # vector kernels against the CPU's float32 op rounded once. The CPU is no
+    # reference at lengths like these: its scalar tail can differ from its
+    # vectorised body, e.g. in the sign of gelu(-0) or a fused multiply-add.)
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    ops = {k: _ONE_LAUNCH_OPS[k] for k in ["add", "add alpha", "mul scalar", "div scalar", "maximum", "relu",
+                                            "sigmoid", "gelu", "silu", "hardtanh"]}
+    g = torch.Generator().manual_seed(122)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
+    bits = lambda t: t.cpu().view(torch.int16)
+
+    def strided(t):  # (the same values through a stride-2 view: the one-value kernels)
+        return torch.empty(t.numel(), 2, dtype=t.dtype, device=t.device)[:, 0].copy_(t)
+
+    for n in [4, 12, 1001, 4100]:
+        x, y = (torch.cat([special, torch.randn(n + 1, generator=g) * 3])[:n + 1].to(dtype) for _ in range(2))
+        xv, yv = x.to("vk"), y.to("vk")
+        for name, f in ops.items():
+            for case, (a, b) in {"contiguous": (xv[:n], yv[:n]), "unaligned": (xv[1:], yv[1:])}.items():
+                with on_gpu():
+                    got = f(a, b, None)
+                    one = f(strided(a), b, None)
+                assert torch.equal(bits(got), bits(one)), (name, n, case)
 
 
 _MIXED_OPS = {

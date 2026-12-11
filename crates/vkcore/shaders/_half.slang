@@ -4,15 +4,15 @@
 
 #pragma once
 
-uint16_t f16_bits_rne(float f)
+uint f16_bits_rne32(float f)
 {
     uint x = bit_cast<uint>(f);
     uint sign = (x >> 16) & 0x8000u;
     uint ax = x & 0x7fffffffu;
     if (ax >= 0x7f800000u)
-        return uint16_t(sign | (ax > 0x7f800000u ? 0x7e00u : 0x7c00u));  // NaN, inf
+        return sign | (ax > 0x7f800000u ? 0x7e00u : 0x7c00u);  // NaN, inf
     if (ax >= 0x477ff000u)
-        return uint16_t(sign | 0x7c00u);  // >= 65520 rounds to inf
+        return sign | 0x7c00u;  // >= 65520 rounds to inf
     uint e = ax >> 23;
     uint q, rem, halfway;
     if (ax >= 0x38800000u)
@@ -25,7 +25,7 @@ uint16_t f16_bits_rne(float f)
     else
     {  // subnormal half (or zero): units of 2^-24
         if (e < 102u)
-            return uint16_t(sign);
+            return sign;
         uint mant = (ax & 0x7fffffu) | 0x800000u;
         uint s = 126u - e;
         q = mant >> s;
@@ -34,7 +34,13 @@ uint16_t f16_bits_rne(float f)
     }
     if (rem > halfway || (rem == halfway && (q & 1u) != 0u))
         q += 1u;  // a carry into the exponent is still correct
-    return uint16_t(sign | q);
+    return sign | q;
+}
+
+// (the same as a 16-bit value)
+uint16_t f16_bits_rne(float f)
+{
+    return uint16_t(f16_bits_rne32(f));
 }
 
 half to_half(float f)
