@@ -55,7 +55,7 @@ def test_correctly_rounded(fn):
 @pytest.mark.parametrize("fn", ["exp", "log"])
 def test_special_values(fn):
     inf, nan = float("inf"), float("nan")
-    x = torch.tensor([0.0, -0.0, inf, -inf, nan, -1.0, 1.0, -2.0**-149])
+    x = torch.tensor([0.0, -0.0, inf, -inf, nan, -1.0, 1.0, -2.0**-149, -3.5, -1e-30, -1e30, -2.0**-130])
     with on_gpu():
         got = getattr(torch, fn)(x.to("vk")).cpu()
     want = getattr(torch, fn)(x)

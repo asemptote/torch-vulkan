@@ -291,7 +291,7 @@ float cr32_round_any(float2 s, float eps, out bool ok)
 float log_cr32(float x)
 {
     uint u = bit_cast<uint>(x);
-    if (u >= 0x7f800000u) return x + x;  // +inf, NaN (and negatives below)
+    if (u == 0x7f800000u || (u & 0x7fffffffu) > 0x7f800000u) return x + x;  // +inf, NaN
     if ((u & 0x7fffffffu) == 0u) return -f32_inf();
     if ((u >> 31) != 0u) return f32_nan();
     if (u == 0x3f800000u) return 0.0f;
