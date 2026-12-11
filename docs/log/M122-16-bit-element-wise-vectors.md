@@ -74,4 +74,17 @@ which is why some rates exceed its memory bandwidth. At 2^20 elements,
 where launch overhead counts more, float16 add went from 424 to 756 GB/s,
 relu from 311 to 582, and bfloat16 exp from 303 to 524.
 
-AMD_RESULTS
+An AMD integrated GPU (Radeon, Windows), measured the same way:
+
+| op | float16 off | float16 on | bfloat16 off | bfloat16 on |
+|---|--:|--:|--:|--:|
+| add | 56 | 70 | 57 | 68 |
+| mul_ (scalar) | 54 | 67 | 55 | 67 |
+| sigmoid | 29 | 38 | 32 | 49 |
+| gelu | 14 | 16 | 15 | 17 |
+| exp | 45 | 67 | 55 | 67 |
+| relu | 53 | 67 | 57 | 68 |
+
+About 70 GB/s is this machine's memory bandwidth (float32 reaches the same
+rates), so the vector kernels take 16-bit element-wise ops to it. At 2^20
+elements, float16 add went from 35 to 58 GB/s and exp from 22 to 40.
