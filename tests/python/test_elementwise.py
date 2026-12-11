@@ -424,31 +424,31 @@ def test_16bit_vectors_and_strided_agree(dtype):
     # Contiguous float16/bfloat16 unary and binary ops whose length is a
     # multiple of 4 run four values per uint2 (f16v, bf16v; M122); lengths
     # that are not, unaligned starts (x[1:]) and strided views run the
-    # one-value kernels. All give the bits of the float32 op rounded once.
+    # one-value kernels. The two give the same bits, NaN included.
+    # (test_16bit_elementwise_one_launch, 1008 contiguous values, checks the
+    # vector kernels against the CPU's float32 op rounded once. The CPU is no
+    # reference at lengths like these: its scalar tail can differ from its
+    # vectorised body, e.g. in the sign of gelu(-0) or a fused multiply-add.)
     if not tv._native.capabilities() & _HALF16[dtype]:
         pytest.skip("no 16-bit storage kernels for this dtype on this device")
     ops = {k: _ONE_LAUNCH_OPS[k] for k in ["add", "add alpha", "mul scalar", "div scalar", "maximum", "relu",
                                             "sigmoid", "gelu", "silu", "hardtanh"]}
     g = torch.Generator().manual_seed(122)
     special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
+    bits = lambda t: t.cpu().view(torch.int16)
+
+    def strided(t):  # (the same values through a stride-2 view: the one-value kernels)
+        return torch.empty(t.numel(), 2, dtype=t.dtype, device=t.device)[:, 0].copy_(t)
+
     for n in [4, 12, 1001, 4100]:
         x, y = (torch.cat([special, torch.randn(n + 1, generator=g) * 3])[:n + 1].to(dtype) for _ in range(2))
         xv, yv = x.to("vk"), y.to("vk")
-        wide = torch.empty(n, 2, dtype=dtype, device="vk")
-        cases = {
-            "contiguous": (xv[:n], yv[:n]),
-            "unaligned": (xv[1:], yv[1:]),
-            "strided": (wide[:, 0].copy_(xv[:n]), yv[:n]),
-        }
         for name, f in ops.items():
-            want = {"unaligned": f(x[1:].float(), y[1:].float(), None).to(dtype)}
-            want["contiguous"] = want["strided"] = f(x[:n].float(), y[:n].float(), None).to(dtype)
-            for case, (a, b) in cases.items():
+            for case, (a, b) in {"contiguous": (xv[:n], yv[:n]), "unaligned": (xv[1:], yv[1:])}.items():
                 with on_gpu():
-                    got = f(a, b, None).cpu()
-                nan = want[case].isnan()  # (NaN's payload is the kernel's: 0x7e00, not the CPU's)
-                assert torch.equal(got.view(torch.int16)[~nan], want[case].view(torch.int16)[~nan]), (name, n, case)
-                assert got[nan].isnan().all(), (name, n, case)
+                    got = f(a, b, None)
+                    one = f(strided(a), b, None)
+                assert torch.equal(bits(got), bits(one)), (name, n, case)
 
 
 _MIXED_OPS = {

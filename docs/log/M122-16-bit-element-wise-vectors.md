@@ -30,7 +30,11 @@ The vector kernels convert on 32-bit words: `load16_bits` and
 16-bit types, so they declare none of the 16-bit capabilities (a Rust test
 checks this), and give the bits the one-value kernels give.
 
-RESULTS_ROUNDING
+The float16 rounding keeps its branches. A version without branches
+(Giesen's normal case plus an integer subnormal path; it matched the CPU on
+every float32 bit pattern) measured the same in the vector kernels on the
+L40S, within 3 %, as M81 had found for the one-value kernels. So only its
+return type changed.
 
 ## Tests
 
@@ -47,4 +51,22 @@ RESULTS_ROUNDING
 
 ## Measured
 
-RESULTS
+L40S, 2^24 elements, GB/s counted as bytes read plus written, three
+processes each with `TORCH_VK_VEC16=0` and `=1`, alternating, median:
+
+| op | float16 off | float16 on | bfloat16 off | bfloat16 on |
+|---|--:|--:|--:|--:|
+| add | 1301 | 1817 | 1737 | 2170 |
+| mul_ (scalar) | 1264 | 1611 | 1583 | 1624 |
+| sigmoid | 611 | 748 | 745 | 939 |
+| gelu | 438 | 507 | 507 | 589 |
+| exp | 848 | 1119 | 1117 | 1570 |
+| relu | 1233 | 1649 | 1637 | 1674 |
+
+float32 is unchanged. 16-bit `sum` is unchanged too, because it isn't an
+element-wise kernel. Arrays of this size fit in the L40S's 96 MB L2 cache,
+which is why some rates exceed its memory bandwidth. At 2^20 elements,
+where launch overhead counts more, float16 add went from 424 to 756 GB/s,
+relu from 311 to 582, and bfloat16 exp from 303 to 524.
+
+AMD_RESULTS
