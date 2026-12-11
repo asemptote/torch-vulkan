@@ -28,12 +28,21 @@ struct Params
     uint total;  // entries in keys / idx (a multiple of P)
     uint rows;
     uint stride; // grid stride
+    uint _pad;
+    T* src;      // DECODE of floats: the sorted tensor
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
 
 [vk::constant_id(0)]
 const int DESCENDING = 0;
+
+// DECODE (int32, int64, float32, float64): x[i] = the value of keys[i], the
+// inverse of key_of, for the values of a sort from its sorted keys (M130).
+// Keys of floats keep neither the sign of a zero nor a NaN's payload: those
+// values are read from src at their index idx[i] (in row i / n).
+[vk::constant_id(1)]
+const int DECODE = 0;
 
 // (-0 made +0 on the bits: Mali's compiler folds f == 0 ? 0 : f into f)
 uint key_of_float(float f)
@@ -76,6 +85,35 @@ K flip(K k) { return ~k; }
 [numthreads(64, 1, 1)]
 void main(uint3 id: SV_DispatchThreadID)
 {
+#if defined(T_i32) || defined(T_i64) || defined(T_f32) || defined(T_f64)
+    if (DECODE != 0)
+    {
+        for (uint i = id.x; i < p.total; i += p.stride)
+        {
+            K k = DESCENDING != 0 ? flip(p.keys[i]) : p.keys[i];
+#if defined(T_i64)
+            p.x[i] = I64(k.lo, k.hi ^ 0x80000000u);
+#elif defined(T_i32)
+            p.x[i] = int(k ^ 0x80000000u);
+#elif defined(T_f32)
+            uint u = (k & 0x80000000u) != 0u ? (k & 0x7fffffffu) : ~k;
+            uint mag = u & 0x7fffffffu;
+            if (mag == 0u || mag > 0x7f800000u)
+                p.x[i] = p.src[(i / p.n) * p.n + p.idx[i]];  // (a zero or NaN)
+            else
+                p.x[i] = bit_cast<float>(u);
+#else
+            uint64_t u = (k >> 63) != 0ull ? (k & 0x7fffffffffffffffull) : ~k;
+            uint64_t mag = u & 0x7fffffffffffffffull;
+            if (mag == 0ull || mag > 0x7ff0000000000000ull)
+                p.x[i] = p.src[(i / p.n) * p.n + p.idx[i]];
+            else
+                p.x[i] = bit_cast<double>(u);
+#endif
+        }
+        return;
+    }
+#endif
     for (uint i = id.x; i < p.total; i += p.stride)
     {
         uint row = i / p.P, j = i % p.P;

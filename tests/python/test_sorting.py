@@ -274,3 +274,92 @@ def test_unique_along_dim(dtype):
                     check(g_, w_, equal_nan=True)
     with pytest.raises(RuntimeError, match="0 sized dimensions"):
         torch.unique(torch.zeros(3, 0, device="vk"), dim=0)
+
+
+@pytest.mark.parametrize("dtype", SORTABLE)
+def test_radix_sort(dtype):
+    # long rows sort by the radix sort (M130): tile edges (4096 or 2048
+    # entries), several rows (the row number as extra digits), extreme
+    # values, NaN and signed zeros, both orders
+    if dtype == torch.float64 and not HAS_FLOAT64:
+        pytest.skip("no float64 on this device")
+    g = torch.Generator().manual_seed(5)
+    for rows, n in [(1, 4095), (1, 4096), (1, 12289), (3, 5000), (300, 2100), (1, 70000), (2, 66000)]:
+        if dtype == torch.bool:
+            x = torch.randint(0, 2, (rows, n), generator=g).bool()
+        elif dtype.is_floating_point:
+            x = torch.randn(rows, n, generator=g) * 100
+            x[torch.rand(rows, n, generator=g) < 0.03] = float("nan")
+            x[torch.rand(rows, n, generator=g) < 0.03] = -0.0
+            x[torch.rand(rows, n, generator=g) < 0.03] = 0.0
+            x[torch.rand(rows, n, generator=g) < 0.01] = float("inf")
+            x = x.to(dtype)
+        else:
+            info = torch.iinfo(dtype)
+            lo, hi = max(info.min, -(1 << 40)), min(info.max, 1 << 40)
+            x = torch.randint(lo, hi, (rows, n), generator=g, dtype=torch.int64).to(dtype)
+            x[torch.rand(rows, n, generator=g) < 0.2] = 3  # ties
+            x[0, :2] = torch.tensor([info.min, info.max], dtype=dtype)
+        for descending in (False, True):
+            with on_gpu():
+                v, i = torch.sort(x.to("vk"), dim=1, descending=descending, stable=True)
+            wv, wi = torch.sort(x, dim=1, descending=descending, stable=True)
+            check(i, wi)
+            check(v, wv, equal_nan=True)
+            if dtype.is_floating_point:
+                assert torch.equal(torch.signbit(v.cpu()), torch.signbit(wv))
+
+
+def test_radix_sort_skipped_passes_and_decoded_values():
+    # passes whose digit every key shares are skipped on the GPU (small
+    # ranges, all equal, constant low bytes); int and float values come from
+    # the sorted keys, with the zeros' signs and NaN payloads of the input
+    g = torch.Generator().manual_seed(6)
+    xs = [torch.randint(0, 1000, (2, 66000), generator=g), torch.full((1, 66000), 7),
+          torch.randint(0, 50, (2, 66000), generator=g) * 65536, torch.randint(-3, 3, (1, 70000), generator=g),
+          torch.randint(0, 1000, (3, 66000), generator=g).int()]
+    for dt, it, nan in ((torch.float32, torch.int32, 0x7fc00123), (torch.float64, torch.int64, 0x7ff8000000000123)):
+        if dt == torch.float64 and not HAS_FLOAT64:
+            continue
+        x = torch.randn(2, 66000, generator=g, dtype=dt)
+        x.view(it)[torch.rand(2, 66000, generator=g) < 0.05] = nan
+        x.view(it)[torch.rand(2, 66000, generator=g) < 0.05] = -nan  # (negative NaNs)
+        x[torch.rand(2, 66000, generator=g) < 0.05] = -0.0
+        x[torch.rand(2, 66000, generator=g) < 0.05] = 0.0
+        xs.append(x)
+    for x in xs:
+        for descending in (False, True):
+            with on_gpu():
+                v, i = torch.sort(x.to("vk"), dim=1, descending=descending, stable=True)
+            wv, wi = torch.sort(x, dim=1, descending=descending, stable=True)
+            check(i, wi)
+            it = {torch.float32: torch.int32, torch.float64: torch.int64}.get(x.dtype)
+            assert torch.equal(v.cpu().view(it), wv.view(it)) if it else torch.equal(v.cpu(), wv)
+    with on_gpu():
+        u = torch.unique(xs[0].to("vk"), return_counts=True)
+    w = torch.unique(xs[0], return_counts=True)
+    check(u[0], w[0])
+    check(u[1], w[1])
+
+
+@pytest.mark.parametrize("route", [{"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_TILE": "2048"},
+                                   {"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_TILE": "4096"},
+                                   {"TORCH_VK_RADIX_MIN": "1000000000"}])
+def test_sort_routes(route):
+    # (developer switches: the radix sort for every row length, with tiles of
+    # 2048 or 4096 entries, or never; the sorting tests above in a fresh
+    # process)
+    import os
+    import subprocess
+    import sys
+
+    if any(k in os.environ for k in route):
+        pytest.skip("a sort switch is set: the tests above take that route already")
+    env = dict(os.environ, **route)
+    sel = (
+        "test_sort_stable or test_sort_floats or test_topk or test_large_sort or test_radix_sort or test_unique"
+        " or test_accumulating or test_index_add"
+    )
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
+                         env=env, capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
