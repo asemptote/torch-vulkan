@@ -21,6 +21,12 @@
 // memory with the next block's pieces in flight during the products, float32
 // sums rounded once (the bias added to them first, as gemmcm's beta Cin).
 // The output is stored channels last instead with YL.
+//
+// SPLIT (too few output tiles to fill the GPU: ResNet's 512 channels at
+// 7 x 7, M112): workgroup z sums k in [z kc, (z + 1) kc) and stores its
+// float32 sums, without the bias, to ws [N, Z, Co, OH OW]; splitk.slang
+// then adds the pieces up in a fixed order, adds the bias and rounds once
+// into y.
 
 #include "_gemm16.slang"
 
@@ -54,6 +60,9 @@ struct Params
     int ph;     // 84  padding (before)
     int pw;     // 88
     uint kr;    // 92  KH KW C
+    uint kc;    // 96  k per piece (SPLIT; a multiple of BK)
+    uint splits; // 100 Z (SPLIT)
+    float* ws;  // 104 [N, Z, Co, OH OW] (SPLIT)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -70,6 +79,7 @@ struct Params
 // The output's layout: 0 [N, Co, OH OW], 1 channels last ([N, OH OW, Co],
 // what PyTorch makes of a channels-last input's result).
 [vk::constant_id(2)] const int YL = 0;
+[vk::constant_id(3)] const int SPLIT = 0;
 
 // gemmcm.slang's tiles
 #define LANES 32
@@ -165,6 +175,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     uint t = tid.x, sg = t / LANES, lane = t % LANES;
     uint row0 = gid.y * BM, col0 = gid.x * BN;
     uint wr = (sg / SG_COLS) * WM * 16, wc = (sg % SG_COLS) * WN * 16;  // the subgroup's block of the tile
+    uint klo = SPLIT != 0 ? gid.z * p.kc : 0u, khi = SPLIT != 0 ? min(klo + p.kc, p.k) : p.k;
 
     // Each thread's pieces: of A, row ao and k offset aii; of B, the output
     // position bo (its sample's base and window corner, found once) and k
@@ -208,15 +219,16 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         for (uint j = 0; j < WN; j++)
             acc[i][j] = FragC(0.0);
 
-    // the first block's pieces (csrc/convolution.cpp launches only k > 0)
+    // the first block's pieces (csrc/convolution.cpp launches only k > 0,
+    // and only pieces that start before k)
     [ForceUnroll]
     for (uint s = 0; s < PA; s++)
-        ra[s] = load_a(row0 + ao[s], aii[s]);
+        ra[s] = load_a(row0 + ao[s], klo + aii[s]);
     [ForceUnroll]
     for (uint s = 0; s < PB; s++)
-        rb[s] = load_b(bbase[s], bih[s], biw[s], bii[s]);
+        rb[s] = load_b(bbase[s], bih[s], biw[s], klo + bii[s]);
 
-    for (uint k0 = 0; k0 < p.k; k0 += BK)
+    for (uint k0 = klo; k0 < khi; k0 += BK)
     {
         [ForceUnroll]
         for (uint s = 0; s < PA; s++)
@@ -226,7 +238,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             Bs[bo[s] * RK + bii[s] / 8] = rb[s];
         GroupMemoryBarrierWithGroupSync();
         uint k1 = k0 + BK;
-        if (k1 < p.k)
+        if (k1 < khi)
         {
             // the next block's pieces, in flight during the products
             [ForceUnroll]
@@ -268,7 +280,12 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             for (uint e = lane; e < 256; e += LANES)
             {
                 uint gm = row0 + wr + i * 16 + e / 16, gn = col0 + wc + j * 16 + e % 16;
-                if (gm < p.m && gn < p.n)
+                if (SPLIT != 0 && gm < p.m && gn < p.n)
+                {
+                    uint nj = gn / p.L, l = gn - nj * p.L;
+                    p.ws[((nj * p.splits + gid.z) * p.m + gm) * p.L + l] = Cs[sg * 256 + e];
+                }
+                else if (gm < p.m && gn < p.n)
                 {
                     float v = Cs[sg * 256 + e];
                     if (USE_BIAS != 0)

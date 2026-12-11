@@ -486,6 +486,10 @@ def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
     (4, 3, 64, (40, 36), (7, 7), 2, 3, 1, True, "contiguous"),      # an image's channels (ResNet's stem)
     (2, 5, 24, (13, 17), (3, 3), 1, 1, 1, False, "contiguous"),
     (2, 12, 16, (11, 18), (3, 3), 2, 1, 2, True, "channels_last"),
+    # too few output tiles to fill the GPU: k split into pieces, which
+    # splitk.slang adds up, with the bias, and rounds (M112)
+    (2, 512, 512, (7, 7), (3, 3), 1, 1, 1, False, "contiguous"),   # ResNet's last stage
+    (1, 256, 72, (7, 9), (3, 3), 1, 1, 1, True, "channels_last"),
 ])
 def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, layout):
     # Where 16-bit products run on cooperative matrices, 2-D convolutions
@@ -517,7 +521,8 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     ow = result.shape[-1]
     copy = (layout == "offset" or (layout == "channels_last" and c % 8 != 0)
             or (layout == "contiguous" and c % 8 == 0 and ow < 16))
-    assert count <= 1 + (2 if c % 8 else 1) + copy, count
+    split = c >= 256  # (the pieces' sum: one more launch)
+    assert count <= 1 + (2 if c % 8 else 1) + copy + split, count
     if layout != "contiguous":  # (channels last in, channels last out, as on the CPU)
         assert result.is_contiguous(memory_format=torch.channels_last)
     db = None if b is None else b.double()
@@ -539,11 +544,23 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     (2, 16, 16, (12, 12), (3, 3), 1, 2, 2, "contiguous"),      # dilation 2
     (2, 32, 64, (16, 16), (3, 3), 1, 1, 1, "channels_last"),
     (64, 8, 16, (8, 8), (3, 3), 1, 1, 1, "contiguous"),        # a long sum: several pieces
+    # OH OW not a multiple of 8 (64 or more): g read one value at a time,
+    # pieces of 8 positions crossing from one sample's row into the next (M112)
+    (2, 64, 64, (11, 9), (3, 3), 1, 1, 1, "contiguous"),
+    (5, 16, 32, (13, 5), (3, 3), 1, 1, 1, "contiguous"),
+    (3, 32, 136, (14, 14), (3, 3), 1, 1, 1, "channels_last"),
+    (64, 8, 16, (9, 9), (3, 3), 1, 1, 1, "contiguous"),        # several pieces, each ending mid-row
+    (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),        # fewer than 64 positions: the rows
+    # C not a multiple of 8: x read channels first, each value under its own
+    # tap, at any stride (M112)
+    (2, 3, 64, (40, 36), (7, 7), 2, 3, 1, "contiguous"),       # an image's channels (ResNet's stem)
+    (2, 5, 16, (13, 17), (3, 3), 1, 1, 1, "contiguous"),
+    (3, 12, 24, (20, 20), (3, 3), 2, 1, 2, "channels_last"),
 ])
 def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, dil, layout):
     # Where 16-bit products run on cooperative matrices, 2-D weight gradients
-    # with stride 1 and C and OH OW multiples of 8 read g and the input's windows in place
-    # (convcmw.slang, M110), summed in float32 in pieces and rounded once:
+    # with stride 1 and C a multiple of 8 read g and the input's windows in
+    # place (convcmw.slang, M110), summed in float32 in pieces and rounded once:
     # within half an ulp of the format at the sum's magnitude.
     if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
         pytest.skip("no cooperative matrices of this dtype")
@@ -1008,6 +1025,55 @@ def test_softmax_and_losses():
     compare_with_cpu(lambda p, y: F.binary_cross_entropy(p, torch.sigmoid(y)), p, y)
     compare_with_cpu(lambda x, y: F.binary_cross_entropy_with_logits(x, torch.sigmoid(y)), x, y)
     compare_with_cpu(lambda x, y: F.kl_div(F.log_softmax(x, 1), F.softmax(y, 1), reduction="batchmean"), x, y)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_softmax_and_nll_loss_16bit(dtype):
+    # (shaders/softmax.slang and loss.slang on 16-bit tensors, read as
+    # float32 and rounded once: one launch for each softmax, forward or
+    # backward, no CPU fallback, and within the CPU's own error of float64)
+    def err(a, ref):
+        return (a.cpu().double() - ref).abs().max().item()
+
+    for shape, dim in (((32, 1000), 1), ((4, 7, 300), 1), ((3, 5, 9), 0), ((2, 3, 4, 5), -1)):
+        x = (make(shape, torch.float32) * 4).to(dtype)
+        g = make(shape, torch.float32, 1).to(dtype)
+        for log in (False, True):
+            fwd = torch._log_softmax if log else torch._softmax
+            bwd = torch._log_softmax_backward_data if log else torch._softmax_backward_data
+            y = fwd(x, dim, False)
+            yd = y.double()
+            ref = fwd(x.double(), dim, False)
+            gref = (g.double() - yd.exp() * g.double().sum(dim, keepdim=True) if log
+                    else yd * (g.double() - (g.double() * yd).sum(dim, keepdim=True)))
+            gc = bwd(g, y, dim, dtype)
+            with on_gpu():
+                yv, n = launches(lambda: fwd(x.to("vk"), dim, False))
+                assert n == 1
+                vg, vy = g.to("vk"), y.to("vk")
+                gv, n = launches(lambda: bwd(vg, vy, dim, dtype))
+                assert n == 1
+            assert yv.dtype == gv.dtype == dtype
+            ulp = 2 ** -8 if dtype == torch.bfloat16 else 2 ** -11
+            assert err(yv, ref) <= err(y, ref) + ulp, (shape, log)
+            assert err(gv, gref) <= err(gc, gref) + ulp, (shape, log)
+
+    x = make((64, 1000), torch.float32).to(dtype)
+    target = torch.randint(0, 1000, (64,), generator=torch.Generator().manual_seed(2))
+    target[3] = -100
+    w = make((1000,), torch.float32, 3, positive=True).to(dtype)
+    for reduction in ("none", "sum", "mean"):
+        for weight in (None, w):
+            want = F.nll_loss(x, target, weight=weight, reduction=reduction)
+            ref = F.nll_loss(x.double(), target, weight=None if weight is None else weight.double(),
+                             reduction=reduction)
+            with on_gpu():
+                got = F.nll_loss(x.to("vk"), target.to("vk"), weight=None if weight is None else weight.to("vk"),
+                                 reduction=reduction)
+            assert got.dtype == dtype
+            # (the CPU sums in the 16-bit dtype, vk in float32 rounded once)
+            ulp = 2 ** -8 if dtype == torch.bfloat16 else 2 ** -11
+            assert err(got, ref) <= max(err(want, ref), ulp * ref.abs().max().item()), reduction
 
 
 def test_activation_backward():

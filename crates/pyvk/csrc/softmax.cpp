@@ -1,13 +1,16 @@
 // Softmax and log-softmax, forward and backward, for device "vk": one
 // workgroup per row along the softmax dim (shaders/softmax.slang), where
-// PyTorch's decomposition took 7 to 18 kernels. The ops' meta kernels run
-// first: PyTorch's checks (dim range, matching sizes) and result dtypes.
-// float32/float64 run here; other dtypes go through run_fallback (16-bit
-// floats in float32 on the GPU).
+// PyTorch's decomposition took 7 to 18 kernels. PyTorch's checks (dim range,
+// matching sizes) are made here, with its messages, rather than by calling
+// the ops' meta kernels, which took about 0.4 ms of host time a call (M111).
+// float32, float64 and the 16-bit floats (read as float32, rounded once) run
+// here; other dtypes go through on_cpu.
 
 #include "opcodes.h"
 #include "vk.h"
 
+#include <ATen/TensorUtils.h>
+#include <ATen/WrapDimUtils.h>
 #include <ATen/native/Resize.h>
 #include <torch/library.h>
 
@@ -24,7 +27,9 @@ struct SoftmaxParams {
 static_assert(sizeof(SoftmaxParams) == 40 && offsetof(SoftmaxParams, rows) == 24, "must match shaders/softmax.slang");
 
 bool kernel_dtype(const at::Tensor& t) {
-  return is_vk(t) && (t.scalar_type() == at::kFloat || (t.scalar_type() == at::kDouble && vkt_has_float64()));
+  at::ScalarType s = t.scalar_type();
+  return is_vk(t) && (s == at::kFloat || (s == at::kDouble && vkt_has_float64()) ||
+                      (at::isReducedFloatingType(s) && storage_label(s) != nullptr));
 }
 
 // op over a (and b) along dim; a contiguous result of a's dtype and shape.
@@ -50,7 +55,7 @@ at::Tensor run(uint32_t op, const at::Tensor& a_in, const at::Tensor* b_in, int6
   p.inner = static_cast<uint32_t>(inner);
   int64_t groups = std::min<int64_t>(outer * inner, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("softmax_") + dtype_label(a.scalar_type()), {op}, p, static_cast<uint32_t>(groups));
+  dispatch(std::string("softmax_") + storage_label(a.scalar_type()), {op}, p, static_cast<uint32_t>(groups));
   return out;
 }
 
@@ -67,7 +72,7 @@ at::Tensor softmax(const at::Tensor& self, int64_t dim, bool half_to_float) {
   // (the CPU kernel's check first, as its message is what the CPU raises)
   TORCH_CHECK(!half_to_float, Log ? "log_softmax" : "softmax",
               " with half to float conversion is not supported on CPU");
-  (Log ? at::_log_softmax : at::_softmax)(meta_of(self), dim, half_to_float);  // PyTorch's checks
+  at::maybe_wrap_dim(dim, self.dim());  // (the meta kernel's check)
   if (!kernel_dtype(self)) {
     return on_cpu(Log ? "aten::_log_softmax" : "aten::_softmax", "", self, dim, half_to_float)[0].toTensor();
   }
@@ -83,16 +88,10 @@ at::Tensor& softmax_out(const at::Tensor& self, int64_t dim, bool half_to_float,
 template <bool Log>
 at::Tensor softmax_backward(const at::Tensor& grad_output, const at::Tensor& output, int64_t dim,
                             at::ScalarType input_dtype) {
-  // (PyTorch's checks: same sizes, the dim)
-  (Log ? at::_log_softmax_backward_data : at::_softmax_backward_data)(meta_of(grad_output), meta_of(output), dim,
-                                                                       input_dtype);
-  at::ScalarType h = grad_output.scalar_type();
-  if (at::isReducedFloatingType(h) && output.scalar_type() == h && input_dtype == h && is_vk(grad_output) &&
-      is_vk(output)) {
-    // (16-bit floats: in float32, rounded once)
-    at::Tensor out_f = output.to(at::kFloat);
-    return run(Log ? op::SOFTMAX_LOG_BACKWARD : op::SOFTMAX_BACKWARD, grad_output.to(at::kFloat), &out_f, dim).to(h);
-  }
+  // (the meta kernel's checks: same sizes, the dim)
+  at::checkSameSize(Log ? "log_softmax_backward" : "softmax_backward", at::TensorArg(grad_output, "grad", 1),
+                    at::TensorArg(output, "output", 2));
+  at::maybe_wrap_dim(dim, grad_output.dim());
   if (!kernel_dtype(grad_output) || output.scalar_type() != grad_output.scalar_type() ||
       grad_output.scalar_type() != input_dtype || !is_vk(output)) {
     return on_cpu(Log ? "aten::_log_softmax_backward_data" : "aten::_softmax_backward_data", "", grad_output,
