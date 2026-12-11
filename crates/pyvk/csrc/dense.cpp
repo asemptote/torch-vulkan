@@ -230,10 +230,79 @@ at::Tensor block_inverse(const at::Tensor& a3, int64_t k, int64_t b, bool upper,
   return inv;
 }
 
-// Y <- T^{-1} Y for square triangular T [B, n, n] (contiguous) and Y [B, n, k].
-void triangular_solve_inplace(const at::Tensor& t3, const at::Tensor& y, bool upper, bool unit) {
+struct TrsvParams {
+  uint64_t a, y, x, inv;
+  uint32_t n, k, ld, sa, s, b, nblocks, row0, rows, ib;
+};
+static_assert(sizeof(TrsvParams) == 72, "must match shaders/trsv.slang");
+
+// Matrices of more than one block with right-hand sides up to this many go
+// through shaders/trsv.slang (a dispatch per diagonal block; M131), others
+// through block inverses and products (batched products are faster for one
+// block, and for many columns). TORCH_VK_TRSV_COLS=n sets it (0: products
+// always).
+int64_t trsv_max_cols() {
+  static const int64_t n = [] {
+    const char* env = std::getenv("TORCH_VK_TRSV_COLS");
+    return env != nullptr ? std::atoll(env) : int64_t{64};
+  }();
+  return n;
+}
+
+// Y <- T^{-1} Y as triangular_solve_inplace, in shaders/trsv.slang.
+void trsv(const at::Tensor& t3, const at::Tensor& y, bool upper, bool unit) {
+  int64_t B = t3.size(0), n = t3.size(1), k = y.size(2);
+  int64_t nblocks = (n + kBlock - 1) / kBlock;
+  int64_t ib = std::min(kBlock, n);
+  at::Tensor inv = at::empty({B, nblocks, ib, ib}, t3.options());
+  at::Tensor x = at::empty_like(y);
+  TrsvParams p{};
+  p.a = gpu_address(t3);
+  p.y = gpu_address(y);
+  p.x = gpu_address(x);
+  p.inv = gpu_address(inv);
+  p.n = static_cast<uint32_t>(n);
+  p.k = static_cast<uint32_t>(k);
+  bool trans = t3.stride(2) != 1;  // (column-major: stride(1) is 1)
+  p.ld = static_cast<uint32_t>(trans ? t3.stride(2) : t3.stride(1));
+  p.sa = static_cast<uint32_t>(t3.stride(0));
+  p.nblocks = static_cast<uint32_t>(nblocks);
+  p.ib = static_cast<uint32_t>(ib);
+  std::string kernel = std::string("trsv_") + dtype_label(t3.scalar_type());
+  uint32_t up = upper ? 1u : 0u, un = unit ? 1u : 0u, tr = trans ? 1u : 0u, bz = static_cast<uint32_t>(B);
+  p.rows = static_cast<uint32_t>(B);  // (OP 0: the matrices)
+  dispatch(kernel, {0u, up, un, 1u, tr}, p, static_cast<uint32_t>((B * nblocks + 3) / 4));
+  uint32_t cols = k <= 1 ? 1u : k <= 2 ? 2u : k <= 4 ? 4u : 8u;
+  int64_t rpg = 64;  // (RW)
+  uint32_t gy = static_cast<uint32_t>((k + cols - 1) / cols);
+  for (int64_t bi = 0; bi < nblocks; ++bi) {
+    // Lower: top-down (forward substitution); upper: bottom-up.
+    int64_t blk = upper ? nblocks - 1 - bi : bi;
+    int64_t s = blk * kBlock, b = std::min(kBlock, n - s);
+    int64_t row0 = upper ? 0 : s + b, rows = upper ? s : n - s - b;
+    p.s = static_cast<uint32_t>(s);
+    p.b = static_cast<uint32_t>(b);
+    p.row0 = static_cast<uint32_t>(row0);
+    p.rows = static_cast<uint32_t>(rows);
+    uint32_t gx = static_cast<uint32_t>(std::max<int64_t>(1, (rows + rpg - 1) / rpg));
+    dispatch(kernel, {1u, up, un, cols, tr}, p, gx, gy, bz);
+  }
+  y.copy_(x);
+}
+
+// Y <- T^{-1} Y for square triangular T [B, n, n] (row- or column-major
+// matrices) and Y [B, n, k] (contiguous).
+void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool upper, bool unit) {
+  int64_t n = t3_.size(1), cols = y.size(2);
+  if (cols > 0 && cols <= trsv_max_cols() && n > kBlock && n <= kMaxBatch * 64 && t3_.size(0) <= kMaxBatch &&
+      t3_.size(0) * ((n + kBlock - 1) / kBlock) <= 4 * kMaxBatch &&
+      y.is_contiguous() && (t3_.stride(2) == 1 || t3_.stride(1) == 1) &&
+      (t3_.scalar_type() == at::kFloat || has_feature(kFeatureShared32K))) {  // (25 KiB of shared memory)
+    trsv(t3_, y, upper, unit);
+    return;
+  }
+  at::Tensor t3 = t3_.contiguous();
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
-  int64_t n = t3.size(1);
   int64_t nblocks = (n + kBlock - 1) / kBlock;
   for (int64_t bi = 0; bi < nblocks; ++bi) {
     // Lower: top-down (forward substitution); upper: bottom-up.
@@ -259,7 +328,7 @@ at::Tensor tri_solve(const at::Tensor& a3, const at::Tensor& b3, bool upper, boo
     return y;
   }
   // X A = B  <=>  A^T X^T = B^T, with A^T triangular the other way.
-  at::Tensor at3 = a3.transpose(1, 2).contiguous();
+  at::Tensor at3 = a3.transpose(1, 2);
   // (a copy: contiguous() would return B itself when its transpose is contiguous)
   at::Tensor y = b3.transpose(1, 2).clone(at::MemoryFormat::Contiguous);
   triangular_solve_inplace(at3, y, !upper, unit);
@@ -358,7 +427,7 @@ at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tens
     triangular_solve_inplace(lu3, x, /*upper=*/true, /*unit=*/false);
   } else {
     // A^H = U^H L^H P^T:  X = P L^{-H} U^{-H} B.
-    at::Tensor lut = adj(lu3).contiguous();
+    at::Tensor lut = adj(lu3);
     triangular_solve_inplace(lut, x, /*upper=*/false, /*unit=*/false);
     triangular_solve_inplace(lut, x, /*upper=*/true, /*unit=*/true);
     apply_pivots(x, piv, true);
@@ -1303,7 +1372,7 @@ at::Tensor& lu_solve_out(const at::Tensor& lu, const at::Tensor& pivots, const a
   bool tr = left ? adjoint : !adjoint;
   auto bs = at::infer_size(batch_shape(lu), batch_shape(bb));
   int64_t n = lu.size(-1);
-  at::Tensor lu3 = flat3(lu.expand(with_tail(bs, {n, n}))).contiguous();
+  at::Tensor lu3 = flat3(lu.expand(with_tail(bs, {n, n})));  // (row- or column-major: triangular_solve_inplace)
   at::Tensor piv = flat2(pivots.expand(with_tail(bs, {pivots.size(-1)}))).to(at::kInt)
                        .contiguous();
   at::Tensor b3 = flat3(bb.expand(with_tail(bs, {bb.size(-2), bb.size(-1)})))
@@ -1338,7 +1407,7 @@ at::Tensor& solve_triangular_out(const at::Tensor& a, const at::Tensor& b, bool 
   }
   auto bs = at::infer_size(batch_shape(a), batch_shape(b));
   int64_t n = a.size(-1);
-  at::Tensor a3 = flat3(a.expand(with_tail(bs, {n, n}))).contiguous();
+  at::Tensor a3 = flat3(a.expand(with_tail(bs, {n, n})));  // (row- or column-major: triangular_solve_inplace)
   at::Tensor b3 = flat3(b.expand(with_tail(bs, {b.size(-2), b.size(-1)})))
                       .contiguous();
   at::Tensor x = tri_solve(a3, b3, upper, left, unit);
