@@ -1,9 +1,10 @@
 // Element-wise ops fused into one kernel launch as the custom ops
-// torch_vulkan::fused_elementwise (shaders/fused.slang) and
+// torch_vulkan::fused_elementwise (shaders/fused.slang),
 // torch_vulkan::fused_reduce (shaders/fused_reduce.slang: with a reduction
-// over the innermost elements), which torch.compile's backend "vk" puts in
-// place of runs of element-wise ops (python/torch_vulkan/_fusion.py;
-// docs/log/M151, M152).
+// over the innermost elements) and torch_vulkan::fused_norm
+// (shaders/fused_norm.slang: a reduction, then ops that use it), which
+// torch.compile's backend "vk" puts in place of runs of element-wise ops
+// (python/torch_vulkan/_fusion.py; docs/log/M151-M153).
 
 #include "vk.h"
 
@@ -51,9 +52,10 @@ const at::Tensor& uploaded(at::IntArrayRef program, const c10::Device& device) {
   return it->second;
 }
 
-// The parts of a launch both ops share: checks, outputs (nout tensors of
-// `sizes`, dtype, plus `reduced` if defined), the inputs as the kernel reads
-// them, and the push constants; then `launch(kernel name, params)`.
+// The parts of a launch the ops share: checks, outputs (nout tensors of
+// `sizes`, or `reduced_sizes` for rows' values, dtype, plus one of
+// `reduced_sizes` if `reduce`), the inputs as the kernel reads them, and the
+// push constants; then `launch(kernel name, params)`.
 template <typename F>
 std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::TensorList inputs, at::IntArrayRef program,
                                   at::IntArrayRef sizes, int64_t nout, at::ScalarType dtype,
@@ -70,7 +72,11 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
   TORCH_CHECK(is_vk(inputs[0]), op, ": the inputs are vk tensors");
   auto options = inputs[0].options().dtype(dtype);
   std::vector<at::Tensor> outs;
-  for (int64_t k = 0; k < nout; ++k) outs.push_back(at::empty(sizes, options));
+  for (int64_t k = 0; k < nout; ++k) {
+    int64_t where = program[3 + k] >> 8;  // (0, 1: elements; 2: rows' values)
+    TORCH_CHECK(where >= 0 && where <= 2 && (program[3 + k] & 255) < kRegs, op, ": output ", k, "'s word");
+    outs.push_back(at::empty(where == 2 ? reduced_sizes : sizes, options));
+  }
   if (reduce) outs.push_back(at::empty(reduced_sizes, options));
   int64_t n = c10::multiply_integers(sizes);
   TORCH_CHECK(n < kKernelOffsets, op, ": ", n, " elements are more than a kernel addresses");
@@ -87,7 +93,7 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
     const at::Tensor& x = inputs[k];
     TORCH_CHECK(is_vk(x) && x.device() == inputs[0].device(), op, ": input ", k, " is not on input 0's device");
     TORCH_CHECK(x.scalar_type() == dtype, op, ": input ", k, " is ", x.scalar_type(), ", not ", dtype);
-    int64_t mode = program[kModes + k], len = program[kLens + k];
+    int64_t mode = program[kModes + k] & 255, len = program[kLens + k];  // (| 256, 512: phases skipping it)
     int64_t want = mode == 0 ? n : (mode == 1 ? 1 : len);
     TORCH_CHECK(mode >= 0 && mode <= 2 && x.numel() == want, op, ": input ", k, " has ", x.numel(),
                 " elements, its mode ", mode, " reads ", want);
@@ -142,6 +148,33 @@ std::vector<at::Tensor> fused_reduce(at::TensorList inputs, at::IntArrayRef prog
                    });
 }
 
+// outputs = the program run over rows of `len` innermost elements in two
+// passes (shaders/fused_norm.slang): ops before `second` on each element,
+// register `reg` reduced over the row (kind 0 sum, 1 mean, 2 maximum) into
+// register `result`, ops `second` to `third` once (on the result alone),
+// then the ops from `third` on each element. Outputs whose word has 512 are
+// rows' values, of `row_sizes`.
+std::vector<at::Tensor> fused_norm(at::TensorList inputs, at::IntArrayRef program, at::IntArrayRef sizes,
+                                   int64_t nout, at::ScalarType dtype, int64_t reg, int64_t kind, int64_t result,
+                                   int64_t second, int64_t third, at::IntArrayRef row_sizes, int64_t len) {
+  int64_t n = c10::multiply_integers(sizes);
+  TORCH_CHECK(len >= 1 && n % len == 0 && c10::multiply_integers(row_sizes) == n / len, "fused_norm: rows of ", len,
+              " do not divide ", sizes, " into ", row_sizes);
+  TORCH_CHECK(reg >= 0 && reg < kRegs && result >= 0 && result < kRegs && kind >= 0 && kind <= 2 &&
+                  static_cast<int64_t>(program.size()) >= kOpWords && second >= program[31] && second <= third && third <= program[1],
+              "fused_norm: register ", reg, ", result ", result, ", kind ", kind, ", ops split at ", second, ", ",
+              third);
+  return run_fused("fused_norm", "fused_norm_", inputs, program, sizes, nout, dtype, row_sizes, false,
+                   [&](const std::string& kernel, FusedParams& p) {
+                     uint32_t groups = static_cast<uint32_t>(std::clamp<int64_t>(n / len, 1, kMaxGroups));
+                     p.stride = groups;
+                     p.len = static_cast<uint32_t>(len);
+                     p.red_spec =
+                         static_cast<uint32_t>(reg | (kind << 5) | (result << 7) | (second << 12) | (third << 18));
+                     dispatch(kernel, {}, p, groups);
+                   });
+}
+
 }  // namespace
 }  // namespace vk
 
@@ -149,10 +182,13 @@ TORCH_LIBRARY_FRAGMENT(torch_vulkan, m) {
   m.def("fused_elementwise(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype) -> Tensor[]");
   m.def("fused_reduce(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int reg, int kind, "
         "int[] reduced_sizes, int len) -> Tensor[]");
+  m.def("fused_norm(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int reg, int kind, "
+        "int result, int second, int third, int[] row_sizes, int len) -> Tensor[]");
 }
 
 TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, lib) {
   vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("fused_elementwise", &vk::fused_elementwise);
   m.impl("fused_reduce", &vk::fused_reduce);
+  m.impl("fused_norm", &vk::fused_norm);
 }

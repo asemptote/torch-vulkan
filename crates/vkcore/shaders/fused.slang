@@ -16,5 +16,5 @@ void main(uint3 id: SV_DispatchThreadID, uint3 lid: SV_GroupThreadID)
     float r[REGS];
     fused_setup(lid.x, r);
     for (uint i = id.x; i < p.n; i += p.stride)
-        fused_element(i, r);
+        fused_element(i, 0, prog[31], prog[1], r);
 }

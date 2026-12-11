@@ -1,7 +1,8 @@
 """torch.compile backend "vk": element-wise ops fused into one kernel
 (python/torch_vulkan/_fusion.py, shaders/fused.slang; docs/log/M151), with
 a reduction of their last value over the innermost dims when one follows
-(shaders/fused_reduce.slang; docs/log/M152)."""
+(shaders/fused_reduce.slang; docs/log/M152), and with the ops that use the
+reduced value after it (shaders/fused_norm.slang; docs/log/M153)."""
 
 import math
 import pathlib
@@ -34,14 +35,35 @@ def made(monkeypatch):
 
 
 @pytest.fixture
-def reductions(monkeypatch):
-    """The fused reductions each compiled graph got, in order."""
+def norms(monkeypatch):
+    """The graphs' kernels when each has a normalisation in one kernel
+    (fused_norm), in order; else 0."""
     counts = []
     fuse = _fusion.fuse
 
     def counting(gm):
         n = fuse(gm)
-        counts.append(sum(node.target is torch.ops.torch_vulkan.fused_reduce.default for node in gm.graph.nodes))
+        has = any(node.target is torch.ops.torch_vulkan.fused_norm.default for node in gm.graph.nodes)
+        counts.append(n if has else 0)
+        return n
+
+    monkeypatch.setattr(_fusion, "fuse", counting)
+    torch._dynamo.reset()
+    yield counts
+    torch._dynamo.reset()
+
+
+@pytest.fixture
+def reductions(monkeypatch):
+    """The fused reductions each compiled graph got, in order (with or
+    without the ops after them)."""
+    counts = []
+    fuse = _fusion.fuse
+    ops = {torch.ops.torch_vulkan.fused_reduce.default, torch.ops.torch_vulkan.fused_norm.default}
+
+    def counting(gm):
+        n = fuse(gm)
+        counts.append(sum(node.target in ops for node in gm.graph.nodes))
         return n
 
     monkeypatch.setattr(_fusion, "fuse", counting)
@@ -227,7 +249,7 @@ def rms_norm(x, w, eps=1e-6):  # (LLaMA's, as Hugging Face writes it)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_rms_norm_forward_and_backward(reductions, dtype):
+def test_rms_norm_forward_and_backward(reductions, norms, dtype):
     if dtype != torch.float32 and not torch_vulkan._native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[dtype]:
         pytest.skip("no 16-bit storage on this device")
     torch.manual_seed(0)
@@ -238,6 +260,7 @@ def test_rms_norm_forward_and_backward(reductions, dtype):
     y = torch.compile(rms_norm, backend="vk")(xc, wc)
     y.backward(g)
     assert reductions[0] == 1 and reductions[1] >= 1  # (the mean of squares; the backward's row sums)
+    assert norms[0] == 1  # (the forward: one kernel, saving rsqrt's rows for the backward)
     x32, w32 = x.float().requires_grad_(True), w.float().requires_grad_(True)
     y32 = rms_norm(x32, w32)
     y32.backward(g.float())
@@ -288,3 +311,39 @@ def test_reduce_op_directly():
     prod, total = torch.ops.torch_vulkan.fused_reduce([x, v], program, [40, 5], 1, torch.float32, 2, 0, [40], 5)
     torch.testing.assert_close(prod, x * v)
     torch.testing.assert_close(total, (x * v).sum(-1))
+
+
+def test_rms_norm_inference_is_one_kernel(norms):
+    x = torch.randn(64, 300, device="vk")
+    w = torch.randn(300, device="vk")
+    with torch.no_grad():
+        torch.testing.assert_close(torch.compile(rms_norm, backend="vk")(x, w), rms_norm(x, w))
+    assert norms == [1]
+
+
+def test_softmax_numerator_and_row_outputs(norms):
+    # (no ops on the maximum alone: the second pass uses it directly; the
+    # maximum and a row's value are also outputs)
+    def f(x, y):
+        m = torch.amax(x * y, -1, keepdim=True)
+        e = torch.exp(x - m)
+        return e, m, -m
+
+    x = torch.randn(40, 3, 70, device="vk")
+    y = torch.randn(40, 3, 70, device="vk")
+    for a, b in zip(torch.compile(f, backend="vk")(x, y), f(x, y)):
+        torch.testing.assert_close(a, b)
+    assert norms == [1]
+
+
+def test_layer_norm_as_ops():
+    # (a mean, then the centred values' mean of squares: two reductions, so
+    # the first normalisation fuses and the second follows)
+    def f(x, w, b):
+        c = x - x.mean(-1, keepdim=True)
+        return c * torch.rsqrt((c * c).mean(-1, keepdim=True) + 1e-5) * w + b
+
+    x = torch.randn(4, 50, 128, device="vk") * 3 + 1
+    w = torch.randn(128, device="vk")
+    b = torch.randn(128, device="vk")
+    torch.testing.assert_close(torch.compile(f, backend="vk")(x, w, b), f(x, w, b), atol=1e-5, rtol=1e-5)

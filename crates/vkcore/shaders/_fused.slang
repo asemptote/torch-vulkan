@@ -1,6 +1,6 @@
-// Shared by shaders/fused.slang and fused_reduce.slang: element-wise ops
-// run as a small program for each element (torch.compile's backend "vk":
-// python/torch_vulkan/_fusion.py; docs/log/M151, M152). The including
+// Shared by shaders/fused.slang, fused_reduce.slang and fused_norm.slang:
+// element-wise ops run as a small program for each element (torch.compile's
+// backend "vk": python/torch_vulkan/_fusion.py; docs/log/M151-M153). The including
 // file has the T axis (f32, f16, bf16).
 //
 // The ops are unary.slang's and binary.slang's own (_unary_op.slang,
@@ -16,11 +16,16 @@
 // over memory: docs/log/M151), so a long chain no longer runs at memory
 // speed, but well under the ops' separate kernels.
 //   0  NIN, NOPS, NOUT         inputs (1..8), ops (0..32), outputs (1..4)
-//   3  OUTREG0..3              each output's register
+//   3  OUTREG0..3              each output's register, | 256 if the
+//                              second phase stores it, | 512 if it is a
+//                              row's value (fused_norm.slang)
 //   7  MODE0..7                per input: 0 element i; 1 element 0 (a
 //                              scalar); 2 element (i / INNER) % LEN (a
 //                              tensor broadcast along the other dims: a
-//                              bias, a per-channel scale, a row's mean)
+//                              bias, a per-channel scale, a row's mean);
+//                              | 256: not read in the first phase, | 512:
+//                              not in the second (fused_norm.slang's two
+//                              passes over a row; the others have one)
 //   15 INNER0..7, 23 LEN0..7   (mode 2)
 //   31 NCONST                  ops 0..NCONST-1 are constants (KIND 4), set
 //                              once per thread: their registers are theirs
@@ -84,7 +89,8 @@ struct Params
     uint n;     // elements (fused_reduce.slang: rows x len)
     uint stride;  // grid stride: threads (fused_reduce.slang: workgroups)
     uint len;   // (fused_reduce.slang: elements reduced per row)
-    uint red_spec;  // (fused_reduce.slang: register | kind << 8)
+    uint red_spec;  // (fused_reduce.slang: register | kind << 8;
+                    // fused_norm.slang: its own, there)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -229,18 +235,24 @@ void fused_setup(uint lid, inout float r[REGS])
         r[prog[34 + 9 * o]] = asfloat(prog[38 + 9 * o]);
 }
 
-// Runs the program on element i: loads its inputs, runs the ops, stores its
-// outputs; the registers keep the values.
+// Runs ops first..last-1 of the program on element i, in phase 0 or 1:
+// loads the inputs the phase reads, runs the ops, stores the phase's
+// outputs (phase 1 also its rows' values, at the row's first element); the
+// registers keep the values. Phase 3 runs the ops alone (fused_norm.slang's
+// ops on a row's reduced value).
 [ForceInline]
-void fused_element(uint i, inout float r[REGS])
+void fused_element(uint i, uint phase, uint first, uint last, inout float r[REGS])
 {
-    uint nin = prog[0], nops = prog[1], nout = prog[2];
+    uint nin = phase == 3 ? 0 : prog[0], nout = phase == 3 ? 0 : prog[2];
     for (uint k = 0; k < nin; ++k)
     {
         uint mode = prog[7 + k], inner = prog[15 + k], len = prog[23 + k];
+        if ((mode & (256u << phase)) != 0)
+            continue;
+        mode &= 255u;
         r[k] = load_input(k, mode == 0 ? i : (mode == 1 ? 0 : (i / inner) % len));
     }
-    for (uint o = prog[31]; o < nops; ++o)
+    for (uint o = first; o < last; ++o)
     {
         uint at = 32 + 9 * o;
         uint kind = prog[at], code = prog[at + 1];
@@ -260,5 +272,11 @@ void fused_element(uint i, inout float r[REGS])
         r[prog[at + 2]] = v;
     }
     for (uint k = 0; k < nout; ++k)
-        store_output(k, i, r[prog[3 + k]]);
+    {
+        uint w = prog[3 + k], at = w >> 8;
+        if (at == phase)
+            store_output(k, i, r[w & 255u]);
+        else if (at == 2 && phase == 1 && i % p.len == 0)
+            store_output(k, i / p.len, r[w & 255u]);
+    }
 }
