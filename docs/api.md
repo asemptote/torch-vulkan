@@ -364,4 +364,18 @@ small models and per-token decoding steps. It replays inference only
 (`torch.no_grad()` or `torch.inference_mode()`, or inputs that need no
 gradient); graphs that need gradients, draw random numbers or read values
 back to the host run eagerly. Parameters are used in place; other inputs are
-copied in, and copied back where the graph changes them. A fusing backend is planned for 0.3.0.
+copied in, and copied back where the graph changes them.
+
+`backend="vk"` fuses element-wise ops: in the forward and backward graphs
+AOTAutograd traces, each run of element-wise ops over one shape and float
+dtype (float32, float16, bfloat16) becomes one kernel that reads its inputs
+once and writes its outputs once, such as GPT-2's tanh GELU written as seven
+ops, or a bias, activation and residual add. Tensors of the run's shape,
+scalars, and vectors broadcast along one dimension (a bias, a per-channel
+scale) can be its inputs. The kernel interprets a small program, so a long
+chain costs more than its memory traffic alone, but far less than the ops'
+separate kernels: GPT-2's GELU forward and backward run about three times as
+fast as eagerly. Each op computes its own kernel's formula, in float32
+between the ops of a run (16-bit values are rounded once at the end, as with
+Inductor's fusion on CUDA). Other ops run as they would eagerly; it does not
+replay graphs as `vk_graphs` does. Design and limitations: docs/log/M151.
