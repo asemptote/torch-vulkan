@@ -1002,6 +1002,56 @@ def test_batch_norm_statistics_in_parts(shape, dtype, wdtype):
         scale = want.abs().max().item() + 1
         torch.testing.assert_close(got.cpu().float() / scale, want / scale, **gtol)
 
+
+@pytest.mark.parametrize("shape", [(4, 64, 28, 28), (3, 3, 20, 30), (2, 96, 7, 9), (1, 8, 300, 300)], ids=str)
+@pytest.mark.parametrize("dtype,wdtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16),
+                                          (torch.bfloat16, torch.float32), (torch.float16, torch.float16)], ids=str)
+@pytest.mark.parametrize("training", [True, False], ids=["train", "eval"])
+def test_batch_norm_channels_last(shape, dtype, wdtype, training):
+    # Channels-last inputs take normgrad.slang's kernels as [N H W, C, 1]
+    # (_COLS: neighbouring threads on neighbouring channels), no copies or
+    # float32 element-wise launches (M113): the output and the input's
+    # gradient channels last, in a few launches; as a contiguous input gives
+    # them, but for the order of the float32 sums, and against the CPU in
+    # float32
+    x = make(shape, torch.float32, 16) * 3 + 20
+    gy = make(shape, torch.float32, 19)
+    c = shape[1]
+    w, b = make((c,), torch.float32, 17), make((c,), torch.float32, 18)
+
+    def run(cl):
+        mf = torch.channels_last if cl else torch.contiguous_format
+        xv = x.to(dtype).to("vk").to(memory_format=mf).requires_grad_()
+        wv, bv = w.to(wdtype).to("vk").requires_grad_(), b.to(wdtype).to("vk").requires_grad_()
+        rmv, rvv = (torch.zeros(c) + 19).to(wdtype).to("vk"), (torch.ones(c) * 9).to(wdtype).to("vk")
+        gv = gy.to(dtype).to("vk").to(memory_format=mf)
+        with on_gpu():
+            out, n_fwd = launches(lambda: F.batch_norm(xv, rmv, rvv, wv, bv, training=training))
+            _, n_bwd = launches(lambda: out.backward(gv))
+        if cl:
+            assert out.is_contiguous(memory_format=mf) and xv.grad.is_contiguous(memory_format=mf)
+            # (the backward's one-launch coefficients where the weight is the
+            # input's dtype, in training; else separate launches, as contiguous)
+            assert n_fwd <= 4 and (n_bwd <= 4 or not training or wdtype != dtype), (n_fwd, n_bwd)
+        return [t.detach().cpu().float() for t in (out, xv.grad, wv.grad, bv.grad, rmv, rvv)]
+
+    got, want = run(True), run(False)
+    # (16-bit: 2 ulps of the format; float32: sums of up to 90000 values in
+    # another order)
+    tol = 2 * torch.finfo(dtype).eps if dtype != torch.float32 else 1e-5
+    for gt, wt in zip(got, want):
+        scale = wt.abs().max().item() + 1
+        torch.testing.assert_close(gt / scale, wt / scale, atol=tol, rtol=0)
+    if dtype == torch.float32:
+        xc, wc, bc = (t.clone().requires_grad_() for t in (x, w, b))
+        rm, rv = torch.zeros(c) + 19, torch.ones(c) * 9
+        ref = F.batch_norm(xc, rm, rv, wc, bc, training=training)
+        ref.backward(gy)
+        for gt, wt in zip(got, (ref, xc.grad, wc.grad, bc.grad, rm, rv)):
+            scale = wt.abs().max().item() + 1
+            torch.testing.assert_close(gt / scale, wt.detach() / scale, atol=1e-4, rtol=0)
+
+
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
     for dtype in (torch.int64, torch.uint8, torch.bool):
