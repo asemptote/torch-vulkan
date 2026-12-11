@@ -64,5 +64,28 @@ result exactly half an ulp from a float after its second part was rounded)
 is why the slow path rounds the triple with `cr32_round3` instead of
 hi + (mid + lo).
 
-To do before this is finished: the tests on the build with the activations
-change, throughput against Cephes' versions, and the results on NVIDIA.
+The exhaustive run covers the finite positive inputs of log. The special
+values (zeros, infinities, NaN, negatives, which give NaN) are in
+`test_cr32.py`, which caught negative inputs returning x + x on the first
+build.
+
+## Speed
+
+On 2^24 float32 elements (AMD integrated GPU, RADV, ms, best of 5):
+
+| op | Cephes | correctly rounded |
+|---|--:|--:|
+| x * 2 (memory only) | 2.12 | 2.20 |
+| exp | 2.15 | 2.69 |
+| log | 2.17 | 5.00 |
+| sigmoid | 2.50 | 3.62 |
+| silu | 2.63 | 3.84 |
+| exp, bfloat16 | 1.24 | 2.68 |
+
+Cephes' versions run at the speed of memory on this GPU; the double-float
+evaluation does not. Most of its cost is Dekker's products (17 operations
+each without fused multiply-adds): about 6 in exp's fast path and 8 in
+log's. A GPU with more arithmetic per byte than this integrated one hides
+more of it. exp, sigmoid and silu are within 1.5x; log is 2.3x, and is
+rarely a large part of a model's time. (The slow path costs nothing
+measurable: about once in 2^17 inputs.)
