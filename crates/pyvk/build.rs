@@ -111,6 +111,7 @@ fn main() {
             "csrc/attention.cpp",
             "csrc/vision.cpp",
             "csrc/fusion.cpp",
+            "csrc/rnn.cpp",
     ];
     let mut build = cc::Build::new();
     build

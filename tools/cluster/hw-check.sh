@@ -14,7 +14,8 @@
 #           (tests/python/test_long_submissions.py, ~2 minutes on an HD 530).
 #   nvidia  An NVIDIA GPU with float16 and bfloat16 cooperative matrices
 #           (an L40S), as a PBS job on HW_NVIDIA_QUEUE, built on DEV_HOST:
-#           gemmcm, float32 matmul precision by bfloat16 parts, split k.
+#           gemmcm, float32 matmul precision by bfloat16 parts, split k,
+#           convcm and convcmw (16-bit convolutions).
 #   mali    An Arm Mali GPU in Termux, HW_MALI_HOST over ssh, built there
 #           by tools/build-termux.sh from the intel build's SPIR-V (so it
 #           needs intel in the same run): gemm4s and conv4s as Mali's
@@ -96,6 +97,7 @@ want = {
     "nvidia": {
         "gemmcm float16": bool(caps & 16) and k("gemmcm_f16") == 32,
         "gemmcm bfloat16 (bf16parts)": bool(caps & 32) and k("gemmcm_bf16") == 32,
+        "convcm and convcmw (16-bit convolutions)": k("convcm_bf16_l") == 32 and k("convcmw_bf16_l") == 32,
         "split k (compute units known)": n.compute_units() > 0,
         "gemmsg": k("gemmsg_f32") > 0,
         "float64": bool(caps & 1),

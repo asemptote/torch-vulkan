@@ -609,6 +609,38 @@ int64_t split_pieces(int64_t wanted, int64_t k, int64_t& kc) {
   return ceil_div(k, kc);
 }
 
+}  // namespace
+
+void split_k_finish(const at::Tensor& ws, int64_t splits, const at::Tensor& c, const at::Tensor* cin, double alpha,
+                    double beta) {
+  int64_t batch = c.size(0), m = c.size(1), n = c.size(2);
+  at::ScalarType partial = ws.scalar_type();
+  SplitKParams r{};
+  r.ws = gpu_address(ws);
+  r.c = gpu_address_out(c);
+  r.cin = cin != nullptr ? gpu_address(*cin) : 0;
+  r.alpha = pack_param(alpha, partial);
+  r.beta = pack_param(beta, partial);
+  r.m = static_cast<uint32_t>(m);
+  r.n = static_cast<uint32_t>(n);
+  r.splits = static_cast<uint32_t>(splits);
+  r.c_sm = static_cast<int32_t>(c.stride(1));
+  r.c_sn = static_cast<int32_t>(c.stride(2));
+  r.c_sb = static_cast<int32_t>(c.stride(0));
+  if (cin != nullptr) {
+    r.cin_sm = static_cast<int32_t>(cin->stride(1));
+    r.cin_sn = static_cast<int32_t>(cin->stride(2));
+    r.cin_sb = static_cast<int32_t>(cin->stride(0));
+  }
+  uint32_t groups = 0;
+  check(vkt_grid_1d(static_cast<uint64_t>(m * n), &groups, &r.stride));
+  at::ScalarType t = c.scalar_type();
+  const char* label = t == at::kHalf ? "f16" : t == at::kBFloat16 ? "bf16" : t == at::kFloat ? "f32" : "f64";
+  dispatch(std::string("splitk_") + label, {cin != nullptr ? 1u : 0u}, r, groups, static_cast<uint32_t>(batch));
+}
+
+namespace {
+
 // c = alpha a @ b (+ beta cin) split along k: GEMM kernel `kernel` (with
 // spec constants `spec`, whose [0] is USE_CIN and [split_spec] SPLIT; p from
 // gemm_params) writes the `splits` partial sums of each product (k in
@@ -635,28 +667,7 @@ bool split_k_gemm(const std::string& kernel, std::vector<uint32_t> spec, size_t 
   spec[0] = 0;
   spec[split_spec] = 1;
   dispatch(kernel, spec, q, static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(batch * splits));
-  SplitKParams r{};
-  r.ws = gpu_address(ws);
-  r.c = gpu_address_out(c);
-  r.cin = use_cin ? gpu_address(*cin) : 0;
-  r.alpha = pack_param(alpha, partial);
-  r.beta = pack_param(beta, partial);
-  r.m = static_cast<uint32_t>(m);
-  r.n = static_cast<uint32_t>(n);
-  r.splits = static_cast<uint32_t>(splits);
-  r.c_sm = static_cast<int32_t>(c.stride(1));
-  r.c_sn = static_cast<int32_t>(c.stride(2));
-  r.c_sb = static_cast<int32_t>(c.stride(0));
-  if (use_cin) {
-    r.cin_sm = static_cast<int32_t>(cin->stride(1));
-    r.cin_sn = static_cast<int32_t>(cin->stride(2));
-    r.cin_sb = static_cast<int32_t>(cin->stride(0));
-  }
-  uint32_t groups = 0;
-  check(vkt_grid_1d(static_cast<uint64_t>(m * n), &groups, &r.stride));
-  at::ScalarType t = c.scalar_type();
-  const char* label = t == at::kHalf ? "f16" : t == at::kBFloat16 ? "bf16" : t == at::kFloat ? "f32" : "f64";
-  dispatch(std::string("splitk_") + label, {use_cin ? 1u : 0u}, r, groups, static_cast<uint32_t>(batch));
+  split_k_finish(ws, splits, c, use_cin ? cin : nullptr, alpha, beta);
   return true;
 }
 
@@ -756,6 +767,21 @@ bool coop_gemm(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor&
 }
 
 }  // namespace
+
+const char* coop_tile(int64_t m, int64_t n, int64_t k, int64_t& bm, int64_t& bn) {
+  CoopPlan plan = coop_plan(m, n, k, 1);
+  const CoopTile& small = kCoopTiles[2];
+  if (plan.splits > 1 && forced_tile().empty()) {
+    // (too few tiles to fill the GPU, where gemm() would split k: the small
+    // tile's more workgroups if they fill it, else none)
+    if (ceil_div(m, small.bm) * ceil_div(n, small.bn) < compute_units()) return nullptr;
+    plan.tile = &small;
+  }
+  const CoopTile& tile = *plan.tile;
+  bm = tile.bm;
+  bn = tile.bn;
+  return tile.label;
+}
 
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k] and b [B, k, n] on
 // cooperative matrices: gemmcm.slang's split-k pass with the batch as more
