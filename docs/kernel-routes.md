@@ -60,6 +60,7 @@ in chunks.
 | Route | Kernels | Selected when | Force with | Tuned on |
 |---|---|---|---|---|
 | Direct | `conv4s` (`conv4s_f16h` with float16 arithmetic); tile `r4n2` on Mali, else `r8n2` with float16 arithmetic, `r8n1` without | GPUs with 16-lane subgroups; on Mali only for float16 arithmetic, or float16/bfloat16 with 5 or more inner taps. Stride 1, inner dilation 1, 2, 3 or 5, at least 3 inner taps, not depthwise, 2-D/3-D outputs at least 8 wide, at least 2048 output positions over the batch, sizes within 32-bit offsets and 65535 workgroups | `TORCH_VK_CONV=direct` / `im2col`, `TORCH_VK_FP16_ARITHMETIC` | HD 530, Mali-G57 (M47; the 2048 and width rules on both) |
+| Implicit (cooperative matrices) | `convcm` (tiles `l`, `m`, `s` as `gemmcm`'s) | float16/bfloat16 where 16-bit products run on cooperative matrices: 2-D, one group, more than one tap, element offsets within 32 bits; where the matrix products would split k for want of tiles (e.g. 512 channels at 7 x 7 on the L40S), the small tile with k split too, the pieces added up by `splitk` (M112). The input read in place: channels last with 16-byte loads (a copy for outputs narrower than 16), channels first with one load per value, or channels first with each value's own tap where C is not a multiple of 8 | `TORCH_VK_CONV=im2col` (off); `TORCH_VK_CONVCM=last` (always the channels-last copy), `TORCH_VK_CONVCM=nosplit` (no split: the columns) | L40S (M110, M112) |
 | float16/bfloat16 in float32 | the float32 routes below | 16-bit inputs `conv4s` did not take: computed in float32, rounded once; except where 16-bit products run on cooperative matrices (`gemmcm`, the matrix products' route) and the rows layout applies: its columns in 16 bits (positions padded to a multiple of 8) and the product on `gemmcm`, accumulated in float32 with the bias, rounded once (M62) | shape; `TORCH_VK_GEMM` (any value turns `gemmcm` off) | L40S (M62) |
 | Depthwise | `dwconv` | one input channel per group (any taps, stride, dilation, multiplier; float32, float64, int32, int64, and float16/bfloat16 storage), element offsets within 32 bits: one invocation per output | `TORCH_VK_DWCONV=0` (the products below) | HD 530, Mali-G57, lavapipe, L40S (M49) |
 | Rows layout | im2col columns and `bmm` | one group, or one sample: W [Cout, Cin K] @ columns, bias as the product's beta | shape | Mali-G57, HD 530, lavapipe (M39) |
@@ -73,8 +74,12 @@ inserted, convolved with the flipped weight. Either way the convolutions
 take the forward routes above. Phases were measured on the Mali-G57,
 HD 530, lavapipe and L40S (M46). The weight gradient is im2col columns
 and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
-(`TORCH_VK_DWCONV=0`: the columns). Convolution products stay in float32 at every
-`float32_matmul_precision`.
+(`TORCH_VK_DWCONV=0`: the columns); in float16 and bfloat16 where `convcm`
+runs, `convcmw`: the same implicit product with the sum over positions in
+pieces, added up in float32 and rounded once, for OH OW a multiple of 8 or
+at least 64 and either stride 1 with C a multiple of 8 or C not one (each
+value read on its own, e.g. ResNet's stem) (M110, M112). Convolution
+products stay in float32 at every `float32_matmul_precision`.
 
 ## FFT
 
@@ -118,6 +123,16 @@ PyTorch's `SDPBackend` values:
 | Fused (`overrideable`) | `attention` (forward; grad_q; grad_k and grad_v), `attention_aux` (the backward's stats) | float32, float16 and bfloat16; head dims up to 256; 4-d inputs with one batch size, key heads dividing query heads; any mask that needs no gradient, `is_causal`, dropout, GQA; 32-bit offsets, at most 65535 batches, heads and 64-row blocks; 32 KiB of shared memory; not nested, no forward-mode gradients | `sdpa_kernel([SDPBackend.OVERRIDEABLE])` (raises where it does not apply), `TORCH_VK_SDPA=flash` | H100 NVL, lavapipe (M54) |
 | Math | PyTorch's composite: matrix products, softmax, dropout | everything else (float64 among it), and where `sdpa_kernel` disables the fused route | `sdpa_kernel([SDPBackend.MATH])`, `TORCH_VK_SDPA=math` | — |
 
+## Sorting
+
+`sort_rows` (`sorting.cpp`), under `sort`, `argsort`, `topk`, `kthvalue`,
+`median`, `unique`, accumulation into repeated indices, `randperm` and others:
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| Radix | `sort_keys`, `radix` (8-bit digits; tiles of 2048 entries, 4096 on AMD) | rows of at least 65536 | `TORCH_VK_RADIX_MIN=n`, `TORCH_VK_RADIX_TILE=2048` / `4096` | L40S, an integrated AMD Radeon, HD 530 (M130) |
+| Bitonic | `sort_keys`, `sort` | shorter rows | `TORCH_VK_RADIX_MIN` larger than the rows | — |
+
 ## Other ops
 
 These choose by shape or layout only, with no switch; the project's tests
@@ -143,7 +158,7 @@ cover each route by shape.
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
 `TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_EIGH_QL`,
 `TORCH_VK_SVD_JACOBI`), `test_addressing.py` (`TORCH_VK_WIDE_ADDRESSES`) and
-`test_fp16_arithmetic.py`. A forced route still
+`test_fp16_arithmetic.py`, `test_sorting.py` (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
 cooperative matrices), and the tests skip elsewhere. The routes chosen by
 shape alone are covered by the shapes in the tests: the gemv grid limit,
