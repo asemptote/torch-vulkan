@@ -19,12 +19,13 @@ a `python-torch` upgrade, install the matching build or rebuild).
 |---|---|
 | `__version__` | The installed package's version, e.g. `"0.2.0"`. |
 | `is_available()` | `True` if a Vulkan device that torch-vulkan can use was found. |
-| `device_count()` | `1` if a device is available, else `0` (one device for now). |
-| `device_name()` | The device's name, e.g. `"Intel(R) UHD Graphics 620"`. |
+| `device_count()` | The devices `"vk:0"`, `"vk:1"`, ...: `1`, or the entries of `TORCH_VK_DEVICE` (`TORCH_VK_DEVICE=0,1` for two); `0` without a device. See [Several devices](#several-devices). |
+| `current_device()`, `set_device(d)`, `device(d)` | This thread's current device's index (where tensors created on `"vk"` without an index go), making `d` current, and a context manager that makes `d` current inside it, as `torch.cuda`'s. `d`: an index, `"vk:i"` or a `torch.device`. |
+| `device_name(device=None)` | The device's name, e.g. `"Intel(R) UHD Graphics 620"`. |
 | `physical_devices()` | Every Vulkan device the loader finds, as `(name, kind)` pairs in its order, kind `"discrete"`, `"integrated"`, `"virtual"`, `"cpu"` or `"other"`, without starting torch-vulkan's device. `TORCH_VK_DEVICE` chooses among them. |
-| `synchronize(device=None)` | Waits until all queued GPU work has finished. Reading a value back (`.item()`, `.cpu()`) synchronises by itself. |
-| `memory_stats()` | `{"allocated_bytes", "reserved_bytes", "blocks", "unmapped_bytes"}`: memory held by live tensors, memory held by the caching allocator in total, the number of device memory blocks, and how much of the reserved memory is device memory the host does not map (see [Device memory](#device-memory)). |
-| `empty_cache()` | Returns cached, unused device memory to the driver. |
+| `synchronize(device=None)` | Waits until the queued GPU work of `device`, or of every device (`None`), has finished. Reading a value back (`.item()`, `.cpu()`) synchronises by itself. |
+| `memory_stats(device=None)` | `{"allocated_bytes", "reserved_bytes", "blocks", "unmapped_bytes"}`: memory held by live tensors, memory held by the caching allocator in total, the number of device memory blocks, and how much of the reserved memory is device memory the host does not map (see [Device memory](#device-memory)). |
+| `empty_cache()` | Returns cached, unused device memory to the driver (every device's). |
 | `fallback_counts()` | `{op: count}` of aten ops that ran on the CPU instead of the GPU since the process started; an op whose CPU call only raised an error appears as `"op (raised)"`, and one refused with the CPU fallback off as `"op (refused)"`. Empty in normal use. |
 | `set_cpu_fallback(enabled)` | Lets ops with no Vulkan kernel for their arguments run on the CPU (`True`) or makes them raise `NotImplementedError` (`False`, the default), for the whole process. See [The CPU fallback](#the-cpu-fallback). |
 | `cpu_fallback_enabled()` | Whether the CPU fallback is on. |
@@ -44,6 +45,29 @@ most bytes live tensors held at once since the start or the last
 Random numbers come from a Philox generator on the GPU. They are
 deterministic for a given seed, but not the same numbers as the CPU's
 generator.
+
+## Several devices
+
+`TORCH_VK_DEVICE` with a comma-separated list gives one device for each
+entry, `"vk:0"`, `"vk:1"`, ... in its order:
+
+```python
+# TORCH_VK_DEVICE=0,1 python train.py   (indices into physical_devices())
+x = torch.randn(1024, 1024, device="vk:1")
+y = (x @ x).to("vk:0")              # copies between devices go through the host
+with torch.vk.device(1):
+    z = torch.ones(3, device="vk")  # on vk:1
+```
+
+Each device has its own memory pool, queue and kernels. An op runs on the
+device of its tensors, and tensors on two devices in one op are an error,
+as on CUDA, except in copies. Tensors created on `"vk"` without an index
+go to the current device, `vk:0` unless `set_device` or `device` says
+otherwise (per thread). The random generator is shared by the devices.
+Listing one GPU twice (`TORCH_VK_DEVICE=0,0`) gives two Vulkan devices on
+it, which is how the tests check several devices on a machine with one.
+Copies between devices go through the host's memory; `DataParallel` and
+`DistributedDataParallel` are not supported.
 
 ## Device memory
 
@@ -269,7 +293,7 @@ release, and a change to one is announced in the release notes.
 | Variable | Effect |
 |---|---|
 | `TORCH_VK_CPU_FALLBACK=1` | Run an op that has no Vulkan kernel for its arguments on the CPU (with a one-time warning, counted in `fallback_counts()`) instead of raising `NotImplementedError`, the default. `0` keeps it off. See [The CPU fallback](#the-cpu-fallback). |
-| `TORCH_VK_DEVICE=i` or `name` | The Vulkan device to run on: an index into `physical_devices()`, or a part of a device's name, case ignored (the first device that has it), such as `nvidia` or `llvmpipe`. A value that matches no device is an error that lists them. By default the first discrete GPU, else the first integrated one, else the first device. One device per process for now (#70). |
+| `TORCH_VK_DEVICE=i` or `name` | The Vulkan device to run on: an index into `physical_devices()`, or a part of a device's name, case ignored (the first device that has it), such as `nvidia` or `llvmpipe`. A value that matches no device is an error that lists them. By default the first discrete GPU, else the first integrated one, else the first device. A comma-separated list makes several devices, `vk:0`, `vk:1`, ... in its order (`TORCH_VK_DEVICE=0,1`, `nvidia,llvmpipe`); see [Several devices](#several-devices). |
 | `TORCH_VK_FP16_ARITHMETIC=1` | Start with float16 arithmetic allowed (`set_fp16_arithmetic(True)`; see [float16 arithmetic](#float16-arithmetic)). |
 | `TORCH_VK_CACHE_DIR=dir` | Directory for the compiled-pipeline cache (default `%LOCALAPPDATA%\torch-vulkan`, else `$XDG_CACHE_HOME/torch-vulkan`, else `~/.cache/torch-vulkan`); set but empty, nothing is kept on disk. It holds one `pipelines-<key>.bin` per build of the kernels and per GPU and driver. Files not used for 30 days, and other builds' or GPUs' files beyond 256 MB in all (least recently used first), are removed when torch-vulkan starts, as is the single `pipelines.bin` of releases up to 0.2. |
 | `TORCH_VK_DISABLE=a,b,...` | Hide device features: `int64`, `float64`, `int16`, `float16`, `int8`, `storage16`, `storage8`, `denorm`, `subgroups`, `coopmat`, `bfloat16`. To work around a driver's bug in one feature, or to test a smaller GPU's code paths on a bigger one. |
@@ -288,7 +312,7 @@ in [kernel-routes.md](kernel-routes.md).
 | Variable | Kind | Effect |
 |---|---|---|
 | `TORCH_VK_GEMM=tiled`, `float4` or `subgroup` | kernel | The matrix-multiply kernel: `float4` is the default on Arm GPUs, `subgroup` on other GPUs with subgroup size control, `tiled` elsewhere. `float4` shares operands across subgroups where the GPU runs 16-lane subgroups (Mali's Valhall GPUs; `TORCH_VK_DISABLE=subgroups` turns that off), and there also runs float16 and bfloat16 products, computed in float32. By default float16 and bfloat16 products use cooperative matrices (tensor cores) where available; setting this variable runs them in float32 instead. |
-| `TORCH_VK_CONV=im2col` or `direct` | kernel | Stride-1 convolutions: `im2col` runs them as im2col columns and a matrix product, `direct` with the direct convolution kernel (`conv4s.slang`) wherever the GPU can run it (16-lane subgroups: Intel, Mali). By default, direct wherever it runs except on Mali, where only float16 arithmetic and float16 and bfloat16 with 5 or more inner taps take it; im2col elsewhere and where the direct kernel does not apply. |
+| `TORCH_VK_CONV=im2col` or `direct` | kernel | Stride-1 convolutions: `im2col` runs them as im2col columns and a matrix product, `direct` with the direct convolution kernel (`conv4s.slang`) wherever the GPU can run it (16-lane subgroups: Intel, Mali). By default, direct wherever it runs except on Mali, where only float16 arithmetic and float16 and bfloat16 with 5 or more inner taps take it; im2col elsewhere and where the direct kernel does not apply. `im2col` also turns off the implicit 16-bit convolutions on cooperative matrices (`convcm.slang`, `convcmw.slang`). |
 | `TORCH_VK_DWCONV=0` | kernel | Depthwise convolutions (one input channel per group) without the depthwise kernel (`dwconv.slang`): as grouped products of im2col columns. |
 | `TORCH_VK_SDPA=math` or `flash` | kernel | `scaled_dot_product_attention`: `math` prefers the math path (the full attention matrix, as before 0.3), `flash` the fused kernel (`attention.slang`) wherever it applies, when `torch.nn.attention.sdpa_kernel` leaves both enabled. By default the fused kernel wherever it applies: float32, float16 and bfloat16, head dims up to 256, no mask gradient (see [kernel-routes.md](kernel-routes.md#attention)). `sdpa_kernel([SDPBackend.MATH])` or `([SDPBackend.OVERRIDEABLE])` chooses per call. |
 | `TORCH_VK_GEMV=vector` or `scalar` | kernel | Matrix products with one to eight vectors (decoding steps: `x @ W.t()` for a few rows of `x`, `W @ v`, `addmv`, `_weight_int8pack_mm` with up to 8 rows): `vector` reads the weights in 16-byte loads and keeps float32 sums (`gemv4.slang`), `scalar` uses `gemv.slang` and the GEMM kernels for float weights and `qmm8.slang` for int8 ones. By default `vector`, except for float32 weights on NVIDIA and AMD GPUs. `_weight_int4pack_mm` always reads its 4-bit weights in 16-byte loads. |

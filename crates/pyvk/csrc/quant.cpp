@@ -512,7 +512,8 @@ at::Tensor scaled_mm(const at::Tensor& mat_a, const at::Tensor& mat_b, const at:
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("_weight_int8pack_mm", &weight_int8pack_mm);
   m.impl("_convert_weight_to_int4pack", &convert_weight_to_int4pack);

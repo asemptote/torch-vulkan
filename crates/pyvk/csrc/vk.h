@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <vector>
 
+#include "device.h"
+
 #if defined(__ANDROID__)
 // Android's libc++ matches exception types by type_info address, and this
 // library (a Rust cdylib, its C++ symbols kept local) has its own copies of
@@ -54,6 +56,7 @@ struct VktAlloc {
   uint64_t address;
   uint64_t size;
   int32_t mapped;
+  uint32_t device;  // (the device "vk:i" whose memory it is)
 };
 const char* vkt_last_error();
 int vkt_alloc(uint64_t nbytes, VktAlloc* out);
@@ -158,8 +161,8 @@ enum Feature : uint32_t {
 };
 
 inline bool has_feature(Feature f) {
-  static const uint32_t caps = vkt_capabilities();
-  return (caps & f) != 0;
+  static DeviceLocal<uint32_t> caps;  // (of the current device)
+  return (caps.get([] { return vkt_capabilities(); }) & f) != 0;
 }
 
 // Per-allocation context stored in each DataPtr: data() is `host + offset`
@@ -170,6 +173,7 @@ struct AllocCtx {
   uint64_t address;
   uint64_t size;
   bool mapped;
+  int device;
 };
 
 // Whether the host maps the memory of vk tensor data pointer `data` (vk
@@ -325,6 +329,17 @@ bool use_gemv4(at::ScalarType t, int64_t ncol = 1);
 // device's cooperative matrices (shaders/gemmcm.slang), accumulating in
 // float32. linalg.cpp.
 bool coop_matmul16(at::ScalarType t);
+// gemmcm.slang's tile (its axis TILE label: l, m or s; BM and BN) for an
+// m x n product over k, as gemm() would choose it; where gemm() would split
+// k, the small tile if its tiles fill the GPU, else null (for kernels with
+// gemmcm's tiles and no split k, such as convcm.slang). linalg.cpp.
+const char* coop_tile(int64_t m, int64_t n, int64_t k, int64_t& bm, int64_t& bn);
+// The last step of a split-k product (shaders/splitk.slang): c[b] [m, n]
+// (any strides) = alpha sum_s ws[b S + s] (+ beta cin[b]), ws [batch S, m, n]
+// of partial sums (float32 for 16-bit c), added in the order s = 0, 1, ...
+// and rounded once. linalg.cpp.
+void split_k_finish(const at::Tensor& ws, int64_t splits, const at::Tensor& c, const at::Tensor* cin = nullptr,
+                    double alpha = 1.0, double beta = 1.0);
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k], b [B, k, n], summed in
 // float32 and rounded once; false where it does not run. linalg.cpp.
 bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c);

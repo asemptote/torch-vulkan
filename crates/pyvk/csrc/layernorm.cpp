@@ -341,7 +341,8 @@ std::tuple<at::Tensor, at::Tensor> fused_rms_norm_backward(const at::Tensor& gra
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("native_layer_norm", &vk::native_layer_norm);
   m.impl("native_layer_norm_backward", &vk::native_layer_norm_backward);
   m.impl("_fused_rms_norm", &vk::fused_rms_norm);

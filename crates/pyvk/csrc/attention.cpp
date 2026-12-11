@@ -380,7 +380,8 @@ namespace at::native {
 REGISTER_PRIVATEUSE1_DISPATCH(_fused_sdp_choice_stub, &vk::fused_sdp_choice)
 }  // namespace at::native
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_fused_sdp_choice", &vk::fused_sdp_choice);
   m.impl("_scaled_dot_product_fused_attention_overrideable", &vk::sdpa_forward);
   m.impl("_scaled_dot_product_fused_attention_overrideable_backward", &vk::sdpa_backward);

@@ -166,12 +166,14 @@ at::Tensor flip(const at::Tensor& self, at::IntArrayRef dims) {
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("quantize_per_tensor", TORCH_FN(vk::quantize_per_tensor));
   m.impl("quantize_per_tensor.tensor_qparams", TORCH_FN(vk::quantize_per_tensor_tensor_qparams));
 }
 
-TORCH_LIBRARY_IMPL(aten, QuantizedPrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, QuantizedPrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_empty_affine_quantized", TORCH_FN(at::native::empty_affine_quantized));
   m.impl("empty_quantized", TORCH_FN(at::native::empty_quantized));
   m.impl("empty.memory_format", TORCH_FN(at::native::empty_unknown_quantized));

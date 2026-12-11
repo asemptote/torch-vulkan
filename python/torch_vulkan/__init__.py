@@ -97,6 +97,9 @@ from ._graphs import VkGraph, graph, is_current_stream_capturing  # noqa: E402
 
 __all__ = [
     "VkGraph",
+    "current_device",
+    "device",
+    "set_device",
     "graph",
     "is_current_stream_capturing",
     "device_count",
@@ -121,11 +124,59 @@ def is_available():
 
 
 def device_count():
-    return 1 if is_available() else 0
+    """The devices "vk:0", "vk:1", ...: one, or the entries of
+    ``TORCH_VK_DEVICE`` (a comma-separated list of indices into
+    physical_devices() or parts of names, as ``TORCH_VK_DEVICE=0,1``)."""
+    return _native.device_count() if is_available() else 0
 
 
-def device_name():
-    return _native.device_name()
+def _index(device):
+    """The index of device ``device`` (an int, "vk:i", a torch.device, or None
+    for the current device)."""
+    if device is None:
+        return _native.current_device()
+    if isinstance(device, int):
+        return device
+    device = torch.device(device)
+    if device.type != "vk":
+        raise ValueError(f"expected a vk device, got {device}")
+    return _native.current_device() if device.index is None else device.index
+
+
+def current_device():
+    """This thread's current device's index: where tensors created on "vk"
+    without an index go."""
+    return _native.current_device()
+
+
+def set_device(device):
+    """Makes ``device`` this thread's current device."""
+    _native.set_device(_index(device))
+
+
+class device:
+    """Context manager that makes ``device`` the current device, as
+    torch.cuda.device."""
+
+    def __init__(self, device):
+        self.index = -1 if device is None else _index(device)
+        self.previous = -1
+
+    def __enter__(self):
+        if self.index >= 0:
+            self.previous = _native.current_device()
+            _native.set_device(self.index)
+        return self
+
+    def __exit__(self, *exc):
+        if self.previous >= 0:
+            _native.set_device(self.previous)
+        return False
+
+
+def device_name(device=None):
+    with globals()["device"](device):
+        return _native.device_name()
 
 
 def physical_devices():
@@ -181,19 +232,38 @@ _warn_strict_deprecated()
 
 
 def synchronize(device=None):
-    """Waits for all queued GPU work."""
-    _native.synchronize()
+    """Waits for the queued GPU work of ``device``, or of every device that
+    has started (None)."""
+    if device is not None:
+        with globals()["device"](device):
+            _native.synchronize()
+        return
+    current = _native.current_device()
+    started = _native.started_devices() or [current]
+    try:
+        for i in started:
+            _native.set_device(i)
+            _native.synchronize()
+    finally:
+        _native.set_device(current)
 
 
-def memory_stats():
-    allocated, reserved, blocks, unmapped = _native.memory_stats()
+def memory_stats(device=None):
+    with globals()["device"](device):
+        allocated, reserved, blocks, unmapped = _native.memory_stats()
     return {"allocated_bytes": allocated, "reserved_bytes": reserved, "blocks": blocks,
             "unmapped_bytes": unmapped}
 
 
 def empty_cache():
-    """Returns cached, unused device memory to the driver."""
-    _native.empty_cache()
+    """Returns cached, unused device memory to the driver (every device's)."""
+    current = _native.current_device()
+    try:
+        for i in _native.started_devices() or [current]:
+            _native.set_device(i)
+            _native.empty_cache()
+    finally:
+        _native.set_device(current)
 
 
 def fallback_counts():
@@ -259,27 +329,16 @@ def get_fp16_arithmetic():
     return _native.get_fp16_arithmetic()
 
 
-class _DeviceContext:
-    """torch.vk.device(d): a context manager selecting device d (there is one)."""
-
-    def __init__(self, device):
-        self.device = device
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-
 def _device_module():
     # torch.vk: what PyTorch expects of a backend's device module.
     mod = types.ModuleType("torch.vk")
     mod.is_available = is_available
     mod.device_count = device_count
-    mod.current_device = lambda: 0
-    mod.device = _DeviceContext
-    mod.set_device = lambda device: None
+    mod.current_device = current_device
+    mod.device = device
+    mod.set_device = set_device
+    mod.device_name = device_name
+    mod.get_device_name = device_name
     mod.synchronize = synchronize
     mod.is_initialized = lambda: True
     mod._is_in_bad_fork = lambda: False
@@ -290,7 +349,8 @@ def _device_module():
     mod.initial_seed = initial_seed
     mod.get_rng_state = get_rng_state
     mod.set_rng_state = set_rng_state
-    mod.get_rng_state_all = lambda: [get_rng_state()]
+    # (one generator for every device)
+    mod.get_rng_state_all = lambda: [get_rng_state() for _ in range(device_count())]
     mod.set_rng_state_all = lambda states: set_rng_state(states[0])
     # (torch.autocast("vk"): CUDA's policy, csrc/autocast.cpp; float16 by default)
     mod.get_amp_supported_dtype = lambda: [torch.float16, torch.bfloat16, torch.float32]
