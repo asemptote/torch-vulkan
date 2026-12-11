@@ -81,6 +81,10 @@ def main():
     l3 = rnd24(rest - l2)
     l4 = rnd24(rest - l2 - l3)
     out.append(f"static const uint CR32_LN2[4] = {{ {hexes([l1, l2, l3, l4])} }};")
+    # exp2, log2, log10: ln 2, 1/ln 2 and 1/ln 10 as plain triples
+    out.append(f"static const uint CR32_LN2_T[3] = {{ {hexes(split(ln2))} }};")
+    out.append(f"static const uint CR32_INV_LN2[3] = {{ {hexes(split(1 / ln2))} }};")
+    out.append(f"static const uint CR32_INV_LN10[3] = {{ {hexes(split(1 / mpmath.log(10)))} }};")
     # m in [0.75, 1.5): bin i of the significand's top 7 bits (m in [1, 2)),
     # halved for i >= 64; c_i ~ 1 / (the bin's centre) as a float, and
     # -ln(c_i) to 2^-72

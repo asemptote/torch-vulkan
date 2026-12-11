@@ -85,6 +85,9 @@ static const uint CR32_INV_FACT[27] = {
     0x37d00d01u, 0xaabfcbfdu, 0x1e006807u,
 };
 static const uint CR32_LN2[4] = { 0x3f317200u, 0x35bfbe8eu, 0x29779abdu, 0x9cc3898du };
+static const uint CR32_LN2_T[3] = { 0x3f317218u, 0xb102e308u, 0xa4ca86c4u };
+static const uint CR32_INV_LN2[3] = { 0x3fb8aa3bu, 0x32a57060u, 0xa5f44418u };
+static const uint CR32_INV_LN10[3] = { 0x3ede5bd9u, 0xb22d91afu, 0xa4e6acaau };
 // c_i ~ 1 / centre of bin i (float), then -ln(c_i) (hi, mid, lo), i < 128
 static const uint CR32_LOG_T[512] = {
     0x3f7f00ffu, 0x3b7f8056u, 0x2dac42f0u, 0x203410d7u,
