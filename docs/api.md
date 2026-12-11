@@ -369,11 +369,13 @@ AOTAutograd traces, each run of element-wise ops over one shape and float
 dtype (float32, float16, bfloat16) becomes one kernel that reads its inputs
 once and writes its outputs once, such as GPT-2's tanh GELU written as seven
 ops, or a bias, activation and residual add. Tensors of the run's shape,
-scalars, and vectors broadcast along one dimension (a bias, a per-channel
-scale) can be its inputs. The kernel interprets a small program, so a long
+scalars, and tensors broadcast along the other dimensions (a bias, a
+per-channel scale, a per-row value) can be its inputs. The kernel interprets a small program, so a long
 chain costs more than its memory traffic alone, but far less than the ops'
 separate kernels: GPT-2's GELU forward and backward run about three times as
 fast as eagerly. Each op computes its own kernel's formula, in float32
 between the ops of a run (16-bit values are rounded once at the end, as with
 Inductor's fusion on CUDA). Other ops run as they would eagerly; it does not
-replay graphs as `vk_graphs` does. Design and limitations: docs/log/M151.
+replay graphs as `vk_graphs` does. A reduction over the innermost dims of a
+value of the run (RMSNorm's mean of squares, the row sums of a backward)
+runs in the same kernel. Design and limitations: docs/log/M151 and M152.
