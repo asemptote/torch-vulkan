@@ -72,6 +72,7 @@ Uncoalesced matrices now spend most of their time in the sort (whose
 sorted rows the kernel's row pointers reuse); for k = 1 that was already
 so, and on the AMD GPU 10^5 uncoalesced entries times one column are
 0.25 ms slower, the row pointers' `searchsorted` and the entries read
-through the sort's permutation. CSR matrices pay for their conversion to COO
-(`repeat_interleave` of the row pointers), which the kernel could skip by
-taking the CSR row pointers directly.
+through the sort's permutation. The CSR columns above went
+through COO (`repeat_interleave` of the row pointers, then a `searchsorted`
+back); CSR @ dense now gives the kernel its row pointers as they are
+(CSR_NUMBERS).
