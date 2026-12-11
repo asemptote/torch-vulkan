@@ -114,10 +114,10 @@ as a reference for tests; it is not a route.
 |---|---|---|---|---|
 | `eigh`, `eigvalsh` | Jacobi (`factor`); tridiagonal reduction (`latrd`) then implicit QL (`tridiag`) or divide and conquer (`stedc`, leaves of at most 32 by QL) | n < 4: Jacobi; 4 <= n < 64: reduction and QL; n >= 64: reduction and divide and conquer. Jacobi again if QL does not converge | `TORCH_VK_EIGH_QL=1`: QL from n = 4 up | n < 4 on the UHD 620 (M19); 64 and 32 not stated (M26 measured the H100 NVL, L40S and UHD 620 at larger sizes) |
 | `svd` | one-sided Jacobi (`factor`); bidiagonalisation, divide and conquer on the Golub-Kahan tridiagonal, then orthonormalisation (Newton-Schulz, or Householder QR when far from orthonormal) | the smaller dim < 32: Jacobi; else bidiagonalisation, Jacobi if it fails | `TORCH_VK_SVD_JACOBI=1` | 32 not stated (M28 measured the H100 NVL and L40S at n = 1024 and 4096) |
-
 | Triangular solves (`solve_triangular`, `lu_solve`, `solve`, `cholesky_solve`, ...) | one dispatch per 64 x 64 diagonal block (`trsv`); block inverses (`factor`) and products | n > 64 and at most 64 right-hand sides: `trsv`; else inverses and products | `TORCH_VK_TRSV_COLS=n` (`0`: inverses and products always) | L40S, HD 530 (M131) |
+| `lu_factor` (and `solve`, `inv`, `det`, ...) panels | a dispatch per column over many workgroups (`getrf` STEP); the whole panel on one workgroup per matrix (`getrf` PANEL) | panels of at most 128 rows, or 256 with 4 or more matrices: PANEL; else STEP | `TORCH_VK_LU_PANEL_ROWS=n` (`0`: STEP always) | HD 530 (M133) |
 
-LU, QR, Cholesky and `eig` have one route each.
+QR, Cholesky and `eig` have one route each.
 
 ## Attention
 
@@ -163,7 +163,7 @@ cover each route by shape.
 `TORCH_VK_GEMM_TILE`, `TORCH_VK_GEMM_GROUP`, `TORCH_VK_COMPUTE_UNITS`,
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
-`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_EIGH_QL`,
+`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_EIGH_QL`,
 `TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
 (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`). A forced route still
