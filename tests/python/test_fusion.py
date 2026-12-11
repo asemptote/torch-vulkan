@@ -1,5 +1,7 @@
 """torch.compile backend "vk": element-wise ops fused into one kernel
-(python/torch_vulkan/_fusion.py, shaders/fused.slang; docs/log/M151)."""
+(python/torch_vulkan/_fusion.py, shaders/fused.slang; docs/log/M151), with
+a reduction of their last value over the innermost dims when one follows
+(shaders/fused_reduce.slang; docs/log/M152)."""
 
 import math
 import pathlib
@@ -23,6 +25,23 @@ def made(monkeypatch):
     def counting(gm):
         n = fuse(gm)
         counts.append(n)
+        return n
+
+    monkeypatch.setattr(_fusion, "fuse", counting)
+    torch._dynamo.reset()
+    yield counts
+    torch._dynamo.reset()
+
+
+@pytest.fixture
+def reductions(monkeypatch):
+    """The fused reductions each compiled graph got, in order."""
+    counts = []
+    fuse = _fusion.fuse
+
+    def counting(gm):
+        n = fuse(gm)
+        counts.append(sum(node.target is torch.ops.torch_vulkan.fused_reduce.default for node in gm.graph.nodes))
         return n
 
     monkeypatch.setattr(_fusion, "fuse", counting)
@@ -160,10 +179,10 @@ def test_opcodes():
 
 
 def test_kernel_takes_every_op_the_pass_makes():
-    # (shaders/fused.slang compiles in only the ops the pass's table names)
+    # (shaders/_fused.slang compiles in only the ops the pass's table names)
     import re
 
-    source = (ROOT / "crates/vkcore/shaders/fused.slang").read_text(encoding="utf-8")
+    source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
     cases = set(re.findall(r"case ((?:UNARY|BINARY|COMPARE)_\w+):", source))
     made = set()
     x = torch.fx.Node.__new__(torch.fx.Node)  # (a stand-in operand)
@@ -201,3 +220,71 @@ def test_on_the_second_device():
             torch.testing.assert_close(x.grad.cpu(), xe.grad)
         print("ok")
     """)
+
+
+def rms_norm(x, w, eps=1e-6):  # (LLaMA's, as Hugging Face writes it)
+    return x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * w
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_rms_norm_forward_and_backward(reductions, dtype):
+    if dtype != torch.float32 and not torch_vulkan._native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[dtype]:
+        pytest.skip("no 16-bit storage on this device")
+    torch.manual_seed(0)
+    x = torch.randn(4, 40, 96, device="vk", dtype=dtype)
+    w = torch.randn(96, device="vk", dtype=dtype)
+    g = torch.randn_like(x)
+    xc, wc = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+    y = torch.compile(rms_norm, backend="vk")(xc, wc)
+    y.backward(g)
+    assert reductions[0] == 1 and reductions[1] >= 1  # (the mean of squares; the backward's row sums)
+    x32, w32 = x.float().requires_grad_(True), w.float().requires_grad_(True)
+    y32 = rms_norm(x32, w32)
+    y32.backward(g.float())
+    tol = {} if dtype == torch.float32 else {"atol": 2e-2, "rtol": 2e-2}
+    torch.testing.assert_close(y.float(), y32.detach().to(dtype).float(), **tol)
+    tol = {} if dtype == torch.float32 else {"atol": 6e-2, "rtol": 3e-2}
+    torch.testing.assert_close(xc.grad.float(), x32.grad.to(dtype).float(), **tol)
+    tol = {"atol": 1e-4, "rtol": 1e-4} if dtype == torch.float32 else {"atol": 0.5, "rtol": 3e-2}
+    torch.testing.assert_close(wc.grad.float(), w32.grad.to(dtype).float(), **tol)
+
+
+@pytest.mark.parametrize("keepdim", [False, True])
+def test_row_sum_mean_amax(reductions, keepdim):
+    def f(x, y):
+        z = torch.tanh(x) * y + 1.0
+        return (z.sum(-1, keepdim=keepdim), (x * y).mean((-2, -1), keepdim=keepdim),
+                torch.amax(z * 2.0, -1, keepdim=keepdim), z)
+
+    x = torch.randn(48, 7, 130, device="vk")
+    y = torch.randn(48, 7, 130, device="vk")
+    x[3, 2, 5] = float("nan")  # (propagates through the sum, the mean and the maximum)
+    got = torch.compile(f, backend="vk")(x, y)
+    for a, b in zip(got, f(x, y)):
+        torch.testing.assert_close(a, b, equal_nan=True, atol=1e-5, rtol=1e-5)
+    assert reductions == [3]
+
+
+def test_reductions_that_stay_their_own_kernel(reductions):
+    # (over a dim that is not innermost, or too few rows to fill the GPU)
+    def f(x):
+        z = x * 2.0 + 1.0
+        return z.sum(0), torch.exp(x).mean(-1), z
+
+    x = torch.randn(8, 300, device="vk")
+    got = torch.compile(f, backend="vk")(x)
+    for a, b in zip(got, f(x)):
+        torch.testing.assert_close(a, b)
+    assert reductions == [0]
+
+
+def test_reduce_op_directly():
+    # (x * v).sum(-1) over rows of 5, with x * v also stored
+    codes = torch_vulkan._native.opcodes()
+    x = torch.randn(40, 5, device="vk")
+    v = torch.randn(5, device="vk")
+    head = [2, 1, 1, 2, 0, 0, 0] + [0, 2] + [0] * 6 + [1, 1] + [0] * 6 + [1, 5] + [0] * 6 + [0]
+    program = head + [1, codes["BINARY_MUL"], 2, 0, 1, 0, 0, 0, 0]
+    prod, total = torch.ops.torch_vulkan.fused_reduce([x, v], program, [40, 5], 1, torch.float32, 2, 0, [40], 5)
+    torch.testing.assert_close(prod, x * v)
+    torch.testing.assert_close(total, (x * v).sum(-1))
