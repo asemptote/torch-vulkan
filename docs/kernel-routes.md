@@ -60,7 +60,7 @@ in chunks.
 | Route | Kernels | Selected when | Force with | Tuned on |
 |---|---|---|---|---|
 | Direct | `conv4s` (`conv4s_f16h` with float16 arithmetic); tile `r4n2` on Mali, else `r8n2` with float16 arithmetic, `r8n1` without | GPUs with 16-lane subgroups; on Mali only for float16 arithmetic, or float16/bfloat16 with 5 or more inner taps. Stride 1, inner dilation 1, 2, 3 or 5, at least 3 inner taps, not depthwise, 2-D/3-D outputs at least 8 wide, at least 2048 output positions over the batch, sizes within 32-bit offsets and 65535 workgroups | `TORCH_VK_CONV=direct` / `im2col`, `TORCH_VK_FP16_ARITHMETIC` | HD 530, Mali-G57 (M47; the 2048 and width rules on both) |
-| Implicit (cooperative matrices) | `convcm` (tiles `l`, `m`, `s` as `gemmcm`'s) | float16/bfloat16 where 16-bit products run on cooperative matrices: 2-D, one group, more than one tap, element offsets within 32 bits; where the matrix products would split k for want of tiles (e.g. 512 channels at 7 x 7 on the L40S), the small tile with k split too, the pieces added up by `splitk` (M112). The input read in place: channels last with 16-byte loads (a copy for outputs narrower than 16), channels first with one load per value, or channels first with each value's own tap where C is not a multiple of 8 | `TORCH_VK_CONV=im2col` (off); `TORCH_VK_CONVCM=last` (always the channels-last copy), `TORCH_VK_CONVCM=nosplit` (no split: the columns) | L40S (M110, M112) |
+| Implicit (cooperative matrices) | `convcm` (tiles `l`, `m`, `s` as `gemmcm`'s) | float16/bfloat16 where 16-bit products run on cooperative matrices: 2-D, one group or groups of a multiple of 8 channels (each group's product in its own workgroups, M113), more than one tap, element offsets within 32 bits; where the matrix products would split k for want of tiles (e.g. 512 channels at 7 x 7 on the L40S), the small tile with k split too, the pieces added up by `splitk` (M112). The input read in place: channels last with 16-byte loads (a copy for outputs narrower than 16), channels first with one load per value, or channels first with each value's own tap where C is not a multiple of 8 | `TORCH_VK_CONV=im2col` (off); `TORCH_VK_CONVCM=last` (always the channels-last copy), `TORCH_VK_CONVCM=nosplit` (no split: the columns) | L40S (M110, M112, M113) |
 | float16/bfloat16 in float32 | the float32 routes below | 16-bit inputs `conv4s` did not take: computed in float32, rounded once; except where 16-bit products run on cooperative matrices (`gemmcm`, the matrix products' route) and the rows layout applies: its columns in 16 bits (positions padded to a multiple of 8) and the product on `gemmcm`, accumulated in float32 with the bias, rounded once (M62) | shape; `TORCH_VK_GEMM` (any value turns `gemmcm` off) | L40S (M62) |
 | Depthwise | `dwconv` | one input channel per group (any taps, stride, dilation, multiplier; float32, float64, int32, int64, and float16/bfloat16 storage), element offsets within 32 bits: one invocation per output | `TORCH_VK_DWCONV=0` (the products below) | HD 530, Mali-G57, lavapipe, L40S (M49) |
 | Rows layout | im2col columns and `bmm` | one group, or one sample: W [Cout, Cin K] @ columns, bias as the product's beta | shape | Mali-G57, HD 530, lavapipe (M39) |
@@ -77,9 +77,13 @@ and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
 (`TORCH_VK_DWCONV=0`: the columns); in float16 and bfloat16 where `convcm`
 runs, `convcmw`: the same implicit product with the sum over positions in
 pieces, added up in float32 and rounded once, for OH OW a multiple of 8 or
-at least 64 and either stride 1 with C a multiple of 8 or C not one (each
-value read on its own, e.g. ResNet's stem) (M110, M112). Convolution
-products stay in float32 at every `float32_matmul_precision`.
+at least 64, or fewer with Co a multiple of 8 (g copied channels last, M113;
+`TORCH_VK_CONVCMW=noat`: not so), and either stride 1 with C a multiple of
+8 or C not one (each value read on its own, e.g. ResNet's stem) (M110,
+M112). Grouped, with groups of 8 channels or more, it runs at any stride
+and before `dwconv`'s grouped weight-gradient mode (M92), which keeps
+groups of fewer (M113). Convolution products stay in float32 at every
+`float32_matmul_precision`.
 
 ## FFT
 

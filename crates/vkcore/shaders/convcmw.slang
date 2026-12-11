@@ -11,7 +11,8 @@
 // gradient g [N, Co, OH OW] read in place (AL: OH OW a multiple of 8, each
 // 16-byte piece of 8 positions in one sample's row of g, one aligned load;
 // otherwise 8 loads of one value, a piece crossing into the next sample's
-// row where a row ends) and B
+// row where a row ends; or AT, M113: g channels last, 8 channels at one
+// position in each load) and B
 // [N OH OW, KH KW C] read from the input's windows in place instead of from
 // im2col columns: each piece of B is 8 channels of one input position under
 // one tap (C a multiple of 8), one aligned load or zeros in the padding.
@@ -63,6 +64,10 @@ struct Params
 
 [vk::constant_id(0)] const int AL = 1;  // OH OW a multiple of 8
 [vk::constant_id(1)] const int BF = 0;  // x channels first, B read one value at a time
+// AT (M113): g channels last ([N OH OW, Co]), each piece of A 8 channels at
+// one position, one aligned load whatever OH OW (m a multiple of 8), stored
+// in shared memory [k][m] and loaded column major.
+[vk::constant_id(2)] const int AT = 0;
 
 // gemmcm.slang's tiles
 #define LANES 32
@@ -87,6 +92,7 @@ struct Params
 #define WG (LANES * (BM / (16 * WM)) * SG_COLS)
 #define RK ((BK + 8) / 8)      // shared rows in 16-byte units (8 values, plus 8 of padding): along k
 #define RN ((BN + 8) / 8)      // along n
+#define RM ((BM + 8) / 8)      // along m (AT)
 #define PA (BM * BK / 8 / WG)  // 16-byte pieces per thread: A
 #define PB (BN * BK / 8 / WG)  // and B
 
@@ -94,7 +100,7 @@ typealias FragA = CoopMat<E, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.Matr
 typealias FragB = CoopMat<E, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixB>;
 typealias FragC = CoopMat<float, MemoryScope.Subgroup, 16, 16, CoopMatMatrixUse.MatrixAccumulator>;
 
-groupshared uint4 As[BM * RK];  // [m][k]
+groupshared uint4 As[BM * RK];  // [m][k]; AT: [k][m], BK RM <= BM RK
 groupshared uint4 Bs[BK * RN];  // [k][n]
 groupshared float Cs[WG / LANES * 256];
 
@@ -123,6 +129,15 @@ uint4 load_a(uint gm, uint gj, uint khi, uint grp)
         }
     }
     return uint4(v[0] | (v[1] << 16), v[2] | (v[3] << 16), v[4] | (v[5] << 16), v[6] | (v[7] << 16));
+}
+
+// AT: g's 8 channels gm.. (gm a multiple of 8) at position gj, zeros past
+// the edges and the piece's end khi.
+uint4 load_at(uint gj, uint gm, uint khi, uint grp)
+{
+    if (gj >= khi || gm >= p.m)
+        return uint4(0u);
+    return loadAligned<16>((uint4*)(p.g + int(gj * p.mo + grp * p.m + gm)));
 }
 
 // The 8 values of B at position gj (row of k) from column gq (a multiple of
@@ -181,8 +196,8 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     for (uint s = 0; s < PA; s++)
     {
         uint v = t + s * WG;
-        ao[s] = v / (BK / 8);
-        aii[s] = (v % (BK / 8)) * 8;
+        ao[s] = AT != 0 ? v / (BM / 8) : v / (BK / 8);  // (AT: k row, then m offset)
+        aii[s] = AT != 0 ? (v % (BM / 8)) * 8 : (v % (BK / 8)) * 8;
     }
     [ForceUnroll]
     for (uint s = 0; s < PB; s++)
@@ -204,7 +219,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     // launches only pieces that start before k)
     [ForceUnroll]
     for (uint s = 0; s < PA; s++)
-        ra[s] = load_a(row0 + ao[s], klo + aii[s], khi, grp);
+        ra[s] = AT != 0 ? load_at(klo + ao[s], row0 + aii[s], khi, grp) : load_a(row0 + ao[s], klo + aii[s], khi, grp);
     [ForceUnroll]
     for (uint s = 0; s < PB; s++)
         rb[s] = load_b(klo + bo[s], col0 + bii[s], khi, grp);
@@ -213,7 +228,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     {
         [ForceUnroll]
         for (uint s = 0; s < PA; s++)
-            As[ao[s] * RK + aii[s] / 8] = ra[s];
+            As[ao[s] * (AT != 0 ? RM : RK) + aii[s] / 8] = ra[s];
         [ForceUnroll]
         for (uint s = 0; s < PB; s++)
             Bs[bo[s] * RN + bii[s] / 8] = rb[s];
@@ -224,7 +239,8 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             // the next block's pieces, in flight during the products
             [ForceUnroll]
             for (uint s = 0; s < PA; s++)
-                ra[s] = load_a(row0 + ao[s], k1 + aii[s], khi, grp);
+                ra[s] = AT != 0 ? load_at(k1 + ao[s], row0 + aii[s], khi, grp)
+                                : load_a(row0 + ao[s], k1 + aii[s], khi, grp);
             [ForceUnroll]
             for (uint s = 0; s < PB; s++)
                 rb[s] = load_b(k1 + bo[s], col0 + bii[s], khi, grp);
@@ -236,7 +252,8 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             FragB fb[WN];
             [ForceUnroll]
             for (uint i = 0; i < WM; i++)
-                fa[i] = FragA.Load<CoopMatMatrixLayout.RowMajor>(As, (wr + i * 16) * RK + kk / 8, RK);
+                fa[i] = AT != 0 ? FragA.Load<CoopMatMatrixLayout.ColumnMajor>(As, kk * RM + (wr + i * 16) / 8, RM)
+                                : FragA.Load<CoopMatMatrixLayout.RowMajor>(As, (wr + i * 16) * RK + kk / 8, RK);
             [ForceUnroll]
             for (uint j = 0; j < WN; j++)
                 fb[j] = FragB.Load<CoopMatMatrixLayout.RowMajor>(Bs, kk * RN + (wc + j * 16) / 8, RN);

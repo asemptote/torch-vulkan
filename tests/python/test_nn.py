@@ -537,11 +537,11 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
 @pytest.mark.parametrize("n, c, co, groups, hw, stride, bias, layout", [
     (2, 256, 256, 32, (14, 14), 1, False, "contiguous"),   # ResNeXt's groups of 8
     (2, 512, 512, 32, (7, 7), 1, True, "channels_last"),   # groups of 16
-    (2, 128, 128, 32, (15, 13), 1, True, "contiguous"),    # groups of 4: each value its own tap
+    (2, 128, 128, 32, (15, 13), 1, True, "contiguous"),    # groups of 4: conv_few_outputs
     (2, 256, 256, 8, (16, 16), 2, False, "channels_last"),  # groups of 32, stride 2
     (3, 96, 48, 3, (12, 18), 1, True, "contiguous"),       # 16 outputs from 32 inputs a group
     (2, 64, 256, 2, (20, 20), 1, False, "contiguous"),     # 128 outputs a group: the tiles' own choice
-    (2, 24, 24, 4, (9, 11), 1, True, "channels_last"),     # groups of 6, channels last
+    (2, 24, 24, 4, (9, 11), 1, True, "channels_last"),     # groups of 6: conv_few_outputs
 ])
 def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, layout):
     # Grouped 3 x 3 convolutions on cooperative matrices (M113): each group's
@@ -559,11 +559,12 @@ def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, 
     f()
     tv.synchronize()
     result, count = launches(f)
-    # (as test_conv_implicit_16bit's: one product, the weight's copy or two
-    # and the input's where it is not read in place)
+    # (as test_conv_implicit_16bit's: one product, the weight's copy and the
+    # input's where it is not read in place; groups of other than a multiple
+    # of 8 channels take conv_few_outputs)
     cg, ow = c // groups, result.shape[-1]
-    copy = (layout == "channels_last" and cg % 8 != 0) or (layout == "contiguous" and cg % 8 == 0 and ow < 16)
-    assert count <= 1 + (2 if cg % 8 else 1) + copy, count
+    if cg % 8 == 0:
+        assert count <= 2 + (layout == "contiguous" and ow < 16), count
     if layout != "contiguous":
         assert result.is_contiguous(memory_format=torch.channels_last)
     db = None if b is None else b.double()
@@ -591,7 +592,12 @@ def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, 
     (5, 16, 32, (13, 5), (3, 3), 1, 1, 1, "contiguous"),
     (3, 32, 136, (14, 14), (3, 3), 1, 1, 1, "channels_last"),
     (64, 8, 16, (9, 9), (3, 3), 1, 1, 1, "contiguous"),        # several pieces, each ending mid-row
-    (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),        # fewer than 64 positions: the rows
+    (2, 16, 20, (11, 9), (3, 3), 1, 1, 1, "contiguous"),       # Co not a multiple of 8
+    # fewer than 64 positions, Co a multiple of 8: g copied channels last, 8
+    # channels at a position in one load (M113)
+    (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),
+    (2, 512, 512, (7, 7), (3, 3), 1, 1, 1, "contiguous"),      # ResNet's last stage
+    (40, 16, 24, (5, 7), (3, 3), 1, 1, 1, "channels_last"),    # several pieces
     # C not a multiple of 8: x read channels first, each value under its own
     # tap, at any stride (M112)
     (2, 3, 64, (40, 36), (7, 7), 2, 3, 1, "contiguous"),       # an image's channels (ResNet's stem)
@@ -618,6 +624,46 @@ def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, di
     if layout == "channels_last":
         xv = xv.to(memory_format=torch.channels_last)
     got = torch.ops.aten.convolution_backward(gy.to("vk"), xv, w.to("vk"), *args)[1]
+    assert got.shape == want.shape and got.dtype == dtype
+    err = ((got.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
+    assert err <= 0.5, float(err)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("n, c, co, groups, hw, stride, layout", [
+    (2, 512, 512, 32, (14, 14), 1, "contiguous"),     # ResNeXt's groups of 16
+    (2, 1024, 1024, 32, (16, 16), 2, "channels_last"),  # groups of 32, stride 2
+    (3, 256, 128, 8, (11, 9), 1, "contiguous"),       # 16 outputs from 32 inputs a group; OH OW not a multiple of 8
+    (2, 96, 96, 8, (20, 20), 2, "contiguous"),        # groups of 12: each value its own tap
+    (2, 64, 64, 8, (14, 14), 1, "contiguous"),        # groups of 8 (before conv_grouped_weight_grad)
+    (2, 1024, 1024, 32, (14, 14), 2, "contiguous"),   # 7 x 7 outputs: g channels last
+    (2, 128, 256, 2, (16, 16), 1, "channels_last"),   # 128 outputs a group: the large tile
+    (16, 256, 256, 16, (8, 8), 1, "contiguous"),      # a long sum: several pieces a group
+])
+def test_conv_implicit_grouped_weight_grad_16bit(dtype, n, c, co, groups, hw, stride, layout):
+    # Grouped 3 x 3 weight gradients on cooperative matrices (M113), for
+    # groups of more than 8 channels (fewer: conv_grouped_weight_grad, M92):
+    # each group's g against its channels of x, in place.
+    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
+        pytest.skip("no cooperative matrices of this dtype")
+    gen = torch.Generator().manual_seed(14)
+    x = torch.randn(n, c, *hw, generator=gen).to(dtype)
+    w = torch.randn(co, c // groups, 3, 3, generator=gen).to(dtype)
+    y = F.conv2d(x.double(), w.double(), None, stride, 1, 1, groups)
+    gy = torch.randn(y.shape, generator=gen).to(dtype)
+    args = (None, [stride] * 2, [1, 1], [1, 1], False, [0, 0], groups, [False, True, False])
+    want = torch.ops.aten.convolution_backward(gy.double(), x.double(), w.double(), *args)[1]
+    mag = torch.ops.aten.convolution_backward(gy.double().abs(), x.double().abs(), w.double(), *args)[1]
+    xv = x.to("vk")
+    if layout == "channels_last":
+        xv = xv.to(memory_format=torch.channels_last)
+    f = lambda: torch.ops.aten.convolution_backward(gy.to("vk"), xv, w.to("vk"), *args)[1]
+    f()
+    tv.synchronize()
+    got, count = launches(f)
+    # (the product, the pieces' sum and the copy into the weight's layout,
+    # with x's channels-last copy and g's copies to the device: no rows)
+    assert count <= 8, count
     assert got.shape == want.shape and got.dtype == dtype
     err = ((got.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
     assert err <= 0.5, float(err)
