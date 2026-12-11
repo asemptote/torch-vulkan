@@ -78,19 +78,29 @@ int64_t batch_parts(int64_t K, int64_t O, int64_t L) {
   return parts >= 2 && K * L >= 65536 ? parts : 1;
 }
 
+// L = 1 (batch norm channels last, [N H W, C, 1]): the _COLS launches,
+// always with a _MERGE after them, in parts of at least 64 rows, enough for
+// about 512 workgroups of 64 slices (M113).
+int64_t cols_parts(int64_t K, int64_t O) {
+  int64_t blocks = (O + 63) / 64;
+  return std::clamp<int64_t>((512 + blocks - 1) / blocks, 1, std::max<int64_t>(1, K / 64));
+}
+
 // NORMGRAD_STATS_PART over P parts of the batch into scratch, then
 // NORMGRAD_STATS_MERGE (with FINISH as given) with the rest of p as the
 // one-launch NORMGRAD_STATS would have it.
 void stats_in_parts(const at::Tensor& x, NormGradParams p, int64_t parts, bool center, uint32_t finish) {
   int64_t O = p.slices;
+  bool cols = p.inner == 1;
   at::Tensor psg = at::empty({O * parts}, slice_options(x)), psgx = at::empty({O * parts}, slice_options(x));
   NormGradParams q = p;
   q.sum_g = gpu_address_out(psg);
   q.sum_gx = gpu_address_out(psgx);
   q.parts = static_cast<uint32_t>(parts);
-  int64_t groups = std::min<int64_t>(O * parts, kMaxGroups);
+  int64_t groups = std::min<int64_t>((cols ? (O + 63) / 64 : O) * parts, kMaxGroups);
   q.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS_PART, center ? 1u : 0u, 1u, 0u}, q, static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x), {cols ? op::NORMGRAD_STATS_COLS : op::NORMGRAD_STATS_PART, center ? 1u : 0u, 1u, 0u},
+           q, static_cast<uint32_t>(groups));
   p.x = gpu_address(psg);
   p.g = gpu_address(psgx);
   p.parts = static_cast<uint32_t>(parts);
@@ -113,7 +123,7 @@ std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
-  if (int64_t parts = batch_parts(K, O, L); parts > 1) {
+  if (int64_t parts = L == 1 ? cols_parts(K, O) : batch_parts(K, O, L); parts > 1 || L == 1) {
     stats_in_parts(x, p, parts, center.defined(), 0u);
     return {sg, sgx};
   }
@@ -170,7 +180,7 @@ BnCoefficients bn_backward_coefficients(const at::Tensor& x, const at::Tensor& g
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
-  if (int64_t parts = batch_parts(K, O, L); parts > 1) {
+  if (int64_t parts = L == 1 ? cols_parts(K, O) : batch_parts(K, O, L); parts > 1 || L == 1) {
     stats_in_parts(x, p, parts, true, 1u);
     return r;
   }
@@ -222,8 +232,26 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_backward(
     return {s[0].toTensor(), s[1].toTensor(), s[2].toTensor()};
   }
   int64_t K = input.size(0), L = input.numel() / (K * C);
-  at::Tensor x = normgrad_input(input, t).contiguous();
-  at::Tensor g = grad_out.to(x.scalar_type()).contiguous();
+  // (channels last, x and g as [N H W, C, 1]: slice o is channel o, its
+  // values C apart, and the input's gradient channels last too, M113)
+  bool last = input.dim() == 4 && !input.is_contiguous() &&
+              input.is_contiguous(at::MemoryFormat::ChannelsLast) &&
+              grad_out.is_contiguous(at::MemoryFormat::ChannelsLast);
+  at::Tensor x, g;
+  if (last) {
+    x = normgrad_input(input, t).contiguous(at::MemoryFormat::ChannelsLast).permute({0, 2, 3, 1});
+    g = grad_out.to(x.scalar_type()).contiguous(at::MemoryFormat::ChannelsLast).permute({0, 2, 3, 1});
+    K = input.numel() / C;
+    L = 1;
+  } else {
+    x = normgrad_input(input, t).contiguous();
+    g = grad_out.to(x.scalar_type()).contiguous();
+  }
+  // (the input's gradient back in the input's shape and memory format)
+  auto shaped = [&](const at::Tensor& gx3) {
+    return last ? gx3.permute({0, 3, 1, 2}).to(input.scalar_type())
+                : gx3.to(input.scalar_type()).contiguous(input.suggest_memory_format());
+  };
   at::Tensor mean, invstd;
   if (train) {
     mean = save_mean->to(t).contiguous().view({C});
@@ -249,9 +277,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_backward(
     BnCoefficients k = bn_backward_coefficients(x, g, mean, invstd, w, gw16, gb16, t, K, C, L);
     at::Tensor gx;
     if (mask[0]) {
-      gx = apply(op::NORMGRAD_APPLY_BN, x, g, mean, k.scale, k.proj, k.gmean, true, K, C, L)
-               .to(input.scalar_type())
-               .contiguous(input.suggest_memory_format());
+      gx = shaped(apply(op::NORMGRAD_APPLY_BN, x, g, mean, k.scale, k.proj, k.gmean, true, K, C, L));
     }
     return {gx, mask[1] ? (w16 ? gw16 : k.gw) : at::Tensor(), mask[2] ? (w16 ? gb16 : k.gb) : at::Tensor()};
   }
@@ -268,9 +294,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_batch_norm_backward(
       proj = (dot_p * norm) * (invstd * invstd);
       gmean = sum_g * norm;
     }
-    gx = apply(op::NORMGRAD_APPLY_BN, x, g, mean, scale.contiguous(), proj, gmean, train, K, C, L)
-             .to(input.scalar_type())
-             .contiguous(input.suggest_memory_format());  // (the input's memory format, as the CPU's)
+    gx = shaped(apply(op::NORMGRAD_APPLY_BN, x, g, mean, scale.contiguous(), proj, gmean, train, K, C, L));
   }
   if (mask[1]) gw = (dot_p * invstd).to(wt);
   if (mask[2]) gb = sum_g.to(wt);
@@ -410,15 +434,18 @@ std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
-  // (in parts of the batch where there are few long slices: batch_parts)
-  if (int64_t parts = batch_parts(K, O, L); parts > 1) {
+  // (in parts of the batch where there are few long slices: batch_parts;
+  // always for L = 1: cols_parts)
+  if (int64_t parts = L == 1 ? cols_parts(K, O) : batch_parts(K, O, L); parts > 1 || L == 1) {
+    bool cols = L == 1;
     at::Tensor pm = at::empty({O * parts}, slice_options(x3)), pq = at::empty({O * parts}, slice_options(x3));
     p.a = gpu_address_out(pm);
     p.b = gpu_address_out(pq);
     p.parts = static_cast<uint32_t>(parts);
-    int64_t groups = std::min<int64_t>(O * parts, kMaxGroups);
+    int64_t groups = std::min<int64_t>((cols ? (O + 63) / 64 : O) * parts, kMaxGroups);
     p.ngroups = static_cast<uint32_t>(groups);
-    dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS_PART, 0u, 1u}, p, static_cast<uint32_t>(groups));
+    dispatch(normgrad_kernel(x3), {cols ? op::NORMGRAD_MOMENTS_COLS : op::NORMGRAD_MOMENTS_PART, 0u, 1u}, p,
+             static_cast<uint32_t>(groups));
     int64_t merge = std::min<int64_t>((O + 255) / 256, kMaxGroups);
     p.ngroups = static_cast<uint32_t>(merge);
     dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS_MERGE, 0u, 1u}, p, static_cast<uint32_t>(merge));
