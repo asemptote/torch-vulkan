@@ -381,4 +381,6 @@ between the ops of a run (16-bit values are rounded once at the end, as with
 Inductor's fusion on CUDA). Other ops run as they would eagerly; it does not
 replay graphs as `vk_graphs` does. A reduction over the innermost dims of a
 value of the run (RMSNorm's mean of squares, the row sums of a backward)
-runs in the same kernel. Design and limitations: docs/log/M151 and M152.
+runs in the same kernel, and so do the ops after it that use the reduced
+value, as RMSNorm's `rsqrt` and products (a normalisation in one kernel).
+Design and limitations: docs/log/M151 to M153.

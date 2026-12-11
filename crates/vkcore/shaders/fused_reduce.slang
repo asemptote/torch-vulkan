@@ -35,7 +35,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
         float acc = kind == 2 ? -1.0 / 0.0 : 0.0;
         for (uint j = lid.x; j < p.len; j += 64)
         {
-            fused_element(row * p.len + j, r);
+            fused_element(row * p.len + j, 0, prog[31], prog[1], r);
             acc = combine(kind, acc, r[reg]);
         }
         partial[lid.x] = acc;

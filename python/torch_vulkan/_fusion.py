@@ -304,13 +304,14 @@ def _bits(v):
     return struct.unpack("<I", struct.pack("<f", float(v)))[0]
 
 
-def _program(ops, inputs, outputs, resolve):
+def _program(ops, inputs, outputs, resolve, set_by_kernel=()):
     """The program's op words (shaders/fused.slang) for `ops` reading
     `inputs` and leaving `outputs` in registers: (op words, output
     registers, constants), the constants' ops first, or None if it needs
-    more registers or ops than the kernel has."""
+    more registers or ops than the kernel has. Values `set_by_kernel` (a
+    row's reduced value: fused_norm.slang) get registers after the inputs'."""
     codes = _opcodes()
-    reg = {x: k for k, x in enumerate(inputs)}
+    reg = {x: k for k, x in enumerate(list(inputs) + list(set_by_kernel))}
     # (the constants next, each in a register of its own: the kernel sets
     # them once per thread, before its elements)
     consts = {}
@@ -320,9 +321,9 @@ def _program(ops, inputs, outputs, resolve):
             if not isinstance(resolve(x), torch.fx.Node):
                 bits = _bits(x)
                 if bits not in consts:
-                    consts[bits] = len(inputs) + len(consts)
+                    consts[bits] = len(reg) + len(consts)
                     words.append([CONST, 0, consts[bits], 0, 0, 0, bits, 0, 0])
-    nregs = len(inputs) + len(consts)
+    nregs = len(reg) + len(consts)
     if nregs > REGS:
         return None
     free = []
@@ -400,8 +401,19 @@ def fuse(gm):
         current.ops.append(op)
     renamed = {}  # (values of fused ops: the node that now gives each)
     made = 0
-    for run in runs:
+    k = 0
+    while k < len(runs):
+        run = runs[k]
+        used = _normalisation(gm, runs, k, renamed) if run.reduce is not None else 0
+        if used:
+            made += 1
+            for r in runs[k:k + used]:
+                for node in r.after:
+                    node.args[0].append(node)
+            k += used
+            continue
         made += _replace(gm, run, renamed)
+        k += 1
     if made:
         gm.graph.lint()
         gm.recompile()
@@ -458,6 +470,125 @@ def _replace(gm, run, renamed):
     return made
 
 
+def _header(inputs, modes, op_words, out_words, nconst):
+    pad = [0] * (MAX_INPUTS - len(inputs))
+    words = [len(inputs), len(op_words), len(out_words)] + out_words + [0] * (MAX_OUTPUTS - len(out_words))
+    words += [m[0] for m in modes] + pad + [m[1] for m in modes] + pad + [m[2] for m in modes] + pad + [nconst]
+    assert len(words) == 32
+    for w in op_words:
+        words += w
+    return words
+
+
+def _normalisation(gm, runs, k, renamed):
+    """Fuses run k (which ends in a reduction), the run over the reduced
+    shape after it (ops on the reduced value alone, as RMSNorm's `+ eps`
+    and `rsqrt`; may be absent) and the run over run k's shape after that
+    (which uses them, as `x * rstd * w`) into one torch_vulkan::fused_norm
+    call (shaders/fused_norm.slang); returns the number of runs used (2 or
+    3), or 0."""
+    run = runs[k]
+    red_node, kind, length = run.reduce
+    rows = tuple(_val(red_node).shape)
+    if len(rows) != len(run.shape):
+        return 0  # (keepdim=False: the ops after it see another shape)
+    tail, rest = [], None
+    for j in (k + 1, k + 2):
+        if j >= len(runs) or runs[j].reduce is not None or runs[j].dtype != run.dtype or runs[j].device != run.device:
+            return 0
+        if runs[j].shape == run.shape:
+            rest = runs[j]
+            break
+        if j > k + 1 or runs[j].shape != rows:
+            return 0
+        tail = runs[j].ops
+    used = 2 + bool(tail)
+
+    def resolve(x):
+        return renamed.get(x, x) if isinstance(x, torch.fx.Node) else x
+
+    first = list(run.ops)
+    a_nodes = {op.node for op in first}
+    t_nodes = {op.node for op in tail}
+    u_nodes = {op.node for op in rest.ops}
+    merged = a_nodes | t_nodes | u_nodes | {red_node}
+    # (the ops on the reduced value read nothing else; the second pass reads
+    # no value of the first but the reduced one)
+    for op in tail:
+        if any(isinstance(resolve(x), torch.fx.Node) and resolve(x) is not red_node and resolve(x) not in t_nodes
+               for x in op.operands):
+            return 0
+    inputs, phase = [], {}
+    for ops, ph in ((first, 0), (rest.ops, 1)):
+        for op in ops:
+            for x in op.operands:
+                x = resolve(x)
+                if not isinstance(x, torch.fx.Node) or x in merged:
+                    if ph == 1 and x in a_nodes:
+                        return 0
+                    continue
+                if x not in inputs:
+                    inputs.append(x)
+                phase.setdefault(x, set()).add(ph)
+    if not inputs or len(inputs) > MAX_INPUTS or any(_val(x).dtype != run.dtype for x in inputs):
+        return 0
+    order = {n: i for i, n in enumerate(gm.graph.nodes)}
+    last = rest.ops[-1].node
+    outputs = []  # ((value, where): 0 first pass, 1 second, 2 a row's)
+    for nodes, where in ((first, 0), ([red_node], 2), (tail, 2), (rest.ops, 1)):
+        for x in nodes:
+            x = getattr(x, "node", x)
+            outside = [u for u in x.users if u not in merged]
+            if outside:
+                if any(order[u] < order[last] for u in outside):
+                    return 0  # (a node before the fused call reads it)
+                outputs.append((x, where))
+    if not outputs or len(outputs) > MAX_OUTPUTS or any(_val(x).dtype != run.dtype for x, _ in outputs):
+        return 0
+    reduced = red_node.args[0]
+    # (the tail runs once per row, before the second pass: its values stay in
+    # their registers through it)
+    tail_values = [op.node for op in tail]
+    program = _program(first + tail + rest.ops, inputs, [x for x, _ in outputs] + tail_values + [reduced], resolve,
+                       set_by_kernel=[red_node])
+    if program is None:
+        return 0
+    op_words, out_regs, nconst = program
+    reg = out_regs.pop()
+    del out_regs[len(outputs):]
+    result = len(inputs)  # (red_node's register: the first after the inputs)
+    out_words = [r | (where << 8) for r, (_, where) in zip(out_regs, outputs)]
+    modes = []
+    for x in inputs:
+        m = _input_mode(_val(x), run.shape)
+        if m is None:
+            return 0
+        skip = (256 if 0 not in phase[x] else 0) | (512 if 1 not in phase[x] else 0)
+        modes.append((m[0] | skip, m[1], m[2]))
+    words = _header(inputs, modes, op_words, out_words, nconst)
+    graph = gm.graph
+    with graph.inserting_after(last):
+        call = graph.call_function(torch.ops.torch_vulkan.fused_norm.default,
+                                   (inputs, words, list(run.shape), len(outputs), run.dtype, reg, kind, result,
+                                    nconst + len(first), nconst + len(first) + len(tail), list(rows), length))
+    after = call
+    for i, (o, _) in enumerate(outputs):
+        with graph.inserting_after(after):
+            g = graph.call_function(operator.getitem, (call, i))
+        g.meta["val"] = _val(o)
+        o.replace_all_uses_with(g, delete_user_cb=lambda u: u not in merged)
+        renamed[o] = g
+        after = g
+    for op in reversed(rest.ops):
+        graph.erase_node(op.node)
+    for op in reversed(tail):
+        graph.erase_node(op.node)
+    graph.erase_node(red_node)
+    for op in reversed(first):
+        graph.erase_node(op.node)
+    return used
+
+
 def _emit(gm, run, ops, renamed, reduce=None):
     def resolve(x):
         return renamed.get(x, x) if isinstance(x, torch.fx.Node) else x
@@ -484,13 +615,7 @@ def _emit(gm, run, ops, renamed, reduce=None):
     op_words, out_regs, nconst = program
     red_reg = out_regs.pop() if reduce is not None else 0
     # (shaders/_fused.slang's program words)
-    modes = [_input_mode(_val(x), run.shape) for x in inputs]
-    pad = [0] * (MAX_INPUTS - len(inputs))
-    words = [len(inputs), len(op_words), len(outputs)] + out_regs + [0] * (MAX_OUTPUTS - len(out_regs))
-    words += [m[0] for m in modes] + pad + [m[1] for m in modes] + pad + [m[2] for m in modes] + pad + [nconst]
-    assert len(words) == 32
-    for w in op_words:
-        words += w
+    words = _header(inputs, [_input_mode(_val(x), run.shape) for x in inputs], op_words, out_regs, nconst)
     graph = gm.graph
     if reduce is None:
         with graph.inserting_after(ops[-1].node):
@@ -541,3 +666,8 @@ def _fused_elementwise_fake(inputs, program, sizes, nout, dtype):
 def _fused_reduce_fake(inputs, program, sizes, nout, dtype, reg, kind, reduced_sizes, length):
     return [inputs[0].new_empty(sizes, dtype=dtype) for _ in range(nout)] + [inputs[0].new_empty(reduced_sizes,
                                                                                                  dtype=dtype)]
+
+
+@torch.library.register_fake("torch_vulkan::fused_norm")
+def _fused_norm_fake(inputs, program, sizes, nout, dtype, reg, kind, result, second, third, row_sizes, length):
+    return [inputs[0].new_empty(row_sizes if program[3 + k] >> 8 == 2 else sizes, dtype=dtype) for k in range(nout)]
