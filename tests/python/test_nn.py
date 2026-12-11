@@ -598,6 +598,9 @@ def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, 
     (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),
     (2, 512, 512, (7, 7), (3, 3), 1, 1, 1, "contiguous"),      # ResNet's last stage
     (40, 16, 24, (5, 7), (3, 3), 1, 1, 1, "channels_last"),    # several pieces
+    # g channels last too (a channels-last model's backward): read in place
+    (2, 64, 64, (16, 16), (3, 3), 1, 1, 1, "all_last"),
+    (3, 32, 136, (14, 14), (3, 3), 1, 1, 1, "all_last"),
     # C not a multiple of 8: x read channels first, each value under its own
     # tap, at any stride (M112)
     (2, 3, 64, (40, 36), (7, 7), 2, 3, 1, "contiguous"),       # an image's channels (ResNet's stem)
@@ -620,10 +623,12 @@ def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, di
     args = (None, [stride] * 2, list(pad2), [dil] * 2, False, [0, 0], 1, [False, True, False])
     want = torch.ops.aten.convolution_backward(gy.double(), x.double(), w.double(), *args)[1]
     mag = torch.ops.aten.convolution_backward(gy.double().abs(), x.double().abs(), w.double(), *args)[1]
-    xv = x.to("vk")
-    if layout == "channels_last":
+    xv, gv = x.to("vk"), gy.to("vk")
+    if layout in ("channels_last", "all_last"):
         xv = xv.to(memory_format=torch.channels_last)
-    got = torch.ops.aten.convolution_backward(gy.to("vk"), xv, w.to("vk"), *args)[1]
+    if layout == "all_last":
+        gv = gv.to(memory_format=torch.channels_last)
+    got = torch.ops.aten.convolution_backward(gv, xv, w.to("vk"), *args)[1]
     assert got.shape == want.shape and got.dtype == dtype
     err = ((got.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
     assert err <= 0.5, float(err)
