@@ -933,7 +933,8 @@ std::tuple<at::Tensor, at::Tensor> unique_values(const at::Tensor& self, bool so
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("sort.values_stable", &sort_out);
   m.impl("sort.values", &sort_values);

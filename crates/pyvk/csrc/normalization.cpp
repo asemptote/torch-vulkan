@@ -376,7 +376,8 @@ BnOuts native_batch_norm_legit_no_training_out(const at::Tensor& x, const std::o
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("native_batch_norm", &vk::native_batch_norm);
   m.impl("_native_batch_norm_legit", &native_batch_norm_legit);

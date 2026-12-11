@@ -16,8 +16,8 @@
 //   shared buffers, so the row is read and written once instead of log2(n)
 //   times.
 //
-// PHASE 5, FFT_MIXED: rows of other lengths with only the factors 2, 3, 5
-//   and 7, up to LOCAL_MAX, in shared memory (M86).
+// PHASE 5, FFT_MIXED: rows of other lengths with only the factors 2, 3, 5,
+//   7, 11 and 13, up to LOCAL_MAX, in shared memory (M86, M140).
 //
 // PHASE 3 and 4, real transforms of even length n at half length (h = n/2):
 //   a real row x read as complex z[j] = x[2j] + i x[2j + 1] has
@@ -135,9 +135,9 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     }
     else if (PHASE == FFT_MIXED)
     {
-        // Rows of n = 2^a 3^b 5^c 7^d up to LOCAL_MAX (csrc/fft.cpp: n not a
-        // power of two), `m` rows per workgroup in shared memory: Stockham
-        // passes of radix r in {2, 3, 4, 5, 7}, 4 bits each in `ns` from the
+        // Rows of n = 2^a 3^b 5^c 7^d 11^e 13^f up to LOCAL_MAX (csrc/fft.cpp:
+        // n not a power of two), `m` rows per workgroup in shared memory:
+        // Stockham passes of radix r in {2, 3, 4, 5, 7, 11, 13}, 4 bits each in `ns` from the
         // lowest (0 ends), each a direct r-point DFT of r inputs
         //   v_q = x[j + q n/r] w^(q k n/(s r)),  k = j mod s (s: the product
         //   of the radices before),
@@ -158,7 +158,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 for (uint t = tid.x; t < items; t += 256)
                 {
                     uint g = t / nr, j = t - g * nr, k = j % s, off = g * n;
-                    T v[7];
+                    T v[13];
                     v[0] = sbuf[cur][off + j];
                     for (uint q = 1; q < r; q++)
                         v[q] = cmul(sbuf[cur][off + j + q * nr], mixed_twiddle(q * k * tw));

@@ -19,7 +19,7 @@ pub mod wide_address;
 use std::sync::{Arc, Mutex};
 
 pub use context::{
-    choose_device, last_validation_message, physical_devices, validation_issues, validation_requested, version_string, Capabilities,
+    choose_device, choose_devices, last_validation_message, physical_devices, visible_device_count, validation_issues, validation_requested, version_string, Capabilities,
     Context, DeviceInfo,
 };
 pub use kernels::{kernel_subgroup_size, Kernel, KernelCache, PUSH_CONSTANT_BYTES};
@@ -54,8 +54,14 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    /// The runtime of "vk:0".
     pub fn new() -> Result<Self> {
-        let ctx = Arc::new(Context::new()?);
+        Self::new_on(0)
+    }
+
+    /// The runtime of "vk:`ordinal`" (`choose_devices`).
+    pub fn new_on(ordinal: usize) -> Result<Self> {
+        let ctx = Arc::new(Context::new_on(ordinal)?);
         let kernels = KernelCache::new(ctx.clone())?;
         let stream = Stream::new(ctx.clone(), kernels.layout())?;
         let wide_always = std::env::var("TORCH_VK_WIDE_ADDRESSES").is_ok_and(|v| !v.is_empty() && v != "0");

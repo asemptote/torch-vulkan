@@ -48,8 +48,9 @@ def test_complex_casts():
 
 
 @pytest.mark.parametrize("dtype", COMPLEX)
-@pytest.mark.parametrize("n", [1, 2, 8, 64, 1024, 3, 5, 12, 100, 1000, 4097])
+@pytest.mark.parametrize("n", [1, 2, 8, 64, 1024, 3, 5, 12, 100, 1000, 4097, 17, 1009, 17 * 13])
 def test_fft_sizes(dtype, n):
+    # (4097, 17, 1009 and 17 13: a prime factor past 13, Bluestein's)
     x = make_complex((3, n), dtype)
     with on_gpu():
         got = torch.fft.fft(x.to("vk"))
@@ -208,12 +209,14 @@ def test_irfft_long_rows(dtype):
 
 
 @pytest.mark.parametrize("dtype", COMPLEX)
-@pytest.mark.parametrize("n", [3, 6, 7, 9, 10, 15, 25, 35, 49, 60, 105, 343, 360, 1000, 1001, 1536, 2000, 2016])
+@pytest.mark.parametrize(
+    "n", [3, 6, 7, 9, 10, 11, 13, 15, 25, 35, 49, 60, 105, 121, 143, 169, 343, 360, 1000, 1001, 1536, 2000, 2016]
+)
 @pytest.mark.parametrize("batch", [1, 5, 700])
 def test_fft_mixed_radix(dtype, n, batch):
-    # lengths 2^a 3^b 5^c 7^d in shared memory (fft.slang FFT_MIXED; complex128
-    # from 1024 and 1001 = 7 11 13 by Bluestein): one or several rows per
-    # workgroup, a partial last block of rows
+    # lengths 2^a 3^b 5^c 7^d 11^e 13^f in shared memory (fft.slang
+    # FFT_MIXED; complex128 from 1024 as two shorter transforms): one or
+    # several rows per workgroup, a partial last block of rows
     x = make_complex((batch, n), dtype, 11)
     with on_gpu():
         got = torch.fft.fft(x.to("vk"))
@@ -235,7 +238,7 @@ def test_real_transforms_mixed_radix(dtype, n):
 
 
 @pytest.mark.parametrize("dtype", COMPLEX)
-@pytest.mark.parametrize("n", [1050, 2187, 2500, 6144, 10000, 44100, 3**9 * 5])
+@pytest.mark.parametrize("n", [1050, 2187, 2500, 6144, 10000, 44100, 3**9 * 5, 1859, 11**3 * 13, 13**4, 143000])
 def test_fft_four_step(dtype, n):
     # smooth lengths past shared memory as two shorter transforms
     # (csrc/fft.cpp fft_four_step: n1 n2 with both in shared memory, a

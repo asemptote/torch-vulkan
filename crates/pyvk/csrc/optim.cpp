@@ -338,7 +338,8 @@ at::Tensor& amp_update_scale(at::Tensor& scale, at::Tensor& tracker, const at::T
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("_amp_foreach_non_finite_check_and_unscale_", &vk::amp_unscale);
   m.impl("_amp_update_scale_", &vk::amp_update_scale);
   m.impl("_fused_adam_", &vk::fused_adam<false>);

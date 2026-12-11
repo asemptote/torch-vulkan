@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double
+// axis T: f32=float f64=double f16=float bf16=float
 //
 // Softmax along one dim of a contiguous tensor seen as [outer, n, inner]:
 // one workgroup per row (outer, inner) of n elements (stride inner). OP:
@@ -8,15 +8,30 @@
 //   SOFTMAX_LOG_BACKWARD:    gx = g - exp(y) * sum(g)          (a: g, b: y)
 // A NaN in a row makes its maximum NaN (as the CPU's vectorized max), so the
 // whole row comes out NaN.
+//
+// f16 and bf16: a, b and out are 16-bit tensors, read as float32 and out
+// rounded once (_store16.slang); the arithmetic is the float32 kernel's.
+
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+typedef S16 X;
+#define LOAD(v) load16(v)
+#define STORE(v) store16(v)
+#else
+typedef T X;
+#define LOAD(v) (v)
+#define STORE(v) (v)
+#endif
 
 #include "_fmath.slang"
 #include "opcodes.slang"
 
 struct Params
 {
-    T* a;          // 0   x (forward) or grad_output (backward)
-    T* b;          // 8   output of the forward (backward only)
-    T* out;        // 16
+    X* a;          // 0   x (forward) or grad_output (backward)
+    X* b;          // 8   output of the forward (backward only)
+    X* out;        // 16
     uint rows;     // 24  outer * inner
     uint n;        // 28  elements per row
     uint inner;    // 32  stride between a row's elements
@@ -63,24 +78,24 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             T m = -m_inf();
             for (uint j = tid; j < p.n; j += G)
             {
-                T v = p.a[base + j * p.inner];
+                T v = LOAD(p.a[base + j * p.inner]);
                 m = (isnan(m) || m > v) ? m : v;
             }
             m = reduce(m, tid, true);
             T s = T(0);
             for (uint j = tid; j < p.n; j += G)
-                s += m_exp(p.a[base + j * p.inner] - m);
+                s += m_exp(LOAD(p.a[base + j * p.inner]) - m);
             s = reduce(s, tid, false);
             if (OP == SOFTMAX_FORWARD)
             {
                 for (uint j = tid; j < p.n; j += G)
-                    p.out[base + j * p.inner] = m_exp(p.a[base + j * p.inner] - m) / s;
+                    p.out[base + j * p.inner] = STORE(m_exp(LOAD(p.a[base + j * p.inner]) - m) / s);
             }
             else
             {
                 T ls = m_log(s);
                 for (uint j = tid; j < p.n; j += G)
-                    p.out[base + j * p.inner] = p.a[base + j * p.inner] - m - ls;
+                    p.out[base + j * p.inner] = STORE(LOAD(p.a[base + j * p.inner]) - m - ls);
             }
         }
         else
@@ -89,13 +104,13 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             for (uint j = tid; j < p.n; j += G)
             {
                 uint e = base + j * p.inner;
-                s += OP == SOFTMAX_BACKWARD ? p.a[e] * p.b[e] : p.a[e];
+                s += OP == SOFTMAX_BACKWARD ? LOAD(p.a[e]) * LOAD(p.b[e]) : LOAD(p.a[e]);
             }
             s = reduce(s, tid, false);
             for (uint j = tid; j < p.n; j += G)
             {
                 uint e = base + j * p.inner;
-                p.out[e] = OP == SOFTMAX_BACKWARD ? p.b[e] * (p.a[e] - s) : p.a[e] - m_exp(p.b[e]) * s;
+                p.out[e] = STORE(OP == SOFTMAX_BACKWARD ? LOAD(p.b[e]) * (LOAD(p.a[e]) - s) : LOAD(p.a[e]) - m_exp(LOAD(p.b[e])) * s);
             }
         }
     }

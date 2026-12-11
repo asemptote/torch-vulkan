@@ -267,7 +267,8 @@ void roi_align_backward_boxed(const c10::OperatorHandle& op, torch::jit::Stack* 
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(torchvision, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(torchvision, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("nms", torch::CppFunction::makeFromBoxedFunction<&vk::nms_boxed>());
   m.impl("roi_align", torch::CppFunction::makeFromBoxedFunction<&vk::roi_align_boxed>());
   m.impl("_roi_align_backward", torch::CppFunction::makeFromBoxedFunction<&vk::roi_align_backward_boxed>());

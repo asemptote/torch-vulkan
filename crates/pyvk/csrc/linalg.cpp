@@ -81,7 +81,7 @@ int64_t env_int(const char* name, int64_t fallback) {
 
 // The device's SMs or compute units (0: unknown).
 int64_t compute_units() {
-  static const int64_t units = vkt_compute_units();
+  VK_PER_DEVICE(int64_t, units, vkt_compute_units());
   return units;
 }
 
@@ -120,7 +120,7 @@ std::string gemm_choice() {
 // Whether float32 and int32 products use shaders/gemm4.slang where they
 // can: on Arm GPUs (Mali) by default.
 bool prefer_gemm4() {
-  static const bool prefer = gemm_choice() == "float4" || (gemm_choice().empty() && vkt_vendor_id() == 0x13B5);
+  VK_PER_DEVICE(bool, prefer, gemm_choice() == "float4" || (gemm_choice().empty() && vkt_vendor_id() == 0x13B5));
   return prefer;
 }
 
@@ -133,10 +133,10 @@ bool prefer_gemm4() {
 // it wherever it runs (Intel GPUs too), unless TORCH_VK_GEMM chooses another
 // kernel.
 bool use_gemm4s(at::ScalarType t) {
-  static const bool runs = vkt_kernel_subgroup_size("gemm4s_f32") == 16;
-  static const bool ok = prefer_gemm4() && runs;
-  static const bool f16_caps = has_feature(kFeatureFloat16) && has_feature(kFeatureInt16);
-  static const bool bf16 = ok && has_feature(kFeatureInt16);
+  VK_PER_DEVICE(bool, runs, vkt_kernel_subgroup_size("gemm4s_f32") == 16);
+  VK_PER_DEVICE(bool, ok, prefer_gemm4() && runs);
+  VK_PER_DEVICE(bool, f16_caps, has_feature(kFeatureFloat16) && has_feature(kFeatureInt16));
+  VK_PER_DEVICE(bool, bf16, ok && has_feature(kFeatureInt16));
   if (t == at::kHalf) {
     return f16_caps && (ok || (runs && (gemm_choice().empty() || gemm_choice() == "float4") && fp16_arithmetic()));
   }
@@ -147,9 +147,9 @@ bool use_gemm4s(at::ScalarType t) {
 // is not used: it is the default wherever the device can run it (subgroup
 // size control, shuffles), except on Arm GPUs, which keep gemm4.
 uint32_t subgroup_lanes(at::ScalarType t) {
-  static const bool wanted = gemm_choice() == "subgroup" || (gemm_choice().empty() && vkt_vendor_id() != 0x13B5);
-  static const uint32_t f32 = wanted ? vkt_kernel_subgroup_size("gemmsg_f32") : 0;
-  static const uint32_t f64 = wanted && vkt_has_float64() ? vkt_kernel_subgroup_size("gemmsg_f64") : 0;
+  VK_PER_DEVICE(bool, wanted, gemm_choice() == "subgroup" || (gemm_choice().empty() && vkt_vendor_id() != 0x13B5));
+  VK_PER_DEVICE(uint32_t, f32, wanted ? vkt_kernel_subgroup_size("gemmsg_f32") : 0);
+  VK_PER_DEVICE(uint32_t, f64, wanted && vkt_has_float64() ? vkt_kernel_subgroup_size("gemmsg_f64") : 0);
   return t == at::kFloat ? f32 : t == at::kDouble ? f64 : 0;
 }
 
@@ -157,10 +157,10 @@ uint32_t subgroup_lanes(at::ScalarType t) {
 // device has float16 (bfloat16) cooperative matrices in subgroups of 32 (and
 // TORCH_VK_GEMM is unset).
 bool use_coopmat(at::ScalarType t) {
-  static const bool f16 = gemm_choice().empty() && has_feature(kFeatureCoopMatF16) &&
-                          vkt_kernel_subgroup_size("gemmcm_f16") == 32;
-  static const bool bf16 = gemm_choice().empty() && has_feature(kFeatureCoopMatBf16) &&
-                           vkt_kernel_subgroup_size("gemmcm_bf16") == 32;
+  VK_PER_DEVICE(bool, f16, gemm_choice().empty() && has_feature(kFeatureCoopMatF16) &&
+                          vkt_kernel_subgroup_size("gemmcm_f16") == 32);
+  VK_PER_DEVICE(bool, bf16, gemm_choice().empty() && has_feature(kFeatureCoopMatBf16) &&
+                           vkt_kernel_subgroup_size("gemmcm_bf16") == 32);
   return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
 }
 
@@ -332,8 +332,8 @@ bool use_gemv4(at::ScalarType t) {
   // gemv.slang reads near the memory's bandwidth already (elsewhere, and for
   // 16-bit and quantised weights, the old paths widen to float32 first, read
   // one element per load, or take GEMM tiles for two to eight vectors).
-  static const uint32_t vendor = vkt_vendor_id();
-  static const bool all = gemv_choice() == "vector" || (gemv_choice().empty() && vendor != 0x10DE && vendor != 0x1002);
+  VK_PER_DEVICE(uint32_t, vendor, vkt_vendor_id());
+  VK_PER_DEVICE(bool, all, gemv_choice() == "vector" || (gemv_choice().empty() && vendor != 0x10DE && vendor != 0x1002));
   static const bool narrow = gemv_choice() != "scalar";
   return all || (narrow && t != at::kFloat);
 }
@@ -609,6 +609,38 @@ int64_t split_pieces(int64_t wanted, int64_t k, int64_t& kc) {
   return ceil_div(k, kc);
 }
 
+}  // namespace
+
+void split_k_finish(const at::Tensor& ws, int64_t splits, const at::Tensor& c, const at::Tensor* cin, double alpha,
+                    double beta) {
+  int64_t batch = c.size(0), m = c.size(1), n = c.size(2);
+  at::ScalarType partial = ws.scalar_type();
+  SplitKParams r{};
+  r.ws = gpu_address(ws);
+  r.c = gpu_address_out(c);
+  r.cin = cin != nullptr ? gpu_address(*cin) : 0;
+  r.alpha = pack_param(alpha, partial);
+  r.beta = pack_param(beta, partial);
+  r.m = static_cast<uint32_t>(m);
+  r.n = static_cast<uint32_t>(n);
+  r.splits = static_cast<uint32_t>(splits);
+  r.c_sm = static_cast<int32_t>(c.stride(1));
+  r.c_sn = static_cast<int32_t>(c.stride(2));
+  r.c_sb = static_cast<int32_t>(c.stride(0));
+  if (cin != nullptr) {
+    r.cin_sm = static_cast<int32_t>(cin->stride(1));
+    r.cin_sn = static_cast<int32_t>(cin->stride(2));
+    r.cin_sb = static_cast<int32_t>(cin->stride(0));
+  }
+  uint32_t groups = 0;
+  check(vkt_grid_1d(static_cast<uint64_t>(m * n), &groups, &r.stride));
+  at::ScalarType t = c.scalar_type();
+  const char* label = t == at::kHalf ? "f16" : t == at::kBFloat16 ? "bf16" : t == at::kFloat ? "f32" : "f64";
+  dispatch(std::string("splitk_") + label, {cin != nullptr ? 1u : 0u}, r, groups, static_cast<uint32_t>(batch));
+}
+
+namespace {
+
 // c = alpha a @ b (+ beta cin) split along k: GEMM kernel `kernel` (with
 // spec constants `spec`, whose [0] is USE_CIN and [split_spec] SPLIT; p from
 // gemm_params) writes the `splits` partial sums of each product (k in
@@ -635,28 +667,7 @@ bool split_k_gemm(const std::string& kernel, std::vector<uint32_t> spec, size_t 
   spec[0] = 0;
   spec[split_spec] = 1;
   dispatch(kernel, spec, q, static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(batch * splits));
-  SplitKParams r{};
-  r.ws = gpu_address(ws);
-  r.c = gpu_address_out(c);
-  r.cin = use_cin ? gpu_address(*cin) : 0;
-  r.alpha = pack_param(alpha, partial);
-  r.beta = pack_param(beta, partial);
-  r.m = static_cast<uint32_t>(m);
-  r.n = static_cast<uint32_t>(n);
-  r.splits = static_cast<uint32_t>(splits);
-  r.c_sm = static_cast<int32_t>(c.stride(1));
-  r.c_sn = static_cast<int32_t>(c.stride(2));
-  r.c_sb = static_cast<int32_t>(c.stride(0));
-  if (use_cin) {
-    r.cin_sm = static_cast<int32_t>(cin->stride(1));
-    r.cin_sn = static_cast<int32_t>(cin->stride(2));
-    r.cin_sb = static_cast<int32_t>(cin->stride(0));
-  }
-  uint32_t groups = 0;
-  check(vkt_grid_1d(static_cast<uint64_t>(m * n), &groups, &r.stride));
-  at::ScalarType t = c.scalar_type();
-  const char* label = t == at::kHalf ? "f16" : t == at::kBFloat16 ? "bf16" : t == at::kFloat ? "f32" : "f64";
-  dispatch(std::string("splitk_") + label, {use_cin ? 1u : 0u}, r, groups, static_cast<uint32_t>(batch));
+  split_k_finish(ws, splits, c, use_cin ? cin : nullptr, alpha, beta);
   return true;
 }
 
@@ -756,6 +767,21 @@ bool coop_gemm(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor&
 }
 
 }  // namespace
+
+const char* coop_tile(int64_t m, int64_t n, int64_t k, int64_t& bm, int64_t& bn) {
+  CoopPlan plan = coop_plan(m, n, k, 1);
+  const CoopTile& small = kCoopTiles[2];
+  if (plan.splits > 1 && forced_tile().empty()) {
+    // (too few tiles to fill the GPU, where gemm() would split k: the small
+    // tile's more workgroups if they fill it, else none)
+    if (ceil_div(m, small.bm) * ceil_div(n, small.bn) < compute_units()) return nullptr;
+    plan.tile = &small;
+  }
+  const CoopTile& tile = *plan.tile;
+  bm = tile.bm;
+  bn = tile.bn;
+  return tile.label;
+}
 
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k] and b [B, k, n] on
 // cooperative matrices: gemmcm.slang's split-k pass with the batch as more
@@ -1386,7 +1412,8 @@ extern "C" void vkt_exact_float32_products(int enter) {
   }
 }
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("mm.out", &mm_out);
   m.impl("bmm.out", &bmm_out);

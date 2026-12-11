@@ -198,13 +198,13 @@ std::string strip(const char* name) {
 }
 
 template <size_t... I>
-void register_unary(torch::Library& m, std::index_sequence<I...>) {
+void register_unary(DeviceLibrary& m, std::index_sequence<I...>) {
   (m.impl(strip(kUnary[I].name).c_str(), &unary<I>), ...);
   (m.impl((strip(kUnary[I].name) + ".out").c_str(), &unary_out<I>), ...);
 }
 
 template <size_t... I>
-void register_binary(torch::Library& m, std::index_sequence<I...>) {
+void register_binary(DeviceLibrary& m, std::index_sequence<I...>) {
   (m.impl(strip(kBinary[I].name).c_str(), &binary<I>), ...);
   (m.impl((strip(kBinary[I].name) + ".out").c_str(), &binary_out<I>), ...);
 }
@@ -212,7 +212,8 @@ void register_binary(torch::Library& m, std::index_sequence<I...>) {
 }  // namespace
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   register_unary(m, std::make_index_sequence<std::size(kUnary)>());
   register_binary(m, std::make_index_sequence<std::size(kBinary)>());

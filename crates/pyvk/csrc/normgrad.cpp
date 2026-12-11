@@ -450,7 +450,8 @@ at::Tensor slice_affine(const at::Tensor& x3, const at::Tensor& a, const at::Ten
 
 }  // namespace vk
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("native_batch_norm_backward", &vk::native_batch_norm_backward);
   m.impl("native_group_norm_backward", &vk::native_group_norm_backward);
   m.impl("native_group_norm", &vk::native_group_norm);

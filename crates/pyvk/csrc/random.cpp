@@ -730,7 +730,8 @@ extern "C" void vkt_set_rng_state(uint64_t seed, uint64_t offset) {
   gen.set_offset(offset);
 }
 
-TORCH_LIBRARY_IMPL(aten, PrivateUse1, m) {
+TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
+  vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   using namespace vk;
   m.impl("uniform_", &uniform_);
   m.impl("normal_", &normal_);
