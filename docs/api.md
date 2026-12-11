@@ -318,6 +318,7 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_GEMV=vector` or `scalar` | kernel | Matrix products with one to eight vectors (decoding steps: `x @ W.t()` for a few rows of `x`, `W @ v`, `addmv`, `_weight_int8pack_mm` with up to 8 rows): `vector` reads the weights in 16-byte loads and keeps float32 sums (`gemv4.slang`), `scalar` uses `gemv.slang` and the GEMM kernels for float weights and `qmm8.slang` for int8 ones. By default `vector`, except for float32 weights on NVIDIA and AMD GPUs. `_weight_int4pack_mm` always reads its 4-bit weights in 16-byte loads. |
 | `TORCH_VK_EIGH_QL=1` | kernel | `eigh`: tridiagonal QL instead of divide and conquer for every size from 4 (Jacobi below). |
 | `TORCH_VK_SVD_JACOBI=1` | kernel | `svd`: one-sided Jacobi instead of bidiagonalisation for every size. |
+| `TORCH_VK_SPMM=0` | kernel | Sparse @ dense products in float32 and float64 by gathered rows and sums, as other dtypes, instead of `spmm.slang`'s thread per output element. |
 | `TORCH_VK_TRSV_COLS=n` | kernel | Triangular solves of matrices larger than 64 x 64 with at most `n` right-hand sides use one dispatch per diagonal block (`trsv.slang`), others block inverses and products (default 64; `0`: always the latter). |
 | `TORCH_VK_RADIX_MIN=n` | kernel | Sorts of rows at least `n` long use the radix sort, shorter ones the bitonic sort (default 65536). |
 | `TORCH_VK_RADIX_TILE=2048` or `4096` | kernel | The radix sort's tile (default 4096 on AMD GPUs, 2048 elsewhere; 4096 needs 32 KiB of shared memory). |
