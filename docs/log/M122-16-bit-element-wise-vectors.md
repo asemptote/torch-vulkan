@@ -40,9 +40,14 @@ return type changed.
 
 - `test_16bit_vectors_and_strided_agree` (`test_elementwise.py`): ten
   unary and binary ops on float16 and bfloat16, lengths 4, 12, 1001 and
-  4100, contiguous (the vector kernels), from `x[1:]` and through a
-  strided view (the one-value kernels): each the bits of the float32 op
-  rounded once.
+  4100. Each is run on contiguous operands and from `x[1:]`, and checked
+  bit for bit, NaN included, against the same values through a strided
+  view, which runs the one-value kernels.
+- `test_16bit_elementwise_one_launch` already ran 1008 contiguous values,
+  so it now checks the vector kernels against the CPU's float32 op rounded
+  once. The new test does not compare with the CPU. At lengths that are not
+  a multiple of its vector width, the CPU's scalar tail can differ from its
+  vectorised body, in the sign of `gelu(-0)` or in a fused multiply-add.
 - `test_float16_narrowing_rounds_as_the_cpu`: float32 → float16 through
   the cast kernel at, just below and just above every midpoint between
   neighbouring float16 values, around the overflow threshold, and for 2^20
