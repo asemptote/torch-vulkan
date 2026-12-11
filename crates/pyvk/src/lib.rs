@@ -99,6 +99,22 @@ extern "C" {
     fn vkt_prepare_capture();
 }
 
+/// The operation codes the kernels take (`crates/vkcore/shaders/opcodes.txt`),
+/// as {"FAMILY_NAME": code}: torch.compile's backend "vk" writes them into
+/// shaders/fused.slang's programs (python/torch_vulkan/_fusion.py).
+#[pyfunction]
+fn opcodes() -> std::collections::HashMap<String, u32> {
+    include_str!("../../vkcore/shaders/opcodes.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| {
+            let parts: Vec<&str> = l.split_whitespace().collect();
+            (format!("{}_{}", parts[0], parts[1]), parts[2].parse().expect("opcodes.txt: code must be a number"))
+        })
+        .collect()
+}
+
 /// Waits until all queued GPU work of the current device has finished;
 /// raises IndexError if a kernel met an out-of-range index since the last
 /// check.
@@ -487,5 +503,6 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(graph_replay, m)?)?;
     m.add_function(wrap_pyfunction!(graph_release, m)?)?;
     m.add_function(wrap_pyfunction!(graph_info, m)?)?;
+    m.add_function(wrap_pyfunction!(opcodes, m)?)?;
     Ok(())
 }

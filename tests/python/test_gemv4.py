@@ -3,7 +3,7 @@ loads, float32 sums): float32, float16 and bfloat16 mm / addmm / addmv /
 linear, int8 weights (_weight_int8pack_mm) and 4-bit weights
 (_convert_weight_to_int4pack, _weight_int4pack_mm).
 
-gemv4 runs by default on every GPU except for float32 weights on NVIDIA
+gemv4 runs by default on every GPU except for one float32 vector on NVIDIA
 and AMD GPUs (TORCH_VK_GEMV=vector runs it there too, =scalar nowhere but
 for 4-bit weights); test_gemv_routes runs these tests' products both ways."""
 

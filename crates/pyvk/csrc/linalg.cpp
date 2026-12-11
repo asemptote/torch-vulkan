@@ -55,6 +55,9 @@ constexpr int64_t kTile = 64;  // BM = BN in shaders/gemm.slang
 constexpr int64_t kGemvRows0 = 8, kGemvRows1 = 64;  // rows per workgroup in shaders/gemv.slang's modes
 constexpr int64_t kSgThreads = 128, kSgRows = 8;  // WG and MR in shaders/gemmsg.slang
 constexpr int64_t kSgOccupancy = 8;  // gemmsg workgroups an SM runs at once (k is split below that)
+// gemmsg's split-k pieces: multiples of its blocks of k (at most 32 lanes),
+// not gemmcm's 256, so that the pieces come out even (M121).
+constexpr int64_t kSgSplitAlign = 32;
 constexpr int64_t kTile4M = 8, kTile4N = 128;  // BM, BN in shaders/gemm4.slang
 constexpr int64_t kTile4sM = 16, kTile4sN = 64;  // BM, BN in shaders/gemm4s.slang
 
@@ -327,15 +330,23 @@ bool coop_matmul16(at::ScalarType t) {
   return use_coopmat(t);
 }
 
-bool use_gemv4(at::ScalarType t) {
-  // By default everywhere but for float32 on NVIDIA and AMD GPUs, where
-  // gemv.slang reads near the memory's bandwidth already (elsewhere, and for
-  // 16-bit and quantised weights, the old paths widen to float32 first, read
-  // one element per load, or take GEMM tiles for two to eight vectors).
+// Whether gemv4.slang takes every product with one to eight vectors: by
+// default everywhere but on NVIDIA and AMD GPUs (TORCH_VK_GEMV).
+bool gemv4_everywhere() {
   VK_PER_DEVICE(uint32_t, vendor, vkt_vendor_id());
   VK_PER_DEVICE(bool, all, gemv_choice() == "vector" || (gemv_choice().empty() && vendor != 0x10DE && vendor != 0x1002));
+  return all;
+}
+
+bool use_gemv4(at::ScalarType t, int64_t ncol) {
+  // By default everywhere but for single float32 vectors on NVIDIA and AMD
+  // GPUs, where gemv.slang reads near the memory's bandwidth already
+  // (elsewhere, and for 16-bit and quantised weights, the old paths widen to
+  // float32 first or read one element per load). Two to eight float32
+  // vectors took gemmsg's tiles there, at a fraction of the bandwidth: on
+  // the L40S [2, 4096] x [4096, 4096] in 65 us against 27 here (M121).
   static const bool narrow = gemv_choice() != "scalar";
-  return all || (narrow && t != at::kFloat);
+  return gemv4_everywhere() || (narrow && (t != at::kFloat || ncol >= 2));
 }
 
 bool gemv4(const Gemv4& g) {
@@ -418,12 +429,12 @@ bool gemm_vectors(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c,
                   double alpha, double beta) {
   int64_t batch = c.size(0), m = c.size(1), n = c.size(2), k = a.size(2);
   at::ScalarType t = c.scalar_type();
-  if (!use_gemv4(t) || batch != 1 || k == 0 || a.scalar_type() != t || b.scalar_type() != t ||
+  if (!use_gemv4(t, std::min(m, n)) || batch != 1 || k == 0 || a.scalar_type() != t || b.scalar_type() != t ||
       (t != at::kFloat && t != at::kHalf && t != at::kBFloat16)) {
     return false;
   }
-  if (t != at::kFloat && use_coopmat(t) && std::min(m, n) > 1 && !use_gemv4(at::kFloat)) {
-    return false;  // (two to eight vectors stay on the tensor cores, where float32 keeps gemv.slang)
+  if (t != at::kFloat && use_coopmat(t) && std::min(m, n) > 1 && !gemv4_everywhere()) {
+    return false;  // (two to eight 16-bit vectors stay on the tensor cores on NVIDIA and AMD GPUs)
   }
   for (const at::Tensor* x : {&a, &b, &c, cin}) {
     if (x != nullptr && (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31))) {
@@ -597,15 +608,15 @@ int64_t long_k_pieces_sg(int64_t groups) {
 }
 
 // The pieces k is split into (TORCH_VK_SPLIT_K, else `wanted`), at most one
-// per 256 values of k, and the k of each (kc, a multiple of 256; the last
-// piece may be shorter): 1 for no split.
-int64_t split_pieces(int64_t wanted, int64_t k, int64_t& kc) {
+// per 256 values of k, and the k of each (kc, a multiple of `align`, by
+// default 256; the last piece may be shorter): 1 for no split.
+int64_t split_pieces(int64_t wanted, int64_t k, int64_t& kc, int64_t align = 256) {
   int64_t s = forced_splits() > 0 ? forced_splits() : wanted;
   s = std::min(s, ceil_div(k, 256));
   if (s <= 1) {
     return 1;
   }
-  kc = ceil_div(ceil_div(k, s), 256) * 256;
+  kc = ceil_div(ceil_div(k, s), align) * align;
   return ceil_div(k, kc);
 }
 
@@ -938,11 +949,13 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
       std::string kernel = std::string("gemmsg_") + dtype_label(c.scalar_type());
       std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, 0u};
       int64_t kc = 0;
+      // (pieces of k to fill twice gemmsg's slots, in multiples of 32 of
+      // k, gemmsg's block: M121)
       int64_t sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
       int64_t splits = split_pieces(
-          long_k_splits(fill_splits(sg_groups, sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
+          long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
                         long_k_pieces_sg(sg_groups)),
-          k, kc);
+          k, kc, kSgSplitAlign);
       if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, c.scalar_type())) {
         return true;
       }

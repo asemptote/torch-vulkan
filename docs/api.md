@@ -318,6 +318,9 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_GEMV=vector` or `scalar` | kernel | Matrix products with one to eight vectors (decoding steps: `x @ W.t()` for a few rows of `x`, `W @ v`, `addmv`, `_weight_int8pack_mm` with up to 8 rows): `vector` reads the weights in 16-byte loads and keeps float32 sums (`gemv4.slang`), `scalar` uses `gemv.slang` and the GEMM kernels for float weights and `qmm8.slang` for int8 ones. By default `vector`, except for float32 weights on NVIDIA and AMD GPUs. `_weight_int4pack_mm` always reads its 4-bit weights in 16-byte loads. |
 | `TORCH_VK_EIGH_QL=1` | kernel | `eigh`: tridiagonal QL instead of divide and conquer for every size from 4 (Jacobi below). |
 | `TORCH_VK_SVD_JACOBI=1` | kernel | `svd`: one-sided Jacobi instead of bidiagonalisation for every size. |
+| `TORCH_VK_TRSV_COLS=n` | kernel | Triangular solves of matrices larger than 64 x 64 with at most `n` right-hand sides use one dispatch per diagonal block (`trsv.slang`), others block inverses and products (default 64; `0`: always the latter). |
+| `TORCH_VK_RADIX_MIN=n` | kernel | Sorts of rows at least `n` long use the radix sort, shorter ones the bitonic sort (default 65536). |
+| `TORCH_VK_RADIX_TILE=2048` or `4096` | kernel | The radix sort's tile (default 4096 on AMD GPUs, 2048 elsewhere; 4096 needs 32 KiB of shared memory). |
 | `TORCH_VK_SUBGROUP=8`, `16` or `32` | tuning | Subgroup size for the `subgroup` kernels (default 16 for float32, 8 for float64), within the device's range. It applies to the cooperative-matrix kernel too, which needs 32: any other size the device runs turns cooperative matrices off. |
 | `TORCH_VK_COMPUTE_UNITS=n` | tuning | The GPU's SM or compute-unit count, which matrix products choose their tile shape and k split by (default: the driver's count where it reports one, or a table's for Intel's discrete GPUs; `0`, unknown, elsewhere: then products are never split). |
 | `TORCH_VK_SPLIT_K=n` | tuning | Split the k of every matrix product on the `subgroup` or cooperative-matrix kernels into `n` pieces where it can (`1`: never), instead of choosing by the GPU's size; the other kernels never split. The pieces' sums are added in a fixed order, so results are the same from run to run either way. |
@@ -362,4 +365,18 @@ small models and per-token decoding steps. It replays inference only
 (`torch.no_grad()` or `torch.inference_mode()`, or inputs that need no
 gradient); graphs that need gradients, draw random numbers or read values
 back to the host run eagerly. Parameters are used in place; other inputs are
-copied in, and copied back where the graph changes them. A fusing backend is planned for 0.3.0.
+copied in, and copied back where the graph changes them.
+
+`backend="vk"` fuses element-wise ops: in the forward and backward graphs
+AOTAutograd traces, each run of element-wise ops over one shape and float
+dtype (float32, float16, bfloat16) becomes one kernel that reads its inputs
+once and writes its outputs once, such as GPT-2's tanh GELU written as seven
+ops, or a bias, activation and residual add. Tensors of the run's shape,
+scalars, and vectors broadcast along one dimension (a bias, a per-channel
+scale) can be its inputs. The kernel interprets a small program, so a long
+chain costs more than its memory traffic alone, but far less than the ops'
+separate kernels: GPT-2's GELU forward and backward run about three times as
+fast as eagerly. Each op computes its own kernel's formula, in float32
+between the ops of a run (16-bit values are rounded once at the end, as with
+Inductor's fusion on CUDA). Other ops run as they would eagerly; it does not
+replay graphs as `vk_graphs` does. Design and limitations: docs/log/M151.

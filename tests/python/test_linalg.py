@@ -97,6 +97,48 @@ def test_solve_triangular(upper, unit):
     check(x, torch.linalg.solve_triangular(t, b, upper=upper, unitriangular=unit), rtol=1e-10, atol=1e-10)
 
 
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(1, 65, 1), (2, 130, 3), (1, 200, 8), (3, 129, 9), (1, 300, 64), (2, 100, 70)])
+def test_solve_triangular_shapes_and_layouts(dtype, shape):
+    # Right-hand sides up to 64 columns with matrices of more than one 64 x 64
+    # block take shaders/trsv.slang; others block inverses and products
+    # (M131). Row- and column-major matrices (lu_factor's are column-major),
+    # both sides, both triangles, unit diagonals.
+    B, n, k = shape
+    tol = dict(rtol=1e-9, atol=1e-9) if dtype in (torch.float64, torch.complex128) else dict(rtol=2e-4, atol=2e-4)
+    mk = make_complex if dtype.is_complex else make
+    a = mk((B, n, n), dtype, 7) / n + 2 * torch.eye(n, dtype=dtype)
+    b = mk((B, n, k), dtype, 8)
+    for upper, unit, left, colmajor in itertools.product([False, True], [False, True], [True, False], [False, True]):
+        am = a.mT.contiguous().mT if colmajor else a
+        bb = b if left else b.mT
+        with on_gpu():
+            x = torch.linalg.solve_triangular(am.to("vk"), bb.to("vk"), upper=upper, left=left, unitriangular=unit)
+        check(x, torch.linalg.solve_triangular(am, bb, upper=upper, left=left, unitriangular=unit), **tol)
+    lu, piv = torch.linalg.lu_factor(mk((n, n), dtype, 9))
+    rhs = mk((n, k), dtype, 10)
+    for adjoint in (False, True):
+        with on_gpu():
+            x = torch.linalg.lu_solve(lu.to("vk"), piv.to("vk"), rhs.to("vk"), adjoint=adjoint)
+        check(x, torch.linalg.lu_solve(lu, piv, rhs, adjoint=adjoint), rtol=tol["rtol"] * 100, atol=tol["atol"] * 100)
+
+
+@pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}])
+def test_solve_triangular_routes(route):
+    # (developer switch: block inverses and products for every solve; the
+    # solve tests above in a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if any(k in os.environ for k in route):
+        pytest.skip("the switch is set: the tests above take that route already")
+    sel = "test_solve_triangular or test_lu_factor_solve_inv or test_cholesky"
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
+                         env=dict(os.environ, **route), capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 @pytest.mark.parametrize("dtype", NUMERIC + [torch.bool, torch.complex64])
 @pytest.mark.parametrize("diagonal", [0, 2, -3])
 def test_tril_triu(dtype, diagonal):
