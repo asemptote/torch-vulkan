@@ -85,6 +85,6 @@ An AMD integrated GPU (Radeon, Windows), measured the same way:
 | exp | 45 | 67 | 55 | 67 |
 | relu | 53 | 67 | 57 | 68 |
 
-About 70 GB/s is this machine's memory bandwidth (float32 reaches the same
-rates), so the vector kernels take 16-bit element-wise ops to it. At 2^20
+float32 reached 46 to 57 GB/s on the same ops in earlier runs on this
+machine, so the 16-bit ops now run at least as fast as float32 here. At 2^20
 elements, float16 add went from 35 to 58 GB/s and exp from 22 to 40.
