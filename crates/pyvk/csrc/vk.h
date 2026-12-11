@@ -280,8 +280,12 @@ std::pair<uint64_t, uint64_t> next_rng_call();
 
 // Stable sort of each row of `x` (contiguous [rows, n], any real dtype with
 // a storage_label): the int32 indices [rows, n] that order each row
-// ascending (descending: largest first), ties in original order. sorting.cpp.
-at::Tensor sort_rows(const at::Tensor& x, bool descending);
+// ascending (descending: largest first), ties in original order. With
+// `values`, also the sorted values there, where the sort has them anyway
+// (int32, int64, float32 and float64 rows long enough for the radix sort);
+// otherwise *values
+// is left undefined. sorting.cpp.
+at::Tensor sort_rows(const at::Tensor& x, bool descending, at::Tensor* values = nullptr);
 
 // Rows of vals [n, W] summed into [groups, W] by group [n] (int64, each
 // source row's group), `order` [n] the source rows sorted (stably) by
@@ -321,10 +325,10 @@ struct Gemv4 {
   const at::Tensor* scales = nullptr;
   int64_t group = 0;
 };
-// Whether products with one to eight vectors and W of dtype t use it
-// (TORCH_VK_GEMV; by default on every GPU, except for float32 W on NVIDIA
-// and AMD GPUs).
-bool use_gemv4(at::ScalarType t);
+// Whether products with `ncol` (one to eight) vectors and W of dtype t use it
+// (TORCH_VK_GEMV; by default on every GPU, except for one float32 vector on
+// NVIDIA and AMD GPUs).
+bool use_gemv4(at::ScalarType t, int64_t ncol = 1);
 // Whether float16 (bfloat16) matrix products run in that dtype on the
 // device's cooperative matrices (shaders/gemmcm.slang), accumulating in
 // float32. linalg.cpp.

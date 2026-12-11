@@ -39,6 +39,20 @@ def test_mm_transposed_and_strided_operands(dtype):
 
 
 @pytest.mark.parametrize("dtype", FLOATS)
+@pytest.mark.parametrize("m,k,n", [(1, 40, 33), (3, 5, 7), (9, 1000, 129), (65, 17, 130), (200, 300, 150)])
+def test_mm_b_stored_along_k(dtype, m, k, n):
+    # x @ W.t(), W [n, k] row-major: B stored along k, staged k-first by
+    # gemmsg.slang (M121); batched too, and with tails of k, m and n
+    x, w = make((m, k), dtype, 1), make((n, k), dtype, 2)
+    xb, wb = make((3, m, k), dtype, 3), make((3, n, k), dtype, 4)
+    with on_gpu():
+        got = x.to("vk") @ w.to("vk").t()
+        gotb = xb.to("vk") @ wb.to("vk").transpose(1, 2)
+    check(got, x @ w.t(), **mm_tol(dtype, k))
+    check(gotb, xb @ wb.transpose(1, 2), **mm_tol(dtype, k))
+
+
+@pytest.mark.parametrize("dtype", FLOATS)
 def test_bmm_and_broadcast_matmul(dtype):
     a, b = make((6, 33, 20), dtype, 1), make((6, 20, 45), dtype, 2)
     c = make((2, 1, 33, 20), dtype, 3)
@@ -417,6 +431,10 @@ for dt in dtypes:
     worst = max(worst, close((x.to("vk").t() @ x.to("vk")).cpu(), x.t(), x))
     a, b = torch.randn(37, 50000, dtype=dt), torch.randn(50000, 20, dtype=dt)  # (long k, few workgroups: M84, M98)
     worst = max(worst, close((a.to("vk") @ b.to("vk")).cpu(), a, b))
+    vbt = b.t().contiguous().to("vk").t()  # (b stored along k, as a weight gradient's g.t(): M121)
+    worst = max(worst, close((a.to("vk") @ vbt).cpu(), a, b))
+    a, b = torch.randn(300, 3001, dtype=dt), torch.randn(3001, 70, dtype=dt)  # (k pieces in multiples of 32)
+    worst = max(worst, close((a.to("vk") @ b.t().contiguous().to("vk").t()).cpu(), a, b))
 print(worst)
 """
 
