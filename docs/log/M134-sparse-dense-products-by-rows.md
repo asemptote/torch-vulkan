@@ -50,16 +50,28 @@ Intel HD 530:
 
 | n = m | nnz | k | coalesced, before | coalesced, by rows | uncoalesced, before | uncoalesced, by rows | CSR, before | CSR, by rows |
 |--:|--:|--:|--:|--:|--:|--:|--:|--:|
-| 10^4 | 10^5 | 1 | 3.65 | 0.660 | 3.76 | 3.44 | 4.29 | 0.851 |
-| 10^4 | 10^5 | 16 | 8.62 | 0.939 | 8.61 | 4.13 | 9.24 | 1.45 |
-| 10^4 | 10^5 | 128 | 54.0 | 5.10 | 54.7 | 9.57 | 54.6 | 5.68 |
-| 10^5 | 10^6 | 1 | 28.3 | 2.54 | 30.7 | 32.2 | 34.6 | 8.84 |
-| 10^5 | 10^6 | 16 | 84.0 | 7.27 | 88.7 | 36.3 | 90.2 | 13.5 |
-| 10^5 | 10^6 | 128 | 952 | 50.1 | 979 | 97.6 | 958 | 56.4 |
+| 10^4 | 10^5 | 1 | 3.81 | 0.669 | 3.70 | 3.39 | 4.30 | 0.809 |
+| 10^4 | 10^5 | 16 | 8.66 | 0.980 | 8.71 | 4.03 | 9.24 | 1.45 |
+| 10^4 | 10^5 | 128 | 53.9 | 5.12 | 54.7 | 9.36 | 54.6 | 5.67 |
+| 10^5 | 10^6 | 1 | 28.2 | 2.53 | 30.7 | 29.7 | 34.5 | 8.88 |
+| 10^5 | 10^6 | 16 | 84.0 | 7.25 | 88.8 | 33.7 | 90.3 | 13.5 |
+| 10^5 | 10^6 | 128 | 952 | 50.1 | 980 | 95.1 | 958 | 56.4 |
 
-AMD_TABLE
+An integrated AMD Radeon (Windows), the better of two runs of each:
 
-Uncoalesced matrices now spend most of their time in the sort; for k = 1
-that was already so. CSR matrices pay for their conversion to COO
+| n = m | nnz | k | coalesced, before | coalesced, by rows | uncoalesced, before | uncoalesced, by rows | CSR, before | CSR, by rows |
+|--:|--:|--:|--:|--:|--:|--:|--:|--:|
+| 10^4 | 10^5 | 1 | 0.830 | 0.138 | 0.843 | 1.09 | 1.06 | 0.381 |
+| 10^4 | 10^5 | 16 | 2.17 | 0.221 | 2.18 | 0.922 | 2.31 | 0.395 |
+| 10^4 | 10^5 | 128 | 10.3 | 1.18 | 10.7 | 2.53 | 10.6 | 1.65 |
+| 10^5 | 10^6 | 1 | 5.01 | 1.73 | 8.67 | 8.58 | 6.36 | 3.28 |
+| 10^5 | 10^6 | 16 | 18.8 | 2.40 | 20.4 | 9.62 | 20.3 | 4.07 |
+| 10^5 | 10^6 | 128 | 197 | 12.6 | 207 | 20.7 | 190 | 14.3 |
+
+Uncoalesced matrices now spend most of their time in the sort (whose
+sorted rows the kernel's row pointers reuse); for k = 1 that was already
+so, and on the AMD GPU 10^5 uncoalesced entries times one column are
+0.25 ms slower, the row pointers' `searchsorted` and the entries read
+through the sort's permutation. CSR matrices pay for their conversion to COO
 (`repeat_interleave` of the row pointers), which the kernel could skip by
 taking the CSR row pointers directly.

@@ -350,8 +350,9 @@ std::optional<at::Tensor> spmm_by_rows(const at::Tensor& mat1, const at::Tensor&
   bool ordered = !mat1.is_coalesced();
   at::Tensor order;
   if (ordered) {
-    order = sort_rows(rows.reshape({1, nnz}), false).reshape({nnz}).to(at::kInt).contiguous();
-    rows = rows.index_select(0, order);
+    at::Tensor sorted;  // (the sorted rows, where the sort has them anyway)
+    order = sort_rows(rows.reshape({1, nnz}), false, &sorted).reshape({nnz}).to(at::kInt).contiguous();
+    rows = sorted.defined() ? sorted.reshape({nnz}).contiguous() : rows.index_select(0, order);
   }
   at::Tensor rowptr = at::searchsorted(rows, at::arange(n + 1, rows.options()), /*out_int32=*/true).contiguous();
   at::Tensor out = at::empty({n, k}, dense.options());
