@@ -2,7 +2,7 @@
 (python/torch_vulkan/_fusion.py, shaders/fused.slang; docs/log/M151), with
 a reduction of their last value over the innermost dims when one follows
 (shaders/fused_reduce.slang; docs/log/M152), and with the ops that use the
-reduced value after it (shaders/fused_norm.slang; docs/log/M153)."""
+reduced value after it (shaders/fused_norm.slang; docs/log/M153, M154)."""
 
 import math
 import pathlib
@@ -261,6 +261,7 @@ def test_rms_norm_forward_and_backward(reductions, norms, dtype):
     y.backward(g)
     assert reductions[0] == 1 and reductions[1] >= 1  # (the mean of squares; the backward's row sums)
     assert norms[0] == 1  # (the forward: one kernel, saving rsqrt's rows for the backward)
+    assert norms[1] == 2  # (the backward: one more, for the products the weight's gradient sums)
     x32, w32 = x.float().requires_grad_(True), w.float().requires_grad_(True)
     y32 = rms_norm(x32, w32)
     y32.backward(g.float())
@@ -347,3 +348,18 @@ def test_layer_norm_as_ops():
     w = torch.randn(128, device="vk")
     b = torch.randn(128, device="vk")
     torch.testing.assert_close(torch.compile(f, backend="vk")(x, w, b), f(x, w, b), atol=1e-5, rtol=1e-5)
+
+
+def test_mean_backward_reads_the_rows(made):
+    # (mean's backward expands the gradient's rows and divides: the expand is
+    # read as the rows, broadcast, and the division joins the run after it)
+    def f(x):
+        return torch.tanh(x).mean(-1, keepdim=True)
+
+    x = torch.randn(64, 300, device="vk")
+    g = torch.randn(64, 1, device="vk")
+    xc, xe = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    torch.compile(f, backend="vk")(xc).backward(g)
+    f(xe).backward(g)
+    torch.testing.assert_close(xc.grad, xe.grad)
+    assert made == [1, 1]

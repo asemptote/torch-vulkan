@@ -149,28 +149,31 @@ std::vector<at::Tensor> fused_reduce(at::TensorList inputs, at::IntArrayRef prog
 }
 
 // outputs = the program run over rows of `len` innermost elements in two
-// passes (shaders/fused_norm.slang): ops before `second` on each element,
-// register `reg` reduced over the row (kind 0 sum, 1 mean, 2 maximum) into
-// register `result`, ops `second` to `third` once (on the result alone),
-// then the ops from `third` on each element. Outputs whose word has 512 are
-// rows' values, of `row_sizes`.
+// passes (shaders/fused_norm.slang): ops `tail_end` to `first_end` on each
+// element, register `reg` reduced over the row (kind 0 sum, 1 mean, 2
+// maximum) into register `result`, the constants' ops to `tail_end` once (on
+// the row's values), then the ops from `second` on each element. Outputs
+// whose word has 512 are rows' values, of `row_sizes`.
 std::vector<at::Tensor> fused_norm(at::TensorList inputs, at::IntArrayRef program, at::IntArrayRef sizes,
                                    int64_t nout, at::ScalarType dtype, int64_t reg, int64_t kind, int64_t result,
-                                   int64_t second, int64_t third, at::IntArrayRef row_sizes, int64_t len) {
+                                   int64_t tail_end, int64_t first_end, int64_t second, at::IntArrayRef row_sizes,
+                                   int64_t len) {
   int64_t n = c10::multiply_integers(sizes);
   TORCH_CHECK(len >= 1 && n % len == 0 && c10::multiply_integers(row_sizes) == n / len, "fused_norm: rows of ", len,
               " do not divide ", sizes, " into ", row_sizes);
   TORCH_CHECK(reg >= 0 && reg < kRegs && result >= 0 && result < kRegs && kind >= 0 && kind <= 2 &&
-                  static_cast<int64_t>(program.size()) >= kOpWords && second >= program[31] && second <= third && third <= program[1],
-              "fused_norm: register ", reg, ", result ", result, ", kind ", kind, ", ops split at ", second, ", ",
-              third);
+                  static_cast<int64_t>(program.size()) >= kOpWords && tail_end >= program[31] && tail_end <= first_end && first_end <= program[1] &&
+                  second >= tail_end && second <= program[1] && program[1] < 64,
+              "fused_norm: register ", reg, ", result ", result, ", kind ", kind, ", ops split at ", tail_end, ", ",
+              first_end, ", ", second);
   return run_fused("fused_norm", "fused_norm_", inputs, program, sizes, nout, dtype, row_sizes, false,
                    [&](const std::string& kernel, FusedParams& p) {
                      uint32_t groups = static_cast<uint32_t>(std::clamp<int64_t>(n / len, 1, kMaxGroups));
                      p.stride = groups;
                      p.len = static_cast<uint32_t>(len);
                      p.red_spec =
-                         static_cast<uint32_t>(reg | (kind << 5) | (result << 7) | (second << 12) | (third << 18));
+                         static_cast<uint32_t>(reg | (kind << 5) | (result << 7) | (tail_end << 12) |
+                                               (first_end << 18) | (second << 24));
                      dispatch(kernel, {}, p, groups);
                    });
 }
@@ -183,7 +186,7 @@ TORCH_LIBRARY_FRAGMENT(torch_vulkan, m) {
   m.def("fused_reduce(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int reg, int kind, "
         "int[] reduced_sizes, int len) -> Tensor[]");
   m.def("fused_norm(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int reg, int kind, "
-        "int result, int second, int third, int[] row_sizes, int len) -> Tensor[]");
+        "int result, int tail_end, int first_end, int second, int[] row_sizes, int len) -> Tensor[]");
 }
 
 TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, lib) {

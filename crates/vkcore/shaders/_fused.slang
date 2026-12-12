@@ -24,7 +24,8 @@
 //                              tensor broadcast along the other dims: a
 //                              bias, a per-channel scale, a row's mean);
 //                              | 256: not read in the first phase, | 512:
-//                              not in the second (fused_norm.slang's two
+//                              not in the second, | 2048: not by the ops
+//                              on a row's values (fused_norm.slang's two
 //                              passes over a row; the others have one)
 //   15 INNER0..7, 23 LEN0..7   (mode 2)
 //   31 NCONST                  ops 0..NCONST-1 are constants (KIND 4), set
@@ -238,12 +239,12 @@ void fused_setup(uint lid, inout float r[REGS])
 // Runs ops first..last-1 of the program on element i, in phase 0 or 1:
 // loads the inputs the phase reads, runs the ops, stores the phase's
 // outputs (phase 1 also its rows' values, at the row's first element); the
-// registers keep the values. Phase 3 runs the ops alone (fused_norm.slang's
-// ops on a row's reduced value).
+// registers keep the values. Phase 3 (fused_norm.slang's ops on a row's
+// values, once per row) loads the inputs it reads and stores nothing.
 [ForceInline]
 void fused_element(uint i, uint phase, uint first, uint last, inout float r[REGS])
 {
-    uint nin = phase == 3 ? 0 : prog[0], nout = phase == 3 ? 0 : prog[2];
+    uint nin = prog[0], nout = phase == 3 ? 0 : prog[2];
     for (uint k = 0; k < nin; ++k)
     {
         uint mode = prog[7 + k], inner = prog[15 + k], len = prog[23 + k];
