@@ -464,7 +464,8 @@ at::Tensor& clamp_max_tensor_out(const at::Tensor& self, const at::Tensor& max, 
 // out (bool) = predicate `code` (a COMPARE_* code) of self.
 bool predicate_gpu(uint32_t code, const at::Tensor& self, const at::Tensor& out) {
   resize_elementwise_output(out, self.sizes(), &self);
-  const char* label = dtype_label(self.scalar_type());
+  at::ScalarType t = self.scalar_type();
+  const char* label = is_half(t) ? storage_label(t) : dtype_label(t);  // (16-bit: compare_f16/bf16, M124)
   if (!is_vk(self) || !is_vk(out) || label == nullptr) {
     return false;
   }
@@ -474,17 +475,26 @@ bool predicate_gpu(uint32_t code, const at::Tensor& self, const at::Tensor& out)
   return true;
 }
 
-at::Tensor isnan(const at::Tensor& self) {
+// isnan, and isinf and isfinite (in PyTorch compositions of comparisons and
+// abs, 2 and 4 launches): one launch of the predicate (M124).
+template <uint32_t Code>
+at::Tensor predicate(const at::Tensor& self) {
   at::ScalarType t = self.scalar_type();
   if (is_vk(self) && at::isFloat8Type(t)) {
-    return vk::isnan(self.to(at::kFloat));  // (float8: through float32, exact)
+    return predicate<Code>(self.to(at::kFloat));  // (float8: through float32, exact)
   }
   // (empty, so the output takes self's dim order when resized)
   at::Tensor out = at::empty({0}, self.options().dtype(at::kBool));
-  if (!predicate_gpu(op::COMPARE_ISNAN, self, out)) {
-    return on_cpu("aten::isnan", "", self)[0].toTensor();
+  if (!predicate_gpu(Code, self, out)) {
+    const char* name = Code == op::COMPARE_ISNAN ? "aten::isnan" : Code == op::COMPARE_ISINF ? "aten::isinf"
+                                                                                           : "aten::isfinite";
+    return on_cpu(name, "", self)[0].toTensor();
   }
   return out;
+}
+
+at::Tensor isnan(const at::Tensor& self) {
+  return predicate<op::COMPARE_ISNAN>(self);
 }
 
 template <uint32_t Code>
@@ -978,6 +988,8 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
   m.impl("clamp_min.Tensor_out", &clamp_min_tensor_out);
   m.impl("clamp_max.Tensor_out", &clamp_max_tensor_out);
   m.impl("isnan", &vk::isnan);
+  m.impl("isinf", &predicate<op::COMPARE_ISINF>);
+  m.impl("isfinite", &predicate<op::COMPARE_ISFINITE>);
   m.impl("isposinf.out", &predicate_out<op::COMPARE_ISPOSINF>);
   m.impl("isneginf.out", &predicate_out<op::COMPARE_ISNEGINF>);
   m.impl("signbit.out", &predicate_out<op::COMPARE_SIGNBIT>);
