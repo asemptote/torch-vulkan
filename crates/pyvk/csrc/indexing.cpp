@@ -1313,12 +1313,12 @@ at::Tensor histc(const at::Tensor& self, int64_t bins, const at::Scalar& min, co
 
 // ---------------------------------------------------------------- nonzero, masked_select, masked_scatter_
 
-struct NonzeroParams {
-  uint64_t mask, csum, out;
-  uint32_t n, ndim, stride, pad;
+struct CompactParams {
+  uint64_t mask, counts, out;
+  uint32_t n, ndim, tiles, groups;
   uint32_t size[8];
 };
-static_assert(sizeof(NonzeroParams) == 72, "must match shaders/nonzero.slang");
+static_assert(sizeof(CompactParams) == 72, "must match shaders/compact.slang");
 
 at::Tensor& nonzero_out(const at::Tensor& self, at::Tensor& out) {
   TORCH_CHECK(self.device() == out.device(), "Expected all tensors to be on the same device, but found at least two "
@@ -1345,32 +1345,38 @@ at::Tensor& nonzero_out(const at::Tensor& self, at::Tensor& out) {
   int64_t ndim = self.dim();
   // (a cast to bool is x != 0, for every dtype: uint8 masks too)
   at::Tensor mask = self.to(at::kBool).contiguous().reshape({-1});
-  int64_t count = 0;
-  at::Tensor csum;
-  if (mask.numel() > 0) {
-    csum = at::cumsum(mask, 0, at::kLong);
-    count = csum[-1].item<int64_t>();
+  TORCH_CHECK(mask.numel() < kKernelOffsets, "torch_vulkan: nonzero of more than 2^31 elements");
+  if (mask.numel() == 0) {
+    at::native::resize_output(out, {0, ndim});
+    return out;
   }
+  // Each tile's count, their prefix and total, then each tile writes its
+  // elements' coordinates in order (shaders/compact.slang, M136).
+  constexpr int64_t kTile = 4096;  // TILE in shaders/compact.slang
+  int64_t tiles = (mask.numel() + kTile - 1) / kTile;
+  at::Tensor counts = at::empty({tiles + 1}, mask.options().dtype(at::kInt));
+  CompactParams p{};
+  p.mask = gpu_address(mask);
+  p.counts = gpu_address(counts);
+  p.n = static_cast<uint32_t>(mask.numel());
+  p.ndim = static_cast<uint32_t>(ndim);
+  p.tiles = static_cast<uint32_t>(tiles);
+  p.groups = static_cast<uint32_t>(std::min<int64_t>(tiles, 65535));
+  for (int64_t d = 0; d < ndim; ++d) {
+    p.size[d] = static_cast<uint32_t>(self.size(d));
+  }
+  dispatch("compact", {0u}, p, p.groups);
+  dispatch("compact", {1u}, p, 1u);
+  int64_t count = static_cast<uint32_t>(counts[tiles].item<int32_t>());
   at::native::resize_output(out, {count, ndim});
   if (count == 0 || ndim == 0) {
     return out;
   }
+  TORCH_CHECK(count * ndim < kKernelOffsets, "torch_vulkan: nonzero of 2^31 coordinates or more");
   // The kernel writes rows contiguously; use a temporary if out is strided.
   at::Tensor target = out.is_contiguous() ? out : at::empty({count, ndim}, out.options());
-  NonzeroParams p{};
-  p.mask = gpu_address(mask);
-  p.csum = gpu_address(csum);
   p.out = gpu_address_out(target);
-  TORCH_CHECK(mask.numel() < kKernelOffsets && count * ndim < kKernelOffsets,
-              "torch_vulkan: nonzero of more than 2^31 elements, or coordinates");
-  p.n = static_cast<uint32_t>(mask.numel());
-  p.ndim = static_cast<uint32_t>(ndim);
-  for (int64_t d = 0; d < ndim; ++d) {
-    p.size[d] = static_cast<uint32_t>(self.size(d));
-  }
-  uint32_t groups = 0;
-  check(vkt_grid_1d(p.n, &groups, &p.stride));
-  dispatch("nonzero", {}, p, groups);
+  dispatch("compact", {2u}, p, p.groups);
   if (!target.is_same(out)) {
     out.copy_(target);
   }
