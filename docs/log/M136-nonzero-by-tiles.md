@@ -37,7 +37,9 @@ the same: coordinates in element order.
 | 2^22 | 5.21 | 0.576 |
 | 2^24 | 20.8 | 1.68 |
 
-HD_530
+On the HD 530 only the new route was timed: 0.702, 1.20, 3.76 and 13.0 ms
+for the same sizes, where the old route's first step alone, an int64
+`cumsum` of an int32 vector that size, takes 0.597, 2.54, 10.3 and 40.5 ms.
 
 The other int64 scans (`cumsum` of masks for `unique`'s inverse and
 `_coalesce`'s groups, and `cumsum` itself) still take the three phases.
