@@ -43,6 +43,10 @@ UNARY, BINARY, COMPARE, WHERE, CONST = 0, 1, 2, 3, 4
 MAX_INPUTS, MAX_OUTPUTS, MAX_OPS, REGS = 8, 4, 32, 16
 _FLOATS = (torch.float32, torch.float16, torch.bfloat16)
 _ALIASES = (torch.ops.aten.detach.default, torch.ops.aten.alias.default)
+# (reductions over the innermost dims a run can end with:
+# shaders/fused_reduce.slang's kinds)
+_REDUCTIONS = {torch.ops.aten.sum.dim_IntList: 0, torch.ops.aten.mean.dim: 1, torch.ops.aten.amax.default: 2}
+MIN_ROWS = 32  # (fewer rows than this: the reduction stays its own kernel)
 
 aten = torch.ops.aten
 
@@ -213,22 +217,19 @@ def _input_mode(t, shape):
     if tuple(t.shape) == tuple(shape):
         return (0, 1, 1) if _contiguous(t) else None
     ts = (1,) * (len(shape) - t.dim()) + tuple(t.shape)
-    if len(ts) != len(shape):
+    if len(ts) != len(shape) or not _contiguous(t):
         return None
+    # (its other dims are 1s around one block of adjacent dims of the
+    # kernel's sizes: a bias, a per-channel scale, a row's mean)
     dims = [d for d in range(len(shape)) if ts[d] != 1]
-    if len(dims) != 1:
+    if not dims or dims != list(range(dims[0], dims[-1] + 1)):
         return None
-    d = dims[0]
-    if ts[d] != shape[d]:
-        return None
-    # (its elements along d must be adjacent in memory)
-    stride = t.stride()[t.dim() - (len(shape) - d)]
-    if stride != 1:
+    if any(ts[d] != shape[d] for d in dims):
         return None
     inner = 1
-    for s in shape[d + 1:]:
-        inner *= s
-    return (2, inner, shape[d])
+    for size in shape[dims[-1] + 1:]:
+        inner *= size
+    return (2, inner, t.numel())
 
 
 class _Op:
@@ -276,6 +277,7 @@ class _Run:
         self.shape, self.dtype, self.device = shape, dtype, device
         self.ops = []
         self.after = []  # (aliases of its values between its ops: moved after it)
+        self.reduce = None  # (a reduction ending it: (node, kind, rows' length))
 
     def key(self):
         return self.shape, self.dtype, self.device
@@ -379,6 +381,12 @@ def fuse(gm):
             else:
                 current.ops[0].node.prepend(node)
                 continue
+        if current is not None and node.op == "call_function" and node.target in _REDUCTIONS:
+            spec = _reduction(node, current)
+            if spec is not None:
+                current.reduce = spec
+                current = None
+                continue
         op = _classify(node)
         dtype = None if op is None else _float_dtype(op)
         if dtype is None:
@@ -400,10 +408,42 @@ def fuse(gm):
     return made
 
 
+def _reduction(node, run):
+    """(node, kind, len) if reduction `node` can end `run`: it reduces a
+    value of the run over its innermost dims, in its dtype; else None."""
+    x = node.args[0]
+    if not any(x is op.node for op in run.ops):
+        return None
+    dims = node.args[1] if len(node.args) > 1 else node.kwargs.get("dim")
+    if node.kwargs.get("dtype") is not None or len(node.args) > 3:
+        return None
+    v, out = _val(x), _val(node)
+    if not isinstance(out, torch.Tensor) or out.dtype != run.dtype or tuple(v.shape) != run.shape:
+        return None
+    nd = len(run.shape)
+    if not dims or nd == 0:
+        return None
+    dims = sorted({d % nd for d in dims})
+    if dims != list(range(nd - len(dims), nd)):
+        return None
+    length = 1
+    for d in dims:
+        length *= run.shape[d]
+    if length == 0 or v.numel() // length < MIN_ROWS:
+        return None
+    return node, _REDUCTIONS[node.target], length
+
+
 def _replace(gm, run, renamed):
-    # (split in halves until each piece fits the kernel's limits)
-    pieces = [run.ops]
     made = 0
+    if run.reduce is not None:
+        if _emit(gm, run, run.ops, renamed, run.reduce):
+            made, pieces = 1, []
+        else:
+            pieces = [run.ops]  # (the reduction stays its own kernel)
+    else:
+        pieces = [run.ops]
+    # (split in halves until each piece fits the kernel's limits)
     while pieces:
         ops = pieces.pop(0)
         if len(ops) < 2:
@@ -418,28 +458,32 @@ def _replace(gm, run, renamed):
     return made
 
 
-def _emit(gm, run, ops, renamed):
+def _emit(gm, run, ops, renamed, reduce=None):
     def resolve(x):
         return renamed.get(x, x) if isinstance(x, torch.fx.Node) else x
 
     inside = {op.node for op in ops}
+    red_node, kind, length = reduce if reduce is not None else (None, 0, 0)
+    users_inside = inside | ({red_node} if reduce is not None else set())
     inputs = []
     for op in ops:
         for x in op.operands:
             x = resolve(x)
             if isinstance(x, torch.fx.Node) and x not in inside and x not in inputs:
                 inputs.append(x)
-    outputs = [op.node for op in ops if any(u not in inside for u in op.node.users)]
+    outputs = [op.node for op in ops if any(u not in users_inside for u in op.node.users)]
     # (bool results stay inside; inputs and outputs have the run's dtype)
-    if not inputs or not outputs or len(inputs) > MAX_INPUTS or len(outputs) > MAX_OUTPUTS:
+    if not inputs or not (outputs or reduce) or len(inputs) > MAX_INPUTS or len(outputs) > MAX_OUTPUTS:
         return False
     if any(_val(x).dtype != run.dtype for x in inputs + outputs):
         return False
-    program = _program(ops, inputs, outputs, resolve)
+    reduced = red_node.args[0] if reduce is not None else None
+    program = _program(ops, inputs, outputs + ([reduced] if reduce is not None else []), resolve)
     if program is None:
         return False
     op_words, out_regs, nconst = program
-    # (shaders/fused.slang's specialization constants)
+    red_reg = out_regs.pop() if reduce is not None else 0
+    # (shaders/_fused.slang's program words)
     modes = [_input_mode(_val(x), run.shape) for x in inputs]
     pad = [0] * (MAX_INPUTS - len(inputs))
     words = [len(inputs), len(op_words), len(outputs)] + out_regs + [0] * (MAX_OUTPUTS - len(out_regs))
@@ -448,17 +492,25 @@ def _emit(gm, run, ops, renamed):
     for w in op_words:
         words += w
     graph = gm.graph
-    with graph.inserting_after(ops[-1].node):
-        call = graph.call_function(torch.ops.torch_vulkan.fused_elementwise.default,
-                                   (inputs, words, list(run.shape), len(outputs), run.dtype))
+    if reduce is None:
+        with graph.inserting_after(ops[-1].node):
+            call = graph.call_function(torch.ops.torch_vulkan.fused_elementwise.default,
+                                       (inputs, words, list(run.shape), len(outputs), run.dtype))
+    else:
+        with graph.inserting_after(red_node):
+            call = graph.call_function(torch.ops.torch_vulkan.fused_reduce.default,
+                                       (inputs, words, list(run.shape), len(outputs), run.dtype, red_reg, kind,
+                                        list(_val(red_node).shape), length))
     after = call
-    for k, o in enumerate(outputs):
+    for k, o in enumerate(outputs + ([red_node] if reduce is not None else [])):
         with graph.inserting_after(after):
             g = graph.call_function(operator.getitem, (call, k))
         g.meta["val"] = _val(o)
-        o.replace_all_uses_with(g, delete_user_cb=lambda u: u not in inside)
+        o.replace_all_uses_with(g, delete_user_cb=lambda u: u not in users_inside)
         renamed[o] = g
         after = g
+    if reduce is not None:
+        graph.erase_node(red_node)
     for op in reversed(ops):
         graph.erase_node(op.node)
     return True
@@ -483,3 +535,9 @@ def vk(gm, example_inputs):
 @torch.library.register_fake("torch_vulkan::fused_elementwise")
 def _fused_elementwise_fake(inputs, program, sizes, nout, dtype):
     return [inputs[0].new_empty(sizes, dtype=dtype) for _ in range(nout)]
+
+
+@torch.library.register_fake("torch_vulkan::fused_reduce")
+def _fused_reduce_fake(inputs, program, sizes, nout, dtype, reg, kind, reduced_sizes, length):
+    return [inputs[0].new_empty(sizes, dtype=dtype) for _ in range(nout)] + [inputs[0].new_empty(reduced_sizes,
+                                                                                                 dtype=dtype)]

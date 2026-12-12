@@ -49,11 +49,12 @@ def test_lu_family(dtype, shape):
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
 @pytest.mark.parametrize("case", ["random", "ties", "zero column", "zeros", "no pivoting"])
-@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200)])
+@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200), (4, 256, 256), (6, 100, 48)])
 def test_lu_panel_pivots(dtype, case, shape):
     # the panel over many workgroups (shaders/getrf.slang; 32 rows each, rows
-    # kept in place and swapped after the panel): LAPACK's pivots (the lowest
-    # position on ties), info and factors
+    # kept in place and swapped after the panel), and short panels on one
+    # workgroup (PANEL: up to 128 rows, 256 for 4 or more matrices; M133):
+    # LAPACK's pivots (the lowest position on ties), info and factors
     a = make_complex(shape, dtype, 5) if dtype.is_complex else make(shape, dtype, 5)
     if case == "ties":
         a = torch.randint(-2, 3, shape).to(dtype)
@@ -376,4 +377,19 @@ def test_forced_routes(switch, sel):
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           f"({sel}) and not test_forced_routes"],
                          env=dict(os.environ, **{switch: "1"}), capture_output=True, text=True, timeout=1200)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+def test_lu_panel_routes():
+    # (developer switch: a dispatch per column for every panel; the LU tests
+    # above in a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if "TORCH_VK_LU_PANEL_ROWS" in os.environ:
+        pytest.skip("the switch is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_lu_panel_pivots or test_rectangular_lu"],
+                         env=dict(os.environ, TORCH_VK_LU_PANEL_ROWS="0"), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
