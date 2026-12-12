@@ -74,5 +74,15 @@ so, and on the AMD GPU 10^5 uncoalesced entries times one column are
 0.25 ms slower, the row pointers' `searchsorted` and the entries read
 through the sort's permutation. The CSR columns above went
 through COO (`repeat_interleave` of the row pointers, then a `searchsorted`
-back); CSR @ dense now gives the kernel its row pointers as they are
-(CSR_NUMBERS).
+back); CSR @ dense now gives the kernel its row pointers as they are. CSR, ms,
+`TORCH_VK_SPMM=0` against the default with the row pointers (the AMD GPU
+busier than for the tables above: the better of two runs of each):
+
+| n = m | nnz | k | HD 530, before | HD 530, by rows | AMD, before | AMD, by rows |
+|--:|--:|--:|--:|--:|--:|--:|
+| 10^4 | 10^5 | 1 | 4.28 | 0.200 | 1.35 | 0.088 |
+| 10^4 | 10^5 | 16 | 9.22 | 0.668 | 3.04 | 0.129 |
+| 10^4 | 10^5 | 128 | 54.6 | 3.94 | 11.5 | 0.999 |
+| 10^5 | 10^6 | 1 | 34.6 | 1.79 | 7.20 | 1.82 |
+| 10^5 | 10^6 | 16 | 90.3 | 5.25 | 23.3 | 2.24 |
+| 10^5 | 10^6 | 128 | 958 | 40.3 | 206 | 10.8 |
