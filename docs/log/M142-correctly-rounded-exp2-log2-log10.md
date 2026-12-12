@@ -40,3 +40,30 @@ AMD integrated GPU (RADV):
 
 `tests/python/test_cr32.py` runs a sample, the special values (negative
 inputs of the logs give NaN) and the edges for all five functions.
+
+## Speed, and a cheaper log
+
+On log's fast path, e ln 2 was a triple-float sum (two of Dekker's products
+and two triple-float additions) only to be cut to a double-float. It is now
+ln 2 in two 16-bit parts (exact products for |e| < 2^8) and a rounded third,
+added by one two-sum; the triple stays for the slow path. The exhaustive
+check of log, log2 and log10 was rerun after the change (0 wrong).
+
+On 2^24 float32 elements (AMD integrated GPU, RADV, ms, best of 8 rounds of
+10, the three builds alternated in one run):
+
+| op | before (Cephes, GPU exp2/log2) | correctly rounded (M141) | with the cheaper log |
+|---|--:|--:|--:|
+| x * 2 (memory only) | 2.11 | 2.09 | 2.13 |
+| exp | 2.10 | 2.58 | 2.60 |
+| log | 2.13 | 4.82 | 3.87 |
+| exp2 | 2.09 | 2.59 | 2.54 |
+| log2 | 2.14 | 5.04 | 4.16 |
+| log10 | 2.14 | 5.07 | 4.19 |
+| sigmoid | 2.43 | 3.55 | 3.58 |
+| silu | 2.51 | 3.86 | 3.82 |
+
+The previous functions stay in `_fmath.slang` (`m_exp`, `m_log`, `m_exp2`,
+`m_log2`, `m_log10`, used inside other functions); the unary ops reach the
+correctly rounded ones through `m_exp_cr` and the like, so going back is a
+change to those one-line definitions.
