@@ -468,3 +468,35 @@ def test_activation_backward_kernels(dtype, op):
         assert torch.equal(got.cpu().view(torch.int16 if dtype != torch.float32 else torch.int32),
                            want.view(torch.int16 if dtype != torch.float32 else torch.int32))
         assert launches == 1
+
+
+@pytest.mark.parametrize("layout", ["channels_last", "channels_last_3d", "permuted", "mixed", "broadcast"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
+def test_dims_in_memory_order(layout, dtype):
+    # The launchers take dims in the output's memory order (M114): operands
+    # laid out as the output merge into one dim whatever PyTorch's dim order
+    # (channels last: one launch over one dim, not three strided ones), and
+    # mixed layouts and broadcasts keep each operand's own strides. Values
+    # as on the CPU, and the output's layout too where the operands agree.
+    shape = (3, 8, 5, 7, 2) if layout == "channels_last_3d" else (3, 8, 5, 7)
+    x, y = make(shape, torch.float32, 1).to(dtype), make(shape, torch.float32, 2).to(dtype)
+    def lay(t, which):
+        if layout == "channels_last" or (layout == "mixed" and which == 0):
+            return t.to(memory_format=torch.channels_last)
+        if layout == "channels_last_3d":
+            return t.to(memory_format=torch.channels_last_3d)
+        if layout == "permuted":
+            return t.permute(2, 0, 3, 1).contiguous().permute(1, 3, 0, 2)
+        if layout == "broadcast" and which == 1:
+            return t[:, :, :1, :]
+        return t
+    xc, yc = lay(x, 0), lay(y, 1)
+    xv, yv = lay(x.to("vk"), 0), lay(y.to("vk"), 1)
+    with on_gpu():
+        for f in (torch.add, torch.mul, lambda a, b: torch.ops.aten.threshold_backward(a, b, 0.0),
+                  lambda a, b: torch.relu(a), lambda a, b: a.clone().add_(b)):
+            want, got = f(xc, yc), f(xv, yv)
+            # (mixed: the output's layout is the allocators' choice, not the
+            # launchers'; vk's differs from the CPU's there)
+            assert layout == "mixed" or got.stride() == want.stride(), (got.stride(), want.stride())
+            torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
