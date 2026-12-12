@@ -1035,11 +1035,20 @@ bool compare_gpu(uint32_t code, const at::Tensor& self, const at::Tensor* other,
     at::Tensor b = lift(*other);
     return compare_gpu(code, a, &b, nullptr, out);
   }
-  at::ScalarType dtype = widened(rt);
-  const char* label = dtype_label(dtype);
+  // (float16/bfloat16: compare_f16/bf16 reads the 16-bit values, with a
+  // scalar rounded to the dtype first, as the CPU converts it: M124)
+  const char* label16 = is_half(rt) ? storage_label(rt) : nullptr;
+  if (label16 != nullptr && scalar && !scalar->isComplex()) {
+    double v = scalar->toDouble();
+    scalar = rt == at::kHalf ? static_cast<double>(static_cast<c10::Half>(v))
+                             : static_cast<double>(static_cast<c10::BFloat16>(v));
+  }
+  at::ScalarType dtype = label16 != nullptr ? rt : widened(rt);
+  const char* label = label16 != nullptr ? label16 : dtype_label(dtype);
   bool complex = at::isComplexType(dtype);
   bool complex_ok = complex && (code == op::COMPARE_EQ || code == op::COMPARE_NE);
-  if (label == nullptr || !(kind_allows(Kind::Numeric, dtype) || dtype == at::kBool || complex_ok)) {
+  if (label == nullptr ||
+      !(label16 != nullptr || kind_allows(Kind::Numeric, dtype) || dtype == at::kBool || complex_ok)) {
     return false;
   }
   at::Tensor a = to_dtype(self, dtype);
