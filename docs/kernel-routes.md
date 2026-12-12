@@ -139,6 +139,14 @@ PyTorch's `SDPBackend` values:
 | Radix | `sort_keys`, `radix` (8-bit digits; tiles of 2048 entries, 4096 on AMD) | rows of at least 65536 | `TORCH_VK_RADIX_MIN=n`, `TORCH_VK_RADIX_TILE=2048` / `4096` | L40S, an integrated AMD Radeon, HD 530 (M130) |
 | Bitonic | `sort_keys`, `sort` | shorter rows | `TORCH_VK_RADIX_MIN` larger than the rows | — |
 
+`topk`, `kthvalue`, `median` and `nanmedian` take their entries without
+sorting whole rows where that is faster:
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| Radix select | `sort_keys`, `select` (the k-th entry's key and index an 8-bit digit at a time; `topk` then sorts its k entries) | rows of at least 4096 and 2^14 entries in all, at most 65535 rows; `topk` of at most a quarter of the row | `TORCH_VK_SELECT_MIN=n` (`1`: every length) | an integrated AMD Radeon, HD 530 (M135) |
+| Sort | `sort_rows` as above | otherwise | `TORCH_VK_SELECT_MIN` larger than the rows | — |
+
 ## Other ops
 
 These choose by shape or layout only, with no switch; the project's tests
@@ -166,7 +174,7 @@ cover each route by shape.
 `TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_EIGH_QL`,
 `TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
-(`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`). A forced route still
+(`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
 cooperative matrices), and the tests skip elsewhere. The routes chosen by
 shape alone are covered by the shapes in the tests: the gemv grid limit,

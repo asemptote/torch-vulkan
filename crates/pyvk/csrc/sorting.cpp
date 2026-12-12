@@ -36,6 +36,15 @@ struct SortKeysParams {
 };
 static_assert(sizeof(SortKeysParams) == 56, "must match shaders/sort_keys.slang");
 
+struct SelectParams {
+  uint64_t keys, hist, state, out;
+  uint32_t kmask[2];
+  uint32_t imask, shift;
+  uint32_t krest[2];
+  uint32_t irest, n, tiles, groups, k, flags;
+};
+static_assert(sizeof(SelectParams) == 80, "must match shaders/select.slang");
+
 struct SortParams {
   uint64_t keys, idx;
   uint32_t total, P, j, k, stride, pad;
@@ -186,6 +195,106 @@ at::Tensor radix_sort_rows(const at::Tensor& x, bool descending, at::Tensor* val
   return out;
 }
 
+// Rows at least this long (and 2^14 entries in all) take topk, kthvalue and
+// median by radix select (select_rows, M135); shorter ones sort the whole
+// row, which is faster for them. TORCH_VK_SELECT_MIN=n sets the length
+// (larger than any row: never; 1: always, whatever the total).
+bool use_select(int64_t rows, int64_t n) {
+  static const int64_t min_n = [] {
+    const char* env = std::getenv("TORCH_VK_SELECT_MIN");
+    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(4096);
+  }();
+  static const bool forced = min_n <= 1;
+  return n >= min_n && (forced || rows * n >= (int64_t(1) << 14)) && rows <= 65535 && rows * n < (int64_t(1) << 31);
+}
+
+// Radix select (shaders/select.slang) in each row of x (contiguous [rows,
+// n], rows <= 65535) of the stable sort (descending: largest first):
+// with `kth` (int64 [rows], each in 1..n), the index (int32 [rows]) of each
+// row's kth[row]-th entry; else the indices (int32 [rows, k], each row's in
+// increasing order) of the first k entries, 0 < k <= n.
+at::Tensor select_rows(const at::Tensor& x, int64_t k, bool descending, const at::Tensor& kth = at::Tensor()) {
+  int64_t rows = x.size(0), n = x.size(1), total = rows * n;
+  TORCH_CHECK(total < (int64_t(1) << 31) && rows <= 65535 && (kth.defined() || (k > 0 && k <= n)),
+              "torch_vulkan: select_rows bounds");
+  at::TensorOptions opts = x.options();
+  bool wide = x.itemsize() == 8;
+  at::Tensor keys = at::empty({total}, opts.dtype(wide ? at::kLong : at::kInt));
+  at::Tensor positions = at::empty({total}, opts.dtype(at::kInt));  // (sort_keys writes them; unused)
+  SortKeysParams kp{};
+  kp.x = gpu_address(x);
+  kp.keys = gpu_address(keys);
+  kp.idx = gpu_address(positions);
+  kp.n = static_cast<uint32_t>(total);
+  kp.P = static_cast<uint32_t>(total);
+  kp.total = static_cast<uint32_t>(total);
+  kp.rows = 1;
+  uint32_t kgroups = 0;
+  check(vkt_grid_1d(kp.total, &kgroups, &kp.stride));
+  dispatch(std::string("sort_keys_") + storage_label(x.scalar_type()), {descending ? 1u : 0u}, kp, kgroups);
+
+  // the digits, most significant first: the key's, then the index's
+  std::vector<uint32_t> shifts = radix_key_digits(x.scalar_type());
+  std::reverse(shifts.begin(), shifts.end());
+  std::vector<uint32_t> index_shifts;
+  for (uint32_t b = 0; (int64_t(1) << b) < n; b += 8) index_shifts.push_back(64 + b);
+  shifts.insert(shifts.end(), index_shifts.rbegin(), index_shifts.rend());
+  auto key_bits = [](uint32_t shift) { return shift >= 64 ? uint64_t(0) : uint64_t(0xff) << shift; };
+  auto index_bits = [](uint32_t shift) { return shift >= 64 ? uint32_t(0xff) << (shift - 64) : uint32_t(0); };
+
+  constexpr int64_t kTile = 4096;  // TILE in shaders/select.slang
+  int64_t tiles = (n + kTile - 1) / kTile;
+  uint32_t groups = static_cast<uint32_t>(std::min<int64_t>(tiles, 65535));
+  at::Tensor hist = at::empty({rows * tiles * 256}, opts.dtype(at::kInt));
+  at::Tensor state = at::zeros({rows, 8}, opts.dtype(at::kInt));
+  if (kth.defined()) {
+    state.select(1, 3).copy_(kth);
+  } else {
+    state.select(1, 3).fill_(k);
+  }
+  at::Tensor out = at::empty({rows, kth.defined() ? 1 : k}, opts.dtype(at::kInt));
+  SelectParams p{};
+  p.keys = gpu_address(keys);
+  p.hist = gpu_address(hist);
+  p.state = gpu_address(state);
+  p.out = gpu_address(out);
+  p.n = static_cast<uint32_t>(n);
+  p.tiles = static_cast<uint32_t>(tiles);
+  p.groups = groups;
+  p.k = static_cast<uint32_t>(kth.defined() ? 1 : k);
+  p.flags = kth.defined() ? 1u : 0u;  // (KTH: no row stops early, so T is the entry itself)
+  std::string kernel = wide ? "select_k64" : "select_k32";
+  uint64_t kmask = 0;
+  uint32_t imask = 0;
+  for (size_t j = 0; j < shifts.size(); ++j) {
+    uint64_t krest = 0;
+    uint32_t irest = 0;
+    for (size_t r = j + 1; r < shifts.size(); ++r) {
+      krest |= key_bits(shifts[r]);
+      irest |= index_bits(shifts[r]);
+    }
+    p.kmask[0] = static_cast<uint32_t>(kmask);
+    p.kmask[1] = static_cast<uint32_t>(kmask >> 32);
+    p.imask = imask;
+    p.shift = shifts[j];
+    p.krest[0] = static_cast<uint32_t>(krest);
+    p.krest[1] = static_cast<uint32_t>(krest >> 32);
+    p.irest = irest;
+    dispatch(kernel, {0u}, p, groups, static_cast<uint32_t>(rows));
+    dispatch(kernel, {1u}, p, 1u, static_cast<uint32_t>(rows));
+    kmask |= key_bits(shifts[j]);
+    imask |= index_bits(shifts[j]);
+  }
+  if (kth.defined()) return state.select(1, 2).contiguous();
+  p.kmask[0] = static_cast<uint32_t>(kmask);
+  p.kmask[1] = static_cast<uint32_t>(kmask >> 32);
+  p.imask = imask;
+  dispatch(kernel, {2u}, p, groups, static_cast<uint32_t>(rows));
+  dispatch(kernel, {3u}, p, 1u, static_cast<uint32_t>(rows));
+  dispatch(kernel, {4u}, p, groups, static_cast<uint32_t>(rows));
+  return out;
+}
+
 }  // namespace
 
 at::Tensor sort_rows(const at::Tensor& x, bool descending, at::Tensor* values) {
@@ -323,6 +432,18 @@ std::tuple<at::Tensor&, at::Tensor&> topk_out(const at::Tensor& self, int64_t k,
   dim = at::maybe_wrap_dim(dim, self.dim());
   int64_t n = self.dim() == 0 ? 1 : self.size(dim);
   TORCH_CHECK(k >= 0 && k <= n, "selected index k out of range");
+  int64_t rows = n == 0 ? 0 : self.numel() / n;
+  if (self.dim() > 0 && k > 0 && k * 4 <= n && use_select(rows, n)) {
+    // (M135: the k entries by radix select, in index order, then sorted;
+    // for more than a quarter of the row, sorting the row is as fast)
+    at::Tensor x = as_rows(self, dim);
+    at::Tensor idx = select_rows(x, k, largest).to(at::kLong);
+    at::Tensor v = at::gather(x, 1, idx);
+    at::Tensor order = sort_rows(v, largest).to(at::kLong);
+    assign_out(values, from_rows(at::gather(v, 1, order), self, dim));
+    assign_out(indices, from_rows(at::gather(idx, 1, order), self, dim));
+    return {values, indices};
+  }
   auto [v, i] = sort_along(self, dim, largest);
   int64_t d = self.dim() == 0 ? 0 : dim;
   assign_out(values, self.dim() == 0 ? v : v.narrow(d, 0, k));
@@ -377,6 +498,22 @@ std::tuple<at::Tensor, at::Tensor> sorted_rows(const at::Tensor& self, int64_t d
   return {at::gather(x, 1, idx), idx};
 }
 
+// The entry at position positions(rows)[row] (int64, 0-based) of each row's
+// ascending stable sort, `rows` the [rows, n] values (in any order); keepdim
+// as reductions. By radix select for long rows (M135), else by sorting.
+template <typename Positions>
+std::tuple<at::Tensor, at::Tensor> kth_entries(const at::Tensor& self, int64_t dim, bool keepdim,
+                                               const Positions& positions) {
+  at::Tensor x = as_rows(self, dim);
+  if (use_select(x.size(0), x.size(1))) {
+    at::Tensor i = select_rows(x, 0, false, positions(x) + 1).to(at::kLong).reshape({-1, 1});
+    return pick(self, dim, keepdim, at::gather(x, 1, i), i, at::zeros({x.size(0)}, i.options()));
+  }
+  at::Tensor idx = sort_rows(x, false).to(at::kLong);
+  at::Tensor sv = at::gather(x, 1, idx);
+  return pick(self, dim, keepdim, sv, idx, positions(sv));
+}
+
 std::tuple<at::Tensor&, at::Tensor&> kthvalue_out(const at::Tensor& self, int64_t k, int64_t dim, bool keepdim,
                                                   at::Tensor& values, at::Tensor& indices) {
   reject_dtype("kthvalue", self.scalar_type(), self.scalar_type() == at::kBool);
@@ -396,9 +533,9 @@ std::tuple<at::Tensor&, at::Tensor&> kthvalue_out(const at::Tensor& self, int64_
     assign_out(indices, i);
     return {values, indices};
   }
-  auto [sv, si] = sorted_rows(self, dim);
-  at::Tensor pos = at::full({sv.size(0)}, k - 1, sv.options().dtype(at::kLong));
-  auto [v, i] = pick(self, dim, keepdim, sv, si, pos);
+  auto [v, i] = kth_entries(self, dim, keepdim, [&](const at::Tensor& rows) {
+    return at::full({rows.size(0)}, k - 1, rows.options().dtype(at::kLong));
+  });
   assign_out(values, v);
   assign_out(indices, i);
   return {values, indices};
@@ -446,8 +583,8 @@ std::tuple<at::Tensor, at::Tensor> median_dim(const at::Tensor& self, int64_t di
   if (self.numel() == 0) {
     return empty_reduction(self, dim, keepdim);
   }
-  auto [sv, si] = sorted_rows(self, dim);
-  return pick(self, dim, keepdim, sv, si, median_positions(sv, ignore_nan));
+  // (the positions count each row's NaNs, which do not need it sorted)
+  return kth_entries(self, dim, keepdim, [&](const at::Tensor& rows) { return median_positions(rows, ignore_nan); });
 }
 
 template <bool IgnoreNan>
