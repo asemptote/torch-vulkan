@@ -366,6 +366,9 @@ void copy_reversed(const at::Tensor& dst, const at::Tensor& src, const std::vect
 // value's bytes).
 void launch_strided_bits(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
                          const at::Tensor* b, c10::ArrayRef<uint64_t> bits);
+// The same for launch_strided4.
+void launch_strided4_bits(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
+                          const at::Tensor* b, const at::Tensor* c, c10::ArrayRef<uint64_t> bits);
 
 // Runs binary op `code` (shaders/binary.slang) with PyTorch's type promotion;
 // false if it cannot run on the GPU. ops.cpp.
