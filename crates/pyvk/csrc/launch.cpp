@@ -264,6 +264,11 @@ void launch_strided4(const char* kernel, std::vector<uint32_t> spec, const at::T
   launch<4>(kernel, spec, {&out, a, b, c}, pack_params(params, out.scalar_type()));
 }
 
+void launch_strided4_bits(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
+                          const at::Tensor* b, const at::Tensor* c, c10::ArrayRef<uint64_t> bits) {
+  launch<4>(kernel, spec, {&out, a, b, c}, bits);
+}
+
 std::string move_kernel(int64_t itemsize) {
   switch (itemsize) {
     case 1: return has_feature(kFeatureInt8) ? "move_b1" : "";
