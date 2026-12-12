@@ -81,6 +81,12 @@ def main():
     l3 = rnd24(rest - l2)
     l4 = rnd24(rest - l2 - l3)
     out.append(f"static const uint CR32_LN2[4] = {{ {hexes([l1, l2, l3, l4])} }};")
+    # log's fast path: ln2 as two 16-bit parts (e ln2_1 and e ln2_2 exact for
+    # |e| < 2^8) and a rounded third
+    m1 = float(mpmath.nint(ln2 * 2**16) / 2**16)
+    m2 = float(mpmath.nint((ln2 - m1) * 2**32) / 2**32)
+    m3 = rnd24(ln2 - m1 - m2)
+    out.append(f"static const uint CR32_LN2_16[3] = {{ {hexes([m1, m2, m3])} }};")
     # exp2, log2, log10: ln 2, 1/ln 2 and 1/ln 10 as plain triples
     out.append(f"static const uint CR32_LN2_T[3] = {{ {hexes(split(ln2))} }};")
     out.append(f"static const uint CR32_INV_LN2[3] = {{ {hexes(split(1 / ln2))} }};")

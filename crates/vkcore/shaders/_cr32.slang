@@ -371,12 +371,15 @@ float cr32_log_k(float x, int k)
     float2 z = two_sum32(p.x - 1.0f, p.y);  // (p.x - 1 exact: p.x is within 2^-7 of 1)
     float3 lt = cr32_f3(CR32_LOG_T[4 * i + 1], CR32_LOG_T[4 * i + 2], CR32_LOG_T[4 * i + 3]);
     float ef = float(e);
-    float3 el2 = cr32_e_ln2(ef);
-    float2 s = ff_add(ff_add(el2.xy, lt.xy), cr32_log1p_fast(z));
+    // e ln 2 as a double-float: two exact products (16-bit parts, |e| < 2^8)
+    // and a rounded third
+    float2 el = two_sum32(ef * cr32_f(CR32_LN2_16[0]), ef * cr32_f(CR32_LN2_16[1]));
+    el = cr32_fast_two_sum(el.x, el.y + ef * cr32_f(CR32_LN2_16[2]));
+    float2 s = ff_add(ff_add(el, lt.xy), cr32_log1p_fast(z));
     if (k != 0) s = ff_mul(s, kt.xy);
     float res = cr32_round_any(s, 2.273736754e-13f, ok);  // 2^-42
     if (ok) return res;
-    float3 st = tf_add(tf_add(el2, lt), cr32_log1p_slow(z));
+    float3 st = tf_add(tf_add(cr32_e_ln2(ef), lt), cr32_log1p_slow(z));
     if (k != 0) st = tf_mul(st, kt);
     return cr32_round3(st.x, st.y, st.z);
 }
