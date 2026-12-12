@@ -394,6 +394,57 @@ def test_16bit_elementwise_one_launch(dtype, name):
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
 
 
+_SELECT16_OPS = {
+    "where": lambda c, x, y: torch.where(c, x, y),
+    "where broadcast": lambda c, x, y: torch.where(c[:, :1], x, y[:1]),
+    "where scalar a": lambda c, x, y: torch.where(c, 2.5, y),
+    "where scalar b": lambda c, x, y: torch.where(c, x, -float("inf")),
+    "masked_fill": lambda c, x, y: x.clone().masked_fill_(c, -float("inf")),
+    "masked_fill rounded": lambda c, x, y: x.clone().masked_fill_(c, 1000.3),
+    "masked_fill broadcast": lambda c, x, y: x.clone().masked_fill_(c[:1], 0.1),
+    "clamp": lambda c, x, y: x.clamp(-1, 2),
+    "clamp_min": lambda c, x, y: x.clamp_min(0.1),
+    "clamp_max": lambda c, x, y: x.clamp_max(-0.0),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_SELECT16_OPS))
+def test_16bit_where_and_clamp_one_launch(dtype, name):
+    # float16/bfloat16 where and masked_fill select the 16-bit values
+    # themselves (where_b2), and clamp with scalar bounds runs the 16-bit
+    # unary kernel: one launch each, not widening copies of every operand
+    # (M123). where and masked_fill keep every bit, NaN payloads included;
+    # clamp gives the CPU's bits, NaN aside.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(123)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40, 0.1, -1.0])
+    x, y = (torch.cat([special, torch.randn(990, generator=g) * 3]).to(dtype).view(10, 100) for _ in range(2))
+    c = torch.rand(10, 100, generator=g) < 0.5
+    f = _SELECT16_OPS[name]
+    xv, yv, cv = x.to("vk"), y.to("vk"), c.to("vk")
+    with on_gpu():
+        f(cv, xv, yv)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(cv, xv, yv)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+    want = f(c, x, y)
+    assert got.dtype == want.dtype == dtype
+    # (masked_fill's clone is a launch of its own, and so is the 0-dim vk
+    # tensor PyTorch's where.ScalarSelf / ScalarOther make of the scalar)
+    assert launches == (2 if name.startswith(("masked_fill", "where scalar")) else 1), name
+    bits, wbits = got.cpu().view(torch.int16), want.view(torch.int16)
+    if name.startswith("clamp"):
+        nan = want.isnan()
+        assert torch.equal(bits[~nan], wbits[~nan]), name
+        assert got.cpu()[nan].isnan().all(), name
+    else:
+        assert torch.equal(bits, wbits), name
+
+
 _MIXED_OPS = {
     "add": lambda a, b: a + b,
     "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),
