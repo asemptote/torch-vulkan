@@ -13,9 +13,10 @@
 //                  sparse: the entries of both, concatenated
 //   mul            by a scalar (0-dim tensor): the values; sparse * sparse:
 //                  the entries whose keys both have (a sorted search)
-//   addmm / mm     sparse [n, m] @ dense [m, k]: each entry's row of the
-//                  dense matrix, scaled, summed into its output row
-//                  (index_add)
+//   addmm / mm     sparse [n, m] @ dense [m, k]: float32 and float64 by
+//                  shaders/spmm.slang, a thread per output element over its
+//                  row's entries (M134); other dtypes: each entry's row of
+//                  the dense matrix, scaled, summed into its output row
 //   sparse_mask    a dense tensor's values at a sparse tensor's indices
 // Compressed (CSR) tensors likewise, with the COO-CSR index conversions as
 // searchsorted / repeat_interleave and their products through COO.
@@ -32,7 +33,10 @@
 #include <ATen/native/Resize.h>
 #include <torch/library.h>
 
+#include <cstdlib>
 #include <limits>
+#include <optional>
+#include <string>
 
 namespace vk {
 namespace {
@@ -309,6 +313,102 @@ at::Tensor& mul_out(const at::Tensor& self, const at::Tensor& other, at::Tensor&
 
 // ---------------------------------------------------------------- matrix products
 
+struct SpmmParams {
+  uint64_t vals, col, rowptr, order, dense, out;
+  uint32_t n, k;
+  int32_t drs, dcs;
+  uint32_t cw, ctiles, tiles, ngroups;
+};
+static_assert(sizeof(SpmmParams) == 80, "must match shaders/spmm.slang");
+
+// TORCH_VK_SPMM=0: sparse @ dense by gathered rows and sums for every dtype
+// (the route before M134).
+bool spmm_kernel_enabled() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_SPMM");
+    return env == nullptr || std::string(env) != "0";
+  }();
+  return on;
+}
+
+// Sparse [n, m] @ dense [m, k] into a new [n, k], float32 or float64, by
+// spmm.slang, for entries (cols int64, vals of dtype t) grouped by row:
+// row i's are positions rowptr[i] .. rowptr[i + 1] - 1 (int32), position e
+// entry order[e] (int32), or entry e when `order` is undefined. Each output
+// element is folded over its row's entries in position order. nullopt when
+// the sizes overflow the kernel's 32-bit offsets.
+std::optional<at::Tensor> spmm_grouped(int64_t n, const at::Tensor& rowptr, const at::Tensor& cols,
+                                       const at::Tensor& vals, const at::Tensor& order, const at::Tensor& mat2,
+                                       at::ScalarType t) {
+  int64_t m = mat2.size(0), k = mat2.size(1);
+  bool ordered = order.defined();
+  at::Tensor dense = mat2.to(t);
+  auto fits = [&](const at::Tensor& d) {
+    return d.stride(0) >= 0 && d.stride(1) >= 0 && (m - 1) * d.stride(0) + (k - 1) * d.stride(1) < kKernelOffsets;
+  };
+  if (!fits(dense)) dense = dense.contiguous();
+  if (!fits(dense) || n * k >= kKernelOffsets) return std::nullopt;
+  at::Tensor out = at::empty({n, k}, dense.options());
+  if (n == 0 || k == 0) return out;
+  uint32_t cw = 1;
+  while (cw < k && cw < 64) cw *= 2;
+  SpmmParams p{};
+  p.vals = gpu_address(vals);
+  p.col = gpu_address(cols);
+  p.rowptr = gpu_address(rowptr);
+  p.order = ordered ? gpu_address(order) : 0;
+  p.dense = gpu_address(dense);
+  p.out = gpu_address_out(out);
+  p.n = static_cast<uint32_t>(n);
+  p.k = static_cast<uint32_t>(k);
+  p.drs = static_cast<int32_t>(dense.stride(0));
+  p.dcs = static_cast<int32_t>(dense.stride(1));
+  p.cw = cw;
+  p.ctiles = static_cast<uint32_t>((k + cw - 1) / cw);
+  int64_t rows_per = 256 / cw;
+  int64_t tiles = (n + rows_per - 1) / rows_per * p.ctiles;
+  TORCH_CHECK(tiles < kKernelOffsets, "torch_vulkan: spmm grid overflow");
+  p.tiles = static_cast<uint32_t>(tiles);
+  p.ngroups = static_cast<uint32_t>(std::min<int64_t>(tiles, 65535));
+  dispatch(std::string("spmm_") + dtype_label(t), {ordered ? 1u : 0u}, p, p.ngroups);
+  return out;
+}
+
+// sparse COO [n, m] (2 sparse dims, nnz > 0) @ dense [m, k] by spmm_grouped:
+// the entries grouped by row as they are when coalesced, else by a stable
+// sort of their rows (so each row's in entry order).
+std::optional<at::Tensor> spmm_by_rows(const at::Tensor& mat1, const at::Tensor& mat2, at::ScalarType t) {
+  int64_t n = mat1.size(0), nnz = mat1._nnz();
+  if (nnz >= kKernelOffsets || n + 1 >= kKernelOffsets) return std::nullopt;
+  at::Tensor idx = mat1._indices();
+  at::Tensor rows = idx.select(0, 0).contiguous(), cols = idx.select(0, 1).contiguous();
+  at::Tensor order;
+  if (!mat1.is_coalesced()) {
+    at::Tensor sorted;  // (the sorted rows, where the sort has them anyway)
+    order = sort_rows(rows.reshape({1, nnz}), false, &sorted).reshape({nnz}).to(at::kInt).contiguous();
+    rows = sorted.defined() ? sorted.reshape({nnz}).contiguous() : rows.index_select(0, order);
+  }
+  at::Tensor rowptr = at::searchsorted(rows, at::arange(n + 1, rows.options()), /*out_int32=*/true).contiguous();
+  return spmm_grouped(n, rowptr, cols, mat1._values().to(t).contiguous(), order, mat2, t);
+}
+
+// CSR [n, m] (no batch or dense dims) @ dense [m, k] by spmm_grouped, from
+// its row pointers as they are; nullopt where the kernel does not take the
+// product (other dtypes, TORCH_VK_SPMM=0, sizes).
+std::optional<at::Tensor> spmm_csr(const at::Tensor& a, const at::Tensor& b) {
+  if (a.layout() != at::kSparseCsr || a.dim() != 2 || a.dense_dim() != 0 || b.layout() != at::kStrided ||
+      b.dim() != 2 || a.size(1) != b.size(0) || !is_vk(a) || !is_vk(b) || !spmm_kernel_enabled()) {
+    return std::nullopt;
+  }
+  at::ScalarType t = at::result_type(a, b);
+  if ((t != at::kFloat && t != at::kDouble) || dtype_label(t) == nullptr || a._nnz() == 0 ||
+      a._nnz() >= kKernelOffsets || a.size(0) + 1 >= kKernelOffsets) {
+    return std::nullopt;
+  }
+  at::Tensor rowptr = a.crow_indices().to(at::kInt).contiguous(), cols = a.col_indices().to(at::kLong).contiguous();
+  return spmm_grouped(a.size(0), rowptr, cols, a.values().to(t).contiguous(), at::Tensor(), b, t);
+}
+
 // beta self + alpha (sparse [n, m] @ dense [m, k]) into out (dense [n, k]).
 at::Tensor& addmm_out(const at::Tensor& self, const at::Tensor& mat1, const at::Tensor& mat2, const at::Scalar& beta,
                       const at::Scalar& alpha, at::Tensor& out) {
@@ -327,9 +427,14 @@ at::Tensor& addmm_out(const at::Tensor& self, const at::Tensor& mat1, const at::
               mat1.size(1), " and ", mat2.size(0), "x", mat2.size(1), ")");
   int64_t n = mat1.size(0), k = mat2.size(1);
   at::ScalarType t = at::result_type(mat1, mat2);
-  at::Tensor product = at::zeros({n, k}, mat2.options().dtype(t));
+  at::Tensor product;
   int64_t nnz = mat1._nnz();
-  if (nnz > 0) {
+  if (nnz > 0 && (t == at::kFloat || t == at::kDouble) && dtype_label(t) != nullptr && spmm_kernel_enabled()) {
+    if (std::optional<at::Tensor> r = spmm_by_rows(mat1, mat2, t)) product = *r;
+  }
+  bool done = product.defined();
+  if (!done) product = at::zeros({n, k}, mat2.options().dtype(t));
+  if (nnz > 0 && !done) {
     // each entry's scaled row of mat2 added into its output row, in entry
     // order; in chunks of entries, so the gathered rows stay within 2^22
     // elements (nnz * k of them at once: gigabytes for a 10^5-entry matrix
@@ -760,6 +865,7 @@ at::Tensor dense_of(const at::Tensor& t) { return t.layout() == at::kStrided ? t
 // kept): a dense result.
 at::Tensor any_mm(const at::Tensor& a, const at::Tensor& b) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
+  if (std::optional<at::Tensor> r = spmm_csr(a, b)) return *r;  // (CSR @ dense from the row pointers: M134)
   at::Tensor x = compressed_layout(a) ? compressed_as_coo(a) : a;
   at::Tensor y = compressed_layout(b) ? compressed_as_coo(b) : b;
   if (!x.is_sparse() && !y.is_sparse()) return at::mm(x, y);
