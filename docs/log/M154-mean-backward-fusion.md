@@ -36,10 +36,13 @@ RMSNorm's backward is now two fused kernels and the weight's gradient sum
 AMD Radeon integrated GPU (Windows), float32, ms; variants compiled side by
 side in one process and timed in turns, the best of 5 rounds:
 
-| training step (forward and backward) | eager | expands as before | expands read as rows |
-|---|--:|--:|--:|
-| `tanh(x).mean(-1, keepdim=True)`, x 4096 × 4096 | 7.66 | 7.32 | 6.68 |
-| RMSNorm, x 4096 × 4096 (M152 / M153 / this) | 34.7 | 24.2 / 24.3 | 24.0 |
+| training step, x 4096 × 4096 | eager | M152 | M153 | this |
+|---|--:|--:|--:|--:|
+| `tanh(x).mean(-1, keepdim=True)` | 7.66 | 7.32 | 7.32 | 6.68 |
+| RMSNorm | 34.7 | 24.2 | 24.3 | 24.0 |
+
+(For the mean alone M152 and M153 are the same: there is nothing after the
+reduction to merge; the column is the build without expands read as rows.)
 
 The division no longer costs a pass of its own, but in RMSNorm's backward
 that pass was a small part: the backward's twelve or so interpreted ops per
