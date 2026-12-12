@@ -30,6 +30,11 @@
 //          positions; candidates for column j + 1.
 //   SWAP   the interchanges of piv[k:k + b] in order on every column, a
 //          thread per column; grid (columns / WG, batch).
+//   PANEL  the whole panel on one workgroup per matrix (grid (1, batch)),
+//          for panels of at most PANEL_ROWS rows (#52, docs/log/M133): the
+//          STEPs in a loop, with workgroup barriers in place of dispatches,
+//          RW rows at a time; positions in shared memory. Same pivots and
+//          arithmetic as START and the STEPs.
 
 #include "opcodes.slang"
 
@@ -91,6 +96,10 @@ const int UNIT = 0;
 groupshared R sv[WG];
 groupshared int sp[WG];
 groupshared int sr[WG];
+
+#define PANEL_ROWS 256u   // (kGetrfPanelRows in csrc/dense.cpp)
+#define CHUNKS (PANEL_ROWS / RW)
+groupshared int spos[PANEL_ROWS];  // PANEL: positions of rows k ..
 
 // (shared memory only: no thread reads another's global writes within a dispatch)
 void barrier()
@@ -261,6 +270,87 @@ void step(uint t, uint gx, uint z)
     }
 }
 
+// The panel's STEPs in one workgroup (PANEL): thread t has lane t % LANES
+// of rows k + t / LANES + RW q, q < CHUNKS.
+void panel(uint t, uint z)
+{
+    T* a = p.a + z * p.sa;
+    uint m = p.rows, ld = p.ld, k = p.k, cend = k + p.b;
+    uint rl = t / LANES, lane = t % LANES;
+    uint nq = (m - k + RW - 1) / RW;  // chunks of RW rows in use
+    for (uint q = 0; q < nq; q++)
+        if (lane == 0)
+            spos[rl + RW * q] = int(k + rl + RW * q);
+    for (uint j = k; j < cend; j++)
+    {
+        // (a's and spos's writes of the previous step visible to all)
+        AllMemoryBarrierWithGroupSync();
+        // this thread's best candidate for column j over its rows; every
+        // lane reads its rows' a[r, j] now, before lane 0 overwrites it
+        R bv = R(-1);
+        int bpos = NONE, brow = 0;
+        T aj[CHUNKS];
+        for (uint q = 0; q < nq; q++)
+        {
+            uint r = k + rl + RW * q;
+            aj[q] = a[min(r, m - 1) * ld + j];
+            if (lane == 0 && r < m && spos[r - k] >= int(j))
+            {
+                R v = mag1(a[r * ld + j]);
+                if (better(v, spos[r - k], bv, bpos))
+                {
+                    bv = v;
+                    bpos = spos[r - k];
+                    brow = int(r);
+                }
+            }
+        }
+        if (lane == 0)
+        {
+            sv[rl] = bv;
+            sp[rl] = bpos;
+            sr[rl] = brow;
+        }
+        reduce_best(t, RW);
+        uint prow = uint(sr[0]), qpos = uint(sp[0]);
+        if (UNIT != 0)
+        {
+            prow = j;
+            qpos = j;
+        }
+        T pivot = a[prow * ld + j];
+        bool zero = mag1(pivot) == R(0);
+        if (t == 0)
+        {
+            p.piv[z * p.spiv + j] = int(qpos) + 1;
+            if (zero && p.info[z] == 0)
+                p.info[z] = int(j) + 1;
+        }
+        int npos[CHUNKS];
+        for (uint q = 0; q < nq; q++)
+        {
+            uint r = k + rl + RW * q;
+            npos[q] = 0;
+            if (r >= m)
+                continue;
+            int pc = spos[r - k];
+            bool active = pc >= int(j) && r != prow && !zero;
+            npos[q] = r == prow ? int(j) : (pc == int(j) ? int(qpos) : pc);
+            if (!active)
+                continue;
+            T l = dv(aj[q], pivot);
+            for (uint c = j + 1 + lane; c < cend; c += LANES)
+                a[r * ld + c] = a[r * ld + c] - mul(l, a[prow * ld + c]);
+            if (lane == 0)
+                a[r * ld + j] = l;
+        }
+        barrier();  // (every thread has read spos for this step)
+        for (uint q = 0; q < nq; q++)
+            if (lane == 0 && k + rl + RW * q < m)
+                spos[rl + RW * q] = npos[q];
+    }
+}
+
 void swap_rows(uint t, uint gx, uint z)
 {
     T* a = p.a + z * p.sa;
@@ -289,5 +379,6 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case GETRF_START: start(t, gid.x, gid.y); break;
     case GETRF_STEP: step(t, gid.x, gid.y); break;
     case GETRF_SWAP: swap_rows(t, gid.x, gid.y); break;
+    case GETRF_PANEL: panel(t, gid.y); break;
     }
 }

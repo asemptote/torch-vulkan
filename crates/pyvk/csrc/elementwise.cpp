@@ -334,12 +334,16 @@ bool clamp_scalar_gpu(const at::Tensor& self, const std::optional<at::Scalar>& m
     out.copy_(r);
     return true;
   }
-  if (!is_vk(self) || !is_vk(out) || !(is_float(dtype) || is_int(dtype))) {
+  const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
+  bool half16 = label16 != nullptr && self.scalar_type() == dtype;
+  if (!is_vk(self) || !is_vk(out) || !(is_float(dtype) || is_int(dtype) || half16)) {
     return false;
   }
   at::Tensor input = to_dtype(self, dtype);
-  std::string kernel = std::string("unary_") + dtype_label(dtype);
-  if (is_float(dtype)) {
+  // (float16/bfloat16 in and out: the 16-bit kernel, comparing in float32
+  // with the bounds as float32, as the CPU's clamp does, in one launch: M123)
+  std::string kernel = std::string("unary_") + (half16 ? label16 : dtype_label(dtype));
+  if (is_float(dtype) || half16) {
     double a = lo ? lo->toDouble() : -kInf, b = hi ? hi->toDouble() : kInf;
     if ((lo && std::isnan(a)) || (hi && std::isnan(b))) {
       out.fill_(std::numeric_limits<double>::quiet_NaN());  // a NaN bound makes every result NaN
@@ -545,12 +549,24 @@ bool where_gpu(const at::Tensor& cond, const at::Tensor* a, const std::optional<
   }
   const char* label = dtype_label(dtype);
   bool scalars_ok = !((a_scalar || b_scalar) && at::isComplexType(dtype));
-  if (!is_vk(cond) || !is_vk(out) || (a && !is_vk(*a)) || (b && !is_vk(*b)) || label == nullptr || !scalars_ok) {
+  // (float16/bfloat16: a select of the 16-bit values themselves, where_b2,
+  // M123; a scalar as its bits in dtype. Not a widening copy of each operand,
+  // the select in float32 and a narrowing copy back.)
+  bool half16 = is_half(dtype) && out.scalar_type() == dtype && storage_label(dtype) != nullptr &&
+                has_feature(kFeatureInt16);
+  if (!is_vk(cond) || !is_vk(out) || (a && !is_vk(*a)) || (b && !is_vk(*b)) || (label == nullptr && !half16) ||
+      !scalars_ok) {
     return false;
   }
   at::Tensor c = to_dtype(cond, at::kBool);
   at::Tensor ta = a ? to_dtype(*a, dtype) : at::Tensor();
   at::Tensor tb = b ? to_dtype(*b, dtype) : at::Tensor();
+  if (half16) {
+    uint64_t sa = a_scalar ? fill_bits(*a_scalar, dtype)[0] : 0, sb = b_scalar ? fill_bits(*b_scalar, dtype)[0] : 0;
+    launch_strided4_bits("where_b2", {a ? 0u : 1u, b ? 0u : 1u}, out, a ? &ta : nullptr, b ? &tb : nullptr, &c,
+                         {sa, sb});
+    return true;
+  }
   with_output(out, dtype, [&](const at::Tensor& target) {
     launch_strided4((std::string("where_") + label).c_str(), {a ? 0u : 1u, b ? 0u : 1u}, target,
                     a ? &ta : nullptr, b ? &tb : nullptr, &c, {a_scalar.value_or(0), b_scalar.value_or(0)});
