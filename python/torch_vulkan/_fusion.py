@@ -43,6 +43,7 @@ UNARY, BINARY, COMPARE, WHERE, CONST = 0, 1, 2, 3, 4
 MAX_INPUTS, MAX_OUTPUTS, MAX_OPS, REGS = 8, 4, 32, 16
 _FLOATS = (torch.float32, torch.float16, torch.bfloat16)
 _ALIASES = (torch.ops.aten.detach.default, torch.ops.aten.alias.default)
+_EXPAND = torch.ops.aten.expand.default
 # (reductions over the innermost dims a run can end with:
 # shaders/fused_reduce.slang's kinds)
 _REDUCTIONS = {torch.ops.aten.sum.dim_IntList: 0, torch.ops.aten.mean.dim: 1, torch.ops.aten.amax.default: 2}
@@ -251,6 +252,9 @@ def _classify(node):
     shape = tuple(out.shape)
     if out.numel() == 0 or out.numel() >= (1 << 31):
         return None
+    # (an expand, as mean's backward makes, is read as the tensor it expands,
+    # broadcast: docs/log/M154)
+    operands = [_unexpanded(x, shape) for x in operands]
     # comparisons give bool: only inside a run (their users must be fused too)
     if out.dtype not in _FLOATS and not (kind == COMPARE and out.dtype == torch.bool):
         return None
@@ -268,6 +272,45 @@ def _classify(node):
         elif not isinstance(x, (int, float, bool)):
             return None
     return _Op(node, kind, code, operands, params)
+
+
+def _unexpanded(x, shape):
+    """Operand `x`, or the tensor it expands if the kernel reads that
+    broadcast to `shape`."""
+    if isinstance(x, torch.fx.Node) and x.op == "call_function" and x.target is _EXPAND:
+        src = x.args[0]
+        if isinstance(src, torch.fx.Node) and isinstance(_val(src), torch.Tensor) and \
+                tuple(_val(x).shape) == tuple(shape) and _input_mode(_val(src), shape) is not None:
+            return src
+    return x
+
+
+def _with_expands(nodes):
+    """`nodes` and the expands only they read (fused, those read what they
+    expand)."""
+    out = set(nodes)
+    for n in nodes:
+        for x in n.all_input_nodes:
+            if x.op == "call_function" and x.target is _EXPAND and all(u in out for u in x.users):
+                out.add(x)
+    return out
+
+
+def _outside(x, merged):
+    """Users of `x` other than nodes in `merged` (with _with_expands)."""
+    return [u for u in x.users if u not in merged]
+
+
+def _erase(graph, nodes):
+    """Erases `nodes` (their users outside them already moved off)."""
+    for n in reversed([n for n in graph.nodes if n in nodes]):
+        graph.erase_node(n)
+
+
+def _erase_dead_expands(graph):
+    for node in reversed(list(graph.nodes)):
+        if node.op == "call_function" and node.target is _EXPAND and not node.users:
+            graph.erase_node(node)
 
 
 class _Run:
@@ -382,6 +425,10 @@ def fuse(gm):
             else:
                 current.ops[0].node.prepend(node)
                 continue
+        if current is not None and node.op == "call_function" and node.target is _EXPAND and \
+                not any(node.args[0] is op.node for op in current.ops) and node.args[0] not in current.after:
+            current.ops[0].node.prepend(node)  # (its users read what it expands, or it stays as it is)
+            continue
         if current is not None and node.op == "call_function" and node.target in _REDUCTIONS:
             spec = _reduction(node, current)
             if spec is not None:
@@ -415,6 +462,7 @@ def fuse(gm):
         made += _replace(gm, run, renamed)
         k += 1
     if made:
+        _erase_dead_expands(gm.graph)
         gm.graph.lint()
         gm.recompile()
     return made
@@ -482,11 +530,11 @@ def _header(inputs, modes, op_words, out_words, nconst):
 
 def _normalisation(gm, runs, k, renamed):
     """Fuses run k (which ends in a reduction), the run over the reduced
-    shape after it (ops on the reduced value alone, as RMSNorm's `+ eps`
-    and `rsqrt`; may be absent) and the run over run k's shape after that
-    (which uses them, as `x * rstd * w`) into one torch_vulkan::fused_norm
-    call (shaders/fused_norm.slang); returns the number of runs used (2 or
-    3), or 0."""
+    shape after it (ops on the reduced value and other values of the rows,
+    as RMSNorm's `+ eps` and `rsqrt`; may be absent) and the run over run
+    k's shape after that (which uses them, as `x * rstd * w`) into one
+    torch_vulkan::fused_norm call (shaders/fused_norm.slang); returns the
+    number of runs used (2 or 3), or 0."""
     run = runs[k]
     red_node, kind, length = run.reduce
     rows = tuple(_val(red_node).shape)
@@ -511,22 +559,23 @@ def _normalisation(gm, runs, k, renamed):
     a_nodes = {op.node for op in first}
     t_nodes = {op.node for op in tail}
     u_nodes = {op.node for op in rest.ops}
-    merged = a_nodes | t_nodes | u_nodes | {red_node}
-    # (the ops on the reduced value read nothing else; the second pass reads
-    # no value of the first but the reduced one)
-    for op in tail:
-        if any(isinstance(resolve(x), torch.fx.Node) and resolve(x) is not red_node and resolve(x) not in t_nodes
-               for x in op.operands):
-            return 0
+    merged = _with_expands(a_nodes | t_nodes | u_nodes | {red_node})
+    # (the tail reads the reduced value, its own values and rows' values from
+    # outside; the second pass may read values of the first, which it then
+    # computes again: mean's backward reads the products it reduced)
+    again = any(isinstance(resolve(x), torch.fx.Node) and resolve(x) in a_nodes for op in rest.ops for x in op.operands)
+    second = first + rest.ops if again else rest.ops
     inputs, phase = [], {}
-    for ops, ph in ((first, 0), (rest.ops, 1)):
+    for ops, ph in ((first, 0), (tail, 3), (second, 1)):
         for op in ops:
             for x in op.operands:
                 x = resolve(x)
                 if not isinstance(x, torch.fx.Node) or x in merged:
-                    if ph == 1 and x in a_nodes:
+                    if ph == 3 and x in a_nodes | u_nodes:
                         return 0
                     continue
+                if ph == 3 and tuple(_val(x).shape) != rows:
+                    return 0
                 if x not in inputs:
                     inputs.append(x)
                 phase.setdefault(x, set()).add(ph)
@@ -538,7 +587,7 @@ def _normalisation(gm, runs, k, renamed):
     for nodes, where in ((first, 0), ([red_node], 2), (tail, 2), (rest.ops, 1)):
         for x in nodes:
             x = getattr(x, "node", x)
-            outside = [u for u in x.users if u not in merged]
+            outside = _outside(x, merged)
             if outside:
                 if any(order[u] < order[last] for u in outside):
                     return 0  # (a node before the fused call reads it)
@@ -546,10 +595,12 @@ def _normalisation(gm, runs, k, renamed):
     if not outputs or len(outputs) > MAX_OUTPUTS or any(_val(x).dtype != run.dtype for x, _ in outputs):
         return 0
     reduced = red_node.args[0]
-    # (the tail runs once per row, before the second pass: its values stay in
-    # their registers through it)
-    tail_values = [op.node for op in tail]
-    program = _program(first + tail + rest.ops, inputs, [x for x, _ in outputs] + tail_values + [reduced], resolve,
+    # (the program is the tail, the first pass's ops, the second's: the tail
+    # runs once per row, between the passes, its values staying in their
+    # registers through the second if it reads them; the second pass starts
+    # at the first's ops if it computes them again)
+    tail_values = [op.node for op in tail if any(u in merged and u not in t_nodes for u in op.node.users)]
+    program = _program(tail + first + rest.ops, inputs, [x for x, _ in outputs] + tail_values + [reduced], resolve,
                        set_by_kernel=[red_node])
     if program is None:
         return 0
@@ -563,14 +614,15 @@ def _normalisation(gm, runs, k, renamed):
         m = _input_mode(_val(x), run.shape)
         if m is None:
             return 0
-        skip = (256 if 0 not in phase[x] else 0) | (512 if 1 not in phase[x] else 0)
+        skip = (256 if 0 not in phase[x] else 0) | (512 if 1 not in phase[x] else 0) | (2048 if 3 not in phase[x] else 0)
         modes.append((m[0] | skip, m[1], m[2]))
     words = _header(inputs, modes, op_words, out_words, nconst)
     graph = gm.graph
     with graph.inserting_after(last):
         call = graph.call_function(torch.ops.torch_vulkan.fused_norm.default,
                                    (inputs, words, list(run.shape), len(outputs), run.dtype, reg, kind, result,
-                                    nconst + len(first), nconst + len(first) + len(tail), list(rows), length))
+                                    nconst + len(tail), nconst + len(tail) + len(first),
+                                    nconst + len(tail) + (0 if again else len(first)), list(rows), length))
     after = call
     for i, (o, _) in enumerate(outputs):
         with graph.inserting_after(after):
@@ -579,13 +631,7 @@ def _normalisation(gm, runs, k, renamed):
         o.replace_all_uses_with(g, delete_user_cb=lambda u: u not in merged)
         renamed[o] = g
         after = g
-    for op in reversed(rest.ops):
-        graph.erase_node(op.node)
-    for op in reversed(tail):
-        graph.erase_node(op.node)
-    graph.erase_node(red_node)
-    for op in reversed(first):
-        graph.erase_node(op.node)
+    _erase(graph, merged)
     return used
 
 
@@ -595,14 +641,14 @@ def _emit(gm, run, ops, renamed, reduce=None):
 
     inside = {op.node for op in ops}
     red_node, kind, length = reduce if reduce is not None else (None, 0, 0)
-    users_inside = inside | ({red_node} if reduce is not None else set())
+    users_inside = _with_expands(inside | ({red_node} if reduce is not None else set()))
     inputs = []
     for op in ops:
         for x in op.operands:
             x = resolve(x)
             if isinstance(x, torch.fx.Node) and x not in inside and x not in inputs:
                 inputs.append(x)
-    outputs = [op.node for op in ops if any(u not in users_inside for u in op.node.users)]
+    outputs = [op.node for op in ops if _outside(op.node, users_inside)]
     # (bool results stay inside; inputs and outputs have the run's dtype)
     if not inputs or not (outputs or reduce) or len(inputs) > MAX_INPUTS or len(outputs) > MAX_OUTPUTS:
         return False
@@ -634,10 +680,7 @@ def _emit(gm, run, ops, renamed, reduce=None):
         o.replace_all_uses_with(g, delete_user_cb=lambda u: u not in users_inside)
         renamed[o] = g
         after = g
-    if reduce is not None:
-        graph.erase_node(red_node)
-    for op in reversed(ops):
-        graph.erase_node(op.node)
+    _erase(graph, users_inside)
     return True
 
 
@@ -669,5 +712,6 @@ def _fused_reduce_fake(inputs, program, sizes, nout, dtype, reg, kind, reduced_s
 
 
 @torch.library.register_fake("torch_vulkan::fused_norm")
-def _fused_norm_fake(inputs, program, sizes, nout, dtype, reg, kind, result, second, third, row_sizes, length):
+def _fused_norm_fake(inputs, program, sizes, nout, dtype, reg, kind, result, tail_end, first_end, second, row_sizes,
+                     length):
     return [inputs[0].new_empty(row_sizes if program[3 + k] >> 8 == 2 else sizes, dtype=dtype) for k in range(nout)]
