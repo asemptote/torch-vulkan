@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double
+// axis T: f32=float f64=double f16=float bf16=float
 //
 // Batched GEMM with register tiles and subgroup broadcasts, for GPUs with
 // subgroup size control, shuffles and broadcasts: C[b] = alpha * A[b] @ B[b]
@@ -34,15 +34,31 @@
 // [s kc, (s + 1) kc) (p.kc, a multiple of 32) and stores its sums, unscaled,
 // to a workspace (p.c, with p.c's strides) that splitk.slang then adds up in
 // a fixed order, scales and adds to Cin.
+//
+// f16 and bf16 read float16 / bfloat16 operands and write a result of the
+// same type (_store16.slang), computing as f32 does: float32 products and
+// sums, rounded once at the end, as the float32 product of widened copies
+// that they replace, in one launch rather than four (M128). They run
+// unsplit (the host keeps split products on that route).
 
 #include "_slot.slang"
+#if defined(T_f16) || defined(T_bf16)
+#include "_store16.slang"
+#define ST S16
+#define LD(x) load16(x)
+#define STO(x) store16(x)
+#else
+#define ST T
+#define LD(x) (x)
+#define STO(x) (x)
+#endif
 
 struct Params
 {
-    T* a;
-    T* b;
-    T* c;
-    T* cin;
+    ST* a;
+    ST* b;
+    ST* c;
+    ST* cin;
     slot64 alpha;
     slot64 beta;
     uint m;
@@ -105,7 +121,7 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
             uint r = KM != 0 ? e % S : e / CN, cc = KM != 0 ? e / S : e % CN;
             T v = T(0);
             if (k0 + r < p.k && col0 + cc < p.n)
-                v = p.b[bbase + int(k0 + r) * p.b_sk + int(col0 + cc) * p.b_sn];
+                v = LD(p.b[bbase + int(k0 + r) * p.b_sk + int(col0 + cc) * p.b_sn]);
             Bs[r * CN + (KM != 0 ? cc ^ r : cc)] = v;
         }
         uint ka = k0 + lane;
@@ -115,7 +131,7 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
         {
             av[i] = T(0);
             if (row0 + i < p.m && ka < p.k)
-                av[i] = p.a[abase + int(row0 + i) * p.a_sm + int(ka) * p.a_sk];
+                av[i] = LD(p.a[abase + int(row0 + i) * p.a_sm + int(ka) * p.a_sk]);
         }
         GroupMemoryBarrierWithGroupSync();
         [ForceUnroll]
@@ -151,13 +167,13 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
                 continue;
             if (SPLIT != 0)
             {
-                p.c[int(z) * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = acc[i][j];  // (unscaled)
+                p.c[int(z) * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = STO(acc[i][j]);  // (unscaled)
                 continue;
             }
             T v = alpha * acc[i][j];
             if (USE_CIN != 0)  // beta == 0 must ignore Cin entirely (it may hold NaN)
-                v += beta * p.cin[batch * p.cin_sb + int(row) * p.cin_sm + int(col) * p.cin_sn];
-            p.c[batch * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = v;
+                v += beta * LD(p.cin[batch * p.cin_sb + int(row) * p.cin_sm + int(col) * p.cin_sn]);
+            p.c[batch * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = STO(v);
         }
     }
 }
