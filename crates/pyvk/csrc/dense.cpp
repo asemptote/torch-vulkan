@@ -339,7 +339,7 @@ at::Tensor tri_solve(const at::Tensor& a3, const at::Tensor& b3, bool upper, boo
 
 struct GetrfParams {
   uint64_t a, piv, info, pval, pidx, pos;
-  uint32_t rows, cols, ld, sa, k, b, j, spiv, groups, pad;
+  uint32_t rows, cols, ld, sa, k, b, j, spiv, groups, chunks;
 };
 static_assert(sizeof(GetrfParams) == 88, "must match shaders/getrf.slang");
 constexpr int64_t kGetrfRows = 32;  // RW in shaders/getrf.slang
@@ -350,6 +350,18 @@ constexpr int64_t kGetrfPanelRows = 256;  // PANEL_ROWS in shaders/getrf.slang
 // for fewer than 4 matrices, where the column-per-dispatch STEPs' many
 // workgroups win on the taller panels. TORCH_VK_LU_PANEL_ROWS=n sets it
 // (0: a dispatch per column always), up to 256.
+// START and STEP run on at most this many workgroups per matrix, each taking
+// as many chunks of kGetrfRows rows as that needs (M137): every workgroup
+// reduces all the workgroups' candidates, so on the HD 530 a STEP's time grew
+// with the number of workgroups. TORCH_VK_LU_GROUPS=n sets the limit.
+int64_t lu_groups() {
+  static const int64_t n = [] {
+    const char* env = std::getenv("TORCH_VK_LU_GROUPS");
+    return std::max<int64_t>(env != nullptr ? std::atoll(env) : 1000000, 1);
+  }();
+  return n;
+}
+
 int64_t lu_panel_rows() {
   static const int64_t n = [] {
     const char* env = std::getenv("TORCH_VK_LU_PANEL_ROWS");
@@ -375,7 +387,7 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     return r;
   }
   // the panels on many workgroups (shaders/getrf.slang), a column per dispatch
-  int64_t groups = (m + kGetrfRows - 1) / kGetrfRows;
+  int64_t groups = std::min((m + kGetrfRows - 1) / kGetrfRows, lu_groups());
   at::Tensor pval = at::empty({B, 2, groups}, a.options().dtype(c10::toRealValueType(a.scalar_type())));
   at::Tensor pidx = at::empty({B, 2, groups, 2}, a.options().dtype(at::kInt));
   at::Tensor pos = at::empty({B, 2, m}, a.options().dtype(at::kInt));
@@ -398,7 +410,9 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     int64_t b = std::min(kBlock, kmax - k);
     g.k = static_cast<uint32_t>(k);
     g.b = static_cast<uint32_t>(b);
-    uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows - 1) / kGetrfRows);
+    int64_t chunks = ((m - k + kGetrfRows - 1) / kGetrfRows + groups - 1) / groups;
+    g.chunks = static_cast<uint32_t>(chunks);
+    uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows * chunks - 1) / (kGetrfRows * chunks));
     if (m - k <= std::min<int64_t>(lu_panel_rows(), B >= 4 ? 256 : 128)) {
       dispatch(kernel, {op::GETRF_PANEL, unit}, g, 1u, bz);
     } else {
