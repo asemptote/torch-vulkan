@@ -61,13 +61,32 @@ StridedDims<K> merge_dims(at::IntArrayRef shape, const std::array<std::vector<in
   return d;
 }
 
+// merge_dims with the dims taken in operand 0's memory order (largest
+// stride outermost), as TensorIterator orders them: for element-wise work,
+// where each element is independent and the order is free. Operands that
+// share operand 0's layout then merge as contiguous ones do (e.g. channels
+// last, which in PyTorch's dim order took three strided dims and ran 3 to
+// 10 times as long, M115).
+template <size_t K>
+StridedDims<K> merge_in_memory_order(at::IntArrayRef shape, const std::array<std::vector<int64_t>, K>& strides) {
+  std::vector<int64_t> order(shape.size());
+  for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int64_t>(i);
+  std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
+    return std::abs(strides[0][a]) > std::abs(strides[0][b]);
+  });
+  std::vector<int64_t> sorted_shape(shape.size());
+  std::array<std::vector<int64_t>, K> sorted;
+  for (size_t k = 0; k < K; ++k) sorted[k].resize(shape.size());
+  for (size_t i = 0; i < order.size(); ++i) {
+    sorted_shape[i] = shape[order[i]];
+    for (size_t k = 0; k < K; ++k) sorted[k][i] = strides[k][order[i]];
+  }
+  return merge_dims<K>(sorted_shape, sorted);
+}
+
 // Plan for `out` (operand 0) and inputs broadcast to its shape; a null
-// input contributes zero strides.
-// The dims are taken in out's memory order (largest stride outermost), as
-// TensorIterator orders them: each element is independent, so the order is
-// free, and operands that share out's layout then merge as contiguous ones
-// do (e.g. channels last, which in PyTorch's dim order took three strided
-// dims and ran 3 to 10 times as long, M115).
+// input contributes zero strides; the dims in out's memory order
+// (merge_in_memory_order).
 template <size_t K>
 StridedDims<K> plan_operands(const at::Tensor& out, const std::array<const at::Tensor*, K>& operands) {
   at::IntArrayRef shape = out.sizes();
@@ -77,19 +96,7 @@ StridedDims<K> plan_operands(const at::Tensor& out, const std::array<const at::T
                         : (operands[k] ? broadcast_strides(*operands[k], shape) : std::vector<int64_t>(shape.size(), 0));
   }
   if (!out.is_contiguous()) {
-    std::vector<int64_t> order(shape.size());
-    for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<int64_t>(i);
-    std::stable_sort(order.begin(), order.end(), [&](int64_t a, int64_t b) {
-      return std::abs(strides[0][a]) > std::abs(strides[0][b]);
-    });
-    std::vector<int64_t> sorted_shape(shape.size());
-    std::array<std::vector<int64_t>, K> sorted;
-    for (size_t k = 0; k < K; ++k) sorted[k].resize(shape.size());
-    for (size_t i = 0; i < order.size(); ++i) {
-      sorted_shape[i] = shape[order[i]];
-      for (size_t k = 0; k < K; ++k) sorted[k][i] = strides[k][order[i]];
-    }
-    return merge_dims<K>(sorted_shape, sorted);
+    return merge_in_memory_order<K>(shape, strides);
   }
   return merge_dims<K>(shape, strides);
 }

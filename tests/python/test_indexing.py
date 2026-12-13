@@ -197,6 +197,11 @@ def test_flip_many_dims(dtype):
         lambda t, u: u.flip(2, 3),
         lambda t, u: u[:, 1:2].expand(4, 3, 5, 6).flip(1, 2),
         lambda t, u: u.contiguous(memory_format=torch.channels_last).flip(1, 3),
+        # (a channels-last weight transposed and flipped, as the transposed
+        # convolution of an input gradient takes it: written in the
+        # result's memory order, M118)
+        lambda t, u: u.contiguous(memory_format=torch.channels_last).transpose(0, 1).flip(2, 3),
+        lambda t, u: t.permute(7, 2, 0, 5, 1, 3, 6, 4).flip(1, 6),
         lambda t, u: u[..., ::2].flip(-1),
         lambda t, u: u[0, 0, 0, 0].flip(0),
         lambda t, u: u[:0].flip(1),
