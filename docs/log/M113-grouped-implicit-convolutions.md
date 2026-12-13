@@ -95,6 +95,16 @@ An earlier run of the same steps with the model and input channels last
 took 168 ms for ResNet-50 and 215–223 ms for ResNeXt, about 5 times as long
 as contiguous. That is a separate matter, and it is not looked into here.
 
+## Follow-up: g channels last already
+
+In a channels-last model's backward, g arrives channels last. The weight
+gradient read it contiguous (`g.contiguous()`, a copy of the whole of g
+for each layer) except under `AT`, which copied it channels last. Where g
+is channels last already and a group's output channels are a multiple of
+8, `AT` now applies whatever OH OW, and reads g in place: no copy at all.
+(Contiguous g keeps the rule above.) Tested by the `all_last` cases of
+`test_conv_implicit_weight_grad_16bit`.
+
 ## Tests
 
 - `test_conv_implicit_grouped_16bit`: groups of 4 to 128 channels, channels

@@ -541,7 +541,10 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
     return env == nullptr ? 0 : std::string(env) == "noat" ? 1 : std::string(env) == "at" ? 2 : 0;
   }();
   bool aligned = L % 8 == 0;
-  bool at_mode = Cm % 8 == 0 && at_env != 1 && ((!aligned && L < 64) || at_env == 2);
+  // (g channels last already, as in a channels-last model's backward: AT
+  // whatever OH OW, reading g in place instead of copying it contiguous)
+  bool g_last = g.dim() == 4 && !g.is_contiguous() && g.is_contiguous(at::MemoryFormat::ChannelsLast);
+  bool at_mode = Cm % 8 == 0 && at_env != 1 && ((!aligned && L < 64) || g_last || at_env == 2);
   if (!aligned && !at_mode && L < 64) {
     return {};
   }
