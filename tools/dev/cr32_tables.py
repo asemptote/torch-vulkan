@@ -69,9 +69,9 @@ def main():
         out.append(f"    {hexes(split(mpmath.power(2, mpmath.mpf(j) / 64)))},")
     out.append("};")
     # 1/k! for the exp series' leading terms (slow path), as triples
-    out.append("// 1/k!, k = 0..8")
-    out.append("static const uint CR32_INV_FACT[27] = {")
-    for k in range(9):
+    out.append("// 1/k!, k = 0..11")
+    out.append("static const uint CR32_INV_FACT[36] = {")
+    for k in range(12):
         out.append(f"    {hexes(split(1 / mpmath.factorial(k)))},")
     out.append("};")
     # log: ln2 with a 16-bit leading part (e ln2_1 exact for |e| < 2^8)
@@ -93,14 +93,16 @@ def main():
     out.append(f"static const uint CR32_INV_LN10[3] = {{ {hexes(split(1 / mpmath.log(10)))} }};")
     # m in [0.75, 1.5): bin i of the significand's top 7 bits (m in [1, 2)),
     # halved for i >= 64; c_i ~ 1 / (the bin's centre) as a float, and
-    # -ln(c_i) to 2^-72
-    out.append("// c_i ~ 1 / centre of bin i (float), then -ln(c_i) (hi, mid, lo), i < 128")
+    # -ln(c_i) to 2^-72. The two bins either side of 1 (i = 0 and 127) take
+    # c = 1, so that ln x near 1 is ln(1 + z) alone, accurate relative to
+    # itself without a branch of its own (M143).
+    out.append("// c_i ~ 1 / centre of bin i (float; 1 for i = 0 and 127), then -ln(c_i) (hi, mid, lo), i < 128")
     out.append("static const uint CR32_LOG_T[512] = {")
     for i in range(128):
         centre = 1 + (mpmath.mpf(i) + mpmath.mpf(0.5)) / 128
         if i >= 64:
             centre /= 2
-        ci = rnd24(1 / centre)
+        ci = mpmath.mpf(1) if i in (0, 127) else rnd24(1 / centre)
         out.append(f"    {hexes([ci])}, {hexes(split(-mpmath.log(mpmath.mpf(ci))))},")
     out.append("};")
     out.append("// 1/k, k = 1..16")
