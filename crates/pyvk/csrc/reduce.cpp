@@ -223,8 +223,11 @@ void set_dims(P& p, const Dims& outer, const Dims& red) {
 // Reduces `self` per `plan`; returns a contiguous [n_out] tensor of the
 // accumulator dtype: `into` where it is given (direct_out), else a new one.
 // `mean` (OP kSqDev) holds one mean per output.
+// With out16, `into` has self's 16-bit dtype: a single pass writes it as
+// such (reduce.slang's OUT16), a multi-pass reduction's last pass (over
+// float32 partials) through a copy.
 at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final final, double alpha,
-                      const at::Tensor* mean = nullptr, const at::Tensor& into = at::Tensor()) {
+                      const at::Tensor* mean = nullptr, const at::Tensor& into = at::Tensor(), bool out16 = false) {
   at::ScalarType acc = accumulator(self.scalar_type());
   at::Tensor in = self;
   Dims outer = plan.outer, red = plan.red;
@@ -242,8 +245,20 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
     int64_t nchunks = per_thread ? std::max<int64_t>(1, std::min((int64_t(1) << 16) / plan.n_out, n_red / 64))
                                  : choose_chunks(plan.n_out, n_red);
     int64_t chunk = (n_red + nchunks - 1) / nchunks;
-    at::Tensor dst = nchunks == 1 && into.defined() ? into.view({plan.n_out})
-                                                     : at::empty({plan.n_out * nchunks}, self.options().dtype(acc));
+    // A few threads per output for many outputs of up to ~1000 elements
+    // (reduce.slang's ROW_LANES, M117): about 4 elements a thread, rounded
+    // up to a power of 2 lanes; 256 or more keeps a workgroup per output.
+    uint32_t lanes = 0;
+    if (!per_thread && nchunks == 1 && red.n > 0 && plan.n_out >= 2) {
+      int64_t want = (n_red + 3) / 4;
+      lanes = 1;
+      while (lanes < want) lanes <<= 1;
+      if (lanes >= 256) lanes = 0;
+    }
+    bool write16 = out16 && level0 && nchunks == 1 && into.defined();
+    at::Tensor dst = nchunks == 1 && into.defined() && (!out16 || write16)
+                         ? into.view({plan.n_out})
+                         : at::empty({plan.n_out * nchunks}, self.options().dtype(acc));
     ReduceParams p{};
     p.in = gpu_address(in);
     p.out = gpu_address_out(dst);
@@ -254,13 +269,19 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
     p.chunk = static_cast<uint32_t>(chunk);
     p.nchunks = static_cast<uint32_t>(nchunks);
     int64_t work = plan.n_out * nchunks;
-    uint32_t groups = static_cast<uint32_t>(std::min<int64_t>(per_thread ? (work + 255) / 256 : work, kMaxGroups));
+    int64_t per_group = per_thread ? 256 : lanes ? 256 / lanes : 1;
+    uint32_t groups = static_cast<uint32_t>(std::min<int64_t>((work + per_group - 1) / per_group, kMaxGroups));
     p.ngroups = groups;
     set_dims(p, outer, red);
     std::string kernel = std::string("reduce_") + reduce_label(in.scalar_type());
-    dispatch(kernel, {op, level0 ? 1u : 0u, nchunks == 1 ? static_cast<uint32_t>(final) : 0u, per_thread ? 1u : 0u}, p,
-             groups);
+    dispatch(kernel,
+             {op, level0 ? 1u : 0u, nchunks == 1 ? static_cast<uint32_t>(final) : 0u, per_thread ? 1u : 0u, lanes,
+              write16 ? 1u : 0u},
+             p, groups);
     if (nchunks == 1) {
+      if (out16 && into.defined() && !write16) {
+        into.view({plan.n_out}).copy_(dst);
+      }
       return dst;
     }
     // Reduce the partials [n_out, nchunks] in another pass.
@@ -381,8 +402,15 @@ at::Tensor direct_out(const at::Tensor& out, const at::Tensor& self, at::ScalarT
 // out where it can be (direct_out).
 void reduce_into(const at::Tensor& out, const at::Tensor& input, const Plan& plan, ROp op, Final final, double alpha,
                  const at::Tensor* mean = nullptr) {
-  at::Tensor into = direct_out(out, input, accumulator(input.scalar_type()), plan.out_shape);
-  at::Tensor r = run_reduce(input, plan, op, final, alpha, mean, into);
+  at::ScalarType st = input.scalar_type();
+  at::Tensor into = direct_out(out, input, accumulator(st), plan.out_shape);
+  bool out16 = false;
+  if (!into.defined() && (st == at::kHalf || st == at::kBFloat16) && storage_label(st) != nullptr) {
+    // (a 16-bit result of a 16-bit input: written as 16-bit by the reduction itself, M117)
+    into = direct_out(out, input, st, plan.out_shape);
+    out16 = into.defined();
+  }
+  at::Tensor r = run_reduce(input, plan, op, final, alpha, mean, into, out16);
   if (!into.defined()) {
     store(out, r, plan.out_shape);
   }

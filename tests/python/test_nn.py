@@ -1232,6 +1232,62 @@ def test_pooling():
     compare_with_cpu(lambda x: F.avg_pool1d(x, 3), x1)
 
 
+_POOLS = {
+    "max2d": (2, lambda x: F.max_pool2d(x, 3, 2, 1, return_indices=True)),
+    "max2d_dilated_ceil": (2, lambda x: F.max_pool2d(x, (3, 2), (2, 3), (1, 0), dilation=(2, 1), ceil_mode=True,
+                                                     return_indices=True)),
+    "avg2d": (2, lambda x: F.avg_pool2d(x, 3, 2, 1)),
+    "avg2d_exclude_pad_ceil": (2, lambda x: F.avg_pool2d(x, 3, 2, 1, ceil_mode=True, count_include_pad=False)),
+    "avg2d_divisor": (2, lambda x: F.avg_pool2d(x, 2, divisor_override=3)),
+    "max3d": (3, lambda x: F.max_pool3d(x, 2, return_indices=True)),
+    "avg3d": (3, lambda x: F.avg_pool3d(x, (2, 3, 2), (1, 2, 2), (1, 1, 0))),
+}
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("name", list(_POOLS))
+def test_pooling_16bit_and_channels_last(name, dtype, last):
+    # (shaders/pool.slang reads 16-bit floats and channels-last tensors as
+    # they are, M116: one launch each way, values as the CPU's float32
+    # kernel's rounded once, and the CPU's layouts)
+    k, pool = _POOLS[name]
+    if name == "avg3d" and dtype != torch.float32:
+        pytest.skip("the CPU has no 16-bit avg_pool3d")
+    x = make((2, 5) + (9, 10, 7)[-k:], torch.float32, 3)
+    if dtype != torch.float32:
+        x[0, 1, 1, 1] = float("nan") if name.startswith("max") else 0.0
+    x = x.to(dtype)
+    if last:
+        x = x.contiguous(memory_format=torch.channels_last if k == 2 else torch.channels_last_3d)
+    results = {}
+    for dev in ("cpu", "vk"):
+        xd = (x.float() if dev == "cpu" else x.to(dev)).requires_grad_()
+        out = pool(xd)
+        y = out[0] if isinstance(out, tuple) else out
+        g = make(y.shape, torch.float32, 4).to(dtype).to(y.device)
+        g = g.contiguous(memory_format=torch.channels_last if k == 2 else torch.channels_last_3d) if last else g
+        if dev == "vk":
+            n_fwd = launches(lambda: pool(xd.detach()))[1]
+            gx, n_bwd = launches(lambda: torch.autograd.grad(y, xd, g)[0])
+        else:
+            gx = torch.autograd.grad(y, xd, g.float())[0]
+        results[dev] = (out, y, gx)
+    (out_c, y_c, gx_c), (out_v, y_v, gx_v) = results["cpu"], results["vk"]
+    # (the CPU's float32 kernel rounded once: the 16-bit inputs are exact in float32)
+    torch.testing.assert_close(y_v.cpu(), y_c.to(dtype), rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(gx_v.cpu(), gx_c.to(dtype), rtol=0, atol=0, equal_nan=True)
+    if isinstance(out_c, tuple):
+        assert torch.equal(out_v[1].cpu(), out_c[1])
+    # (the CPU's layouts: channels last in and out, but avg_pool3d's contiguous)
+    assert y_v.stride() == y_c.stride() and gx_v.stride() == gx_c.stride()
+    if dtype == torch.float32 or tv._native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[dtype]:
+        # (avg_pool3d's contiguous results from channels-last inputs: one copy more)
+        extra = 1 if name == "avg3d" and last else 0
+        assert n_fwd == 1 + extra, n_fwd
+        assert n_bwd == 1 + extra, n_bwd
+
+
 def test_upsample_and_grid_sample():
     x = make((2, 3, 5, 6), torch.float32)
     for mode, ac in [("nearest", None), ("bilinear", False), ("bilinear", True), ("bicubic", False)]:

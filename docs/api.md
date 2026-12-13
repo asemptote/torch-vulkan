@@ -319,8 +319,10 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_EIGH_QL=1` | kernel | `eigh`: tridiagonal QL instead of divide and conquer for every size from 4 (Jacobi below). |
 | `TORCH_VK_SVD_JACOBI=1` | kernel | `svd`: one-sided Jacobi instead of bidiagonalisation for every size. |
 | `TORCH_VK_LU_PANEL_ROWS=n` | kernel | LU panels of at most `n` rows (up to 256; default 128, 256 with 4 or more matrices) run on one workgroup per matrix (`getrf.slang`'s PANEL), taller ones with a dispatch per column (`0`: always the latter). |
+| `TORCH_VK_LU_GROUPS=n` | kernel | LU panels' column-per-dispatch STEPs on at most `n` workgroups per matrix, each taking as many 32-row chunks as that needs (default: the GPU's compute units, at least 16, for fewer than 4 matrices and no limit for more; 8 shared by the batch where the count is unknown). |
 | `TORCH_VK_SPMM=0` | kernel | Sparse @ dense products in float32 and float64 by gathered rows and sums, as other dtypes, instead of `spmm.slang`'s thread per output element. |
 | `TORCH_VK_TRSV_COLS=n` | kernel | Triangular solves of matrices larger than 64 x 64 with at most `n` right-hand sides use one dispatch per diagonal block (`trsv.slang`), others block inverses and products (default 64; `0`: always the latter). |
+| `TORCH_VK_SELECT_MIN=n` | kernel | `topk` (of at most a quarter of the row), `kthvalue`, `median` and `nanmedian` along rows at least `n` long (and 2^14 entries in all) by radix select (`select.slang`), shorter rows by sorting them (default 4096; `1`: every length). |
 | `TORCH_VK_RADIX_MIN=n` | kernel | Sorts of rows at least `n` long use the radix sort, shorter ones the bitonic sort (default 65536). |
 | `TORCH_VK_RADIX_TILE=2048` or `4096` | kernel | The radix sort's tile (default 4096 on AMD GPUs, 2048 elsewhere; 4096 needs 32 KiB of shared memory). |
 | `TORCH_VK_SUBGROUP=8`, `16` or `32` | tuning | Subgroup size for the `subgroup` kernels (default 16 for float32, 8 for float64), within the device's range. It applies to the cooperative-matrix kernel too, which needs 32: any other size the device runs turns cooperative matrices off. |

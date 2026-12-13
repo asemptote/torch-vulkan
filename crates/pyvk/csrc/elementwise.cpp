@@ -199,6 +199,13 @@ at::Tensor& nan_to_num_out(const at::Tensor& self, std::optional<double> nan, st
   if (at::isReducedFloatingType(self.scalar_type())) {
     // (the default replacements are the 16-bit dtype's extremes, not float32's)
     double top = self.scalar_type() == at::kHalf ? 65504.0 : static_cast<double>(std::numeric_limits<c10::BFloat16>::max());
+    // (the 16-bit unary kernel where there is one: one launch, the
+    // replacements rounded to the dtype on the way out, as the CPU's casts
+    // round them: M126)
+    if (is_vk(self) && is_vk(out) && storage_label(self.scalar_type()) != nullptr &&
+        param_unary_gpu(op::UNARY_NAN_TO_NUM, self, out, nan.value_or(0.0), posinf.value_or(top), neginf.value_or(-top))) {
+      return out;
+    }
     if (half_unary(self, out, [&](const at::Tensor& x) {
           return at::nan_to_num(x, nan.value_or(0.0), posinf.value_or(top), neginf.value_or(-top));
         })) {

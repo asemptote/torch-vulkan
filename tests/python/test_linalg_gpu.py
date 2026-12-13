@@ -380,16 +380,21 @@ def test_forced_routes(switch, sel):
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
-def test_lu_panel_routes():
-    # (developer switch: a dispatch per column for every panel; the LU tests
-    # above in a fresh process)
+@pytest.mark.parametrize("switches", [{"TORCH_VK_LU_PANEL_ROWS": "0"},
+                                      {"TORCH_VK_LU_PANEL_ROWS": "0", "TORCH_VK_LU_GROUPS": "3"},
+                                      {"TORCH_VK_LU_GROUPS": "1"}],
+                         ids=["columns", "three_groups", "one_group"])
+def test_lu_panel_routes(switches):
+    # (developer switches: a dispatch per column for every panel, and START
+    # and STEP on three workgroups or one, each taking several chunks of 32
+    # rows (M137); the LU tests above in a fresh process)
     import os
     import subprocess
     import sys
 
-    if "TORCH_VK_LU_PANEL_ROWS" in os.environ:
-        pytest.skip("the switch is set: the tests above take that route already")
+    if any(k in os.environ for k in switches):
+        pytest.skip("a switch is set: the tests above take that route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           "test_lu_panel_pivots or test_rectangular_lu"],
-                         env=dict(os.environ, TORCH_VK_LU_PANEL_ROWS="0"), capture_output=True, text=True, timeout=900)
+                         env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]

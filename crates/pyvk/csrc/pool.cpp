@@ -52,18 +52,51 @@ void launch(uint32_t op, at::ScalarType t, PoolParams& p, int64_t total, int64_t
   p.total = static_cast<uint32_t>(total);
   int64_t groups = std::min<int64_t>((total + kGroup - 1) / kGroup, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("pool_") + dtype_label(t), {op}, p, static_cast<uint32_t>(groups));
+  dispatch(std::string("pool_") + storage_label(t), {op}, p, static_cast<uint32_t>(groups));
 }
+
+bool half_float(at::ScalarType t) { return t == at::kHalf || t == at::kBFloat16; }
+
+// The dtypes pool.slang has: float32, float64, int64, and float16 / bfloat16
+// where the device stores them (its f16 and bf16 variants).
+bool pool_dtype(at::ScalarType t, bool integers) {
+  if (half_float(t)) return storage_label(t) != nullptr;
+  return t == at::kFloat || t == at::kDouble || (integers && t == at::kLong);
+}
+
+// x as pool.slang reads it: [planes, D, H, W], or channels last as
+// [N, D, H, W, C] (isz.w = C): the planes, their spatial sizes and the shape
+// of a result with spatial sizes `sizes`.
+struct Layout {
+  int64_t planes, channels;  // channels 0: [planes, D, H, W]
+  std::vector<int64_t> shape(at::IntArrayRef sizes) const {
+    if (channels == 0) return {planes, sizes[0], sizes[1], sizes[2]};
+    return {planes / channels, sizes[0], sizes[1], sizes[2], channels};
+  }
+};
+
+Layout layout_of(const at::Tensor& x, const char* what) {
+  TORCH_CHECK(x.dim() == 4 || x.dim() == 5, what, ": expected [planes, D, H, W] or channels-last [N, D, H, W, C]");
+  if (x.dim() == 4) return {x.size(0), 0};
+  return {x.size(0) * x.size(4), x.size(4)};
+}
+
+at::IntArrayRef spatial(const at::Tensor& x) { return x.sizes().slice(1, 3); }
 
 // x [planes, D, H, W] -> (values, indices) [planes, *output_size].
 std::tuple<at::Tensor, at::Tensor> max_pool_forward(const at::Tensor& x, at::IntArrayRef output_size,
                                                     at::IntArrayRef kernel_size, at::IntArrayRef stride,
                                                     at::IntArrayRef padding, at::IntArrayRef dilation) {
-  TORCH_CHECK(x.dim() == 4 && (x.scalar_type() == at::kFloat || x.scalar_type() == at::kDouble ||
-                                x.scalar_type() == at::kLong),
-              "max_pool_forward: expected a float32/float64/int64 [planes, D, H, W] tensor");
+  at::ScalarType t = x.scalar_type();
+  TORCH_CHECK(half_float(t) || pool_dtype(t, true),
+              "max_pool_forward: expected a floating-point or int64 tensor");
+  if (!pool_dtype(t, true)) {  // (16-bit floats on a device without their storage)
+    auto [v, i] = max_pool_forward(x.to(at::kFloat), output_size, kernel_size, stride, padding, dilation);
+    return {v.to(t), i};
+  }
+  Layout l = layout_of(x, "max_pool_forward");
   at::Tensor in = x.contiguous();
-  std::vector<int64_t> shape = {x.size(0), output_size[0], output_size[1], output_size[2]};
+  std::vector<int64_t> shape = l.shape(output_size);
   at::Tensor out = at::empty(shape, x.options());
   at::Tensor idx = at::empty(shape, x.options().dtype(at::kLong));
   if (out.numel() == 0) {
@@ -73,8 +106,9 @@ std::tuple<at::Tensor, at::Tensor> max_pool_forward(const at::Tensor& x, at::Int
   p.a = gpu_address(in);
   p.out = gpu_address_out(out);
   p.idx = gpu_address_out(idx);
-  set_window(p, in.sizes().slice(1), output_size, kernel_size, stride, padding, dilation);
-  launch(op::POOL_MAX_FORWARD, x.scalar_type(), p, out.numel(), in.numel());
+  set_window(p, spatial(in), output_size, kernel_size, stride, padding, dilation);
+  p.isz[3] = static_cast<uint32_t>(l.channels);
+  launch(op::POOL_MAX_FORWARD, t, p, out.numel(), in.numel());
   return {out, idx};
 }
 
@@ -82,11 +116,17 @@ std::tuple<at::Tensor, at::Tensor> max_pool_forward(const at::Tensor& x, at::Int
 at::Tensor max_pool_backward(const at::Tensor& grad_output, const at::Tensor& indices, at::IntArrayRef input_size,
                              at::IntArrayRef kernel_size, at::IntArrayRef stride, at::IntArrayRef padding,
                              at::IntArrayRef dilation) {
-  TORCH_CHECK(grad_output.dim() == 4 && indices.sizes() == grad_output.sizes() && indices.scalar_type() == at::kLong &&
-                  (grad_output.scalar_type() == at::kFloat || grad_output.scalar_type() == at::kDouble),
-              "max_pool_backward: expected float32/float64 grad_output and int64 indices [planes, D, H, W]");
+  at::ScalarType t = grad_output.scalar_type();
+  TORCH_CHECK(indices.sizes() == grad_output.sizes() && indices.scalar_type() == at::kLong &&
+                  (half_float(t) || pool_dtype(t, false)),
+              "max_pool_backward: expected floating-point grad_output and int64 indices of its shape");
+  if (!pool_dtype(t, false)) {
+    return max_pool_backward(grad_output.to(at::kFloat), indices, input_size, kernel_size, stride, padding, dilation)
+        .to(t);
+  }
+  Layout l = layout_of(grad_output, "max_pool_backward");
   at::Tensor g = grad_output.contiguous(), i = indices.contiguous();
-  at::Tensor gin = at::empty({g.size(0), input_size[0], input_size[1], input_size[2]}, g.options());
+  at::Tensor gin = at::empty(l.shape(input_size), g.options());
   if (gin.numel() == 0) {
     return gin;
   }
@@ -94,8 +134,9 @@ at::Tensor max_pool_backward(const at::Tensor& grad_output, const at::Tensor& in
   p.a = gpu_address(g);
   p.out = gpu_address_out(gin);
   p.idx = gpu_address(i);
-  set_window(p, input_size, g.sizes().slice(1), kernel_size, stride, padding, dilation);
-  launch(op::POOL_MAX_BACKWARD, g.scalar_type(), p, gin.numel(), g.numel());
+  set_window(p, input_size, spatial(g), kernel_size, stride, padding, dilation);
+  p.isz[3] = static_cast<uint32_t>(l.channels);
+  launch(op::POOL_MAX_BACKWARD, t, p, gin.numel(), g.numel());
   return gin;
 }
 
@@ -111,11 +152,16 @@ void set_avg(PoolParams& p, int64_t divisor_override, bool count_include_pad, bo
 at::Tensor avg_pool_forward(const at::Tensor& x, at::IntArrayRef output_size, at::IntArrayRef kernel_size,
                             at::IntArrayRef stride, at::IntArrayRef padding, int64_t divisor_override,
                             bool count_include_pad, bool truncate) {
-  TORCH_CHECK(x.dim() == 4 && (x.scalar_type() == at::kFloat || x.scalar_type() == at::kDouble ||
-                                x.scalar_type() == at::kLong),
-              "avg_pool_forward: expected a float32/float64/int64 [planes, D, H, W] tensor");
+  at::ScalarType t = x.scalar_type();
+  TORCH_CHECK(half_float(t) || pool_dtype(t, true), "avg_pool_forward: expected a floating-point or int64 tensor");
+  if (!pool_dtype(t, true)) {
+    return avg_pool_forward(x.to(at::kFloat), output_size, kernel_size, stride, padding, divisor_override,
+                            count_include_pad, truncate)
+        .to(t);
+  }
+  Layout l = layout_of(x, "avg_pool_forward");
   at::Tensor in = x.contiguous();
-  at::Tensor out = at::empty({x.size(0), output_size[0], output_size[1], output_size[2]}, x.options());
+  at::Tensor out = at::empty(l.shape(output_size), x.options());
   if (out.numel() == 0) {
     return out;
   }
@@ -123,9 +169,10 @@ at::Tensor avg_pool_forward(const at::Tensor& x, at::IntArrayRef output_size, at
   p.a = gpu_address(in);
   p.out = gpu_address_out(out);
   int64_t ones[] = {1, 1, 1};
-  set_window(p, in.sizes().slice(1), output_size, kernel_size, stride, padding, ones);
+  set_window(p, spatial(in), output_size, kernel_size, stride, padding, ones);
+  p.isz[3] = static_cast<uint32_t>(l.channels);
   set_avg(p, divisor_override, count_include_pad, truncate);
-  launch(op::POOL_AVG_FORWARD, x.scalar_type(), p, out.numel(), in.numel());
+  launch(op::POOL_AVG_FORWARD, t, p, out.numel(), in.numel());
   return out;
 }
 
@@ -133,11 +180,16 @@ at::Tensor avg_pool_forward(const at::Tensor& x, at::IntArrayRef output_size, at
 at::Tensor avg_pool_backward(const at::Tensor& grad_output, at::IntArrayRef input_size, at::IntArrayRef kernel_size,
                              at::IntArrayRef stride, at::IntArrayRef padding, int64_t divisor_override,
                              bool count_include_pad) {
-  TORCH_CHECK(grad_output.dim() == 4 &&
-                  (grad_output.scalar_type() == at::kFloat || grad_output.scalar_type() == at::kDouble),
-              "avg_pool_backward: expected a float32/float64 [planes, D, H, W] grad_output");
+  at::ScalarType t = grad_output.scalar_type();
+  TORCH_CHECK(half_float(t) || pool_dtype(t, false), "avg_pool_backward: expected a floating-point grad_output");
+  if (!pool_dtype(t, false)) {
+    return avg_pool_backward(grad_output.to(at::kFloat), input_size, kernel_size, stride, padding, divisor_override,
+                             count_include_pad)
+        .to(t);
+  }
+  Layout l = layout_of(grad_output, "avg_pool_backward");
   at::Tensor g = grad_output.contiguous();
-  at::Tensor gin = at::empty({g.size(0), input_size[0], input_size[1], input_size[2]}, g.options());
+  at::Tensor gin = at::empty(l.shape(input_size), g.options());
   if (gin.numel() == 0) {
     return gin;
   }
@@ -145,9 +197,10 @@ at::Tensor avg_pool_backward(const at::Tensor& grad_output, at::IntArrayRef inpu
   p.a = gpu_address(g);
   p.out = gpu_address_out(gin);
   int64_t ones[] = {1, 1, 1};
-  set_window(p, input_size, g.sizes().slice(1), kernel_size, stride, padding, ones);
+  set_window(p, input_size, spatial(g), kernel_size, stride, padding, ones);
+  p.isz[3] = static_cast<uint32_t>(l.channels);
   set_avg(p, divisor_override, count_include_pad, false);
-  launch(op::POOL_AVG_BACKWARD, g.scalar_type(), p, gin.numel(), g.numel());
+  launch(op::POOL_AVG_BACKWARD, t, p, gin.numel(), g.numel());
   return gin;
 }
 

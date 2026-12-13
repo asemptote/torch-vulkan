@@ -20,7 +20,9 @@
 // at [i * ld + j]); pivots (1-based, absolute) at piv + z * spiv, the first
 // zero pivot (1-based) into info[z]. With UNIT, no pivoting (pivots j + 1).
 //
-// OP (GETRF_*), grid (groups, batch) with RW rows per workgroup:
+// OP (GETRF_*), grid (groups, batch) with `chunks` chunks of RW rows per
+// workgroup (M137: few workgroups for tall panels, as each STEP's every
+// workgroup reduces every workgroup's candidate):
 //   START  positions = rows, and per workgroup the best candidate of column k
 //          over its rows (pval, pidx: value, then position and row)
 //   STEP   step j: every workgroup reduces the candidates (the same order in
@@ -76,7 +78,7 @@ struct Params
     uint j;
     uint spiv;
     uint groups;
-    uint pad;
+    uint chunks;  // START and STEP: RW-row chunks per workgroup
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -157,24 +159,26 @@ uint pow2_at_least(uint x)
 void start(uint t, uint gx, uint z)
 {
     T* a = p.a + z * p.sa;
-    uint m = p.rows, k = p.k;
-    uint r = k + gx * RW + t;
-    uint rr = min(r, m - 1);
-    if (t < RW)
+    uint m = p.rows, k = p.k, n = RW * p.chunks;
+    uint base = k + gx * n;
+    R bv = R(-1);
+    int bpos = NONE, brow = 0;
+    for (uint i = t; i < n && base + i < m; i += WG)
     {
-        R v = R(-1);
-        int pos = NONE;
-        if (r < m)
+        uint r = base + i;
+        p.pos[(z * 2) * m + r] = int(r);
+        R v = mag1(a[r * p.ld + k]);
+        if (better(v, int(r), bv, bpos))
         {
-            p.pos[(z * 2) * m + r] = int(r);
-            v = mag1(a[rr * p.ld + k]);
-            pos = int(r);
+            bv = v;
+            bpos = int(r);
+            brow = int(r);
         }
-        sv[t] = v;
-        sp[t] = pos;
-        sr[t] = int(rr);
     }
-    reduce_best(t, RW);
+    sv[t] = bv;
+    sp[t] = bpos;
+    sr[t] = brow;
+    reduce_best(t, WG);
     put_candidate(t, gx, z, 0);
 }
 
@@ -185,26 +189,17 @@ void step(uint t, uint gx, uint z)
     uint par = (j - k) & 1u;
     int* cur = p.pos + (z * 2 + par) * m;
     int* nxt = p.pos + (z * 2 + 1 - par) * m;
-    // this thread's part of its row, loaded first (it does not depend on
-    // the pivot): lane `lane` has columns j + 1 + lane + LANES i
+    // lane `lane` of rows base + rl + RW q, q < chunks: columns j + 1 + lane + LANES i
     uint rl = t / LANES, lane = t % LANES;
-    uint r = k + gx * RW + rl;
-    bool valid = r < m;
-    uint rr = min(r, m - 1);
-    int pc = cur[rr];
-    T aj = a[rr * ld + j];
-    T x[MAXC];
-    [ForceUnroll]
-    for (uint i = 0; i < MAXC; i++)
-        x[i] = a[rr * ld + min(j + 1 + lane + LANES * i, cend - 1)];
+    uint n = RW * p.chunks, base = k + gx * n;
     // the pivot: the best of the workgroups' candidates
-    uint groups = (m - k + RW - 1) / RW;
+    uint groups = (m - k + n - 1) / n;
     {
         R bv = R(-1);
         int bpos = NONE, brow = 0;
         for (uint g = t; g < groups; g += WG)
         {
-            uint at = (z * 2 + par) * p.groups + min(g, groups - 1);
+            uint at = (z * 2 + par) * p.groups + g;
             R v = p.pval[at];
             int pos = p.pidx[2 * at];
             if (better(v, pos, bv, bpos))
@@ -234,36 +229,62 @@ void step(uint t, uint gx, uint z)
             p.info[z] = int(j) + 1;
     }
     // rows at positions >= j other than the pivot's (the row at j moves to
-    // q): l = a[r, j] / pivot (every lane of the row alike), then the update
-    bool active = valid && pc >= int(j) && rr != prow && !zero;
-    T l = active ? dv(aj, pivot) : ZERO;
-    int np = rr == prow ? int(j) : (pc == int(j) ? int(q) : pc);
-    if (lane == 0 && valid)
+    // q): l = a[r, j] / pivot (every lane of the row alike), then the update;
+    // lane 0 keeps the best candidate for column j + 1 (rows at positions > j)
+    R bv = R(-1);
+    int bpos = NONE, brow = 0;
+    for (uint c0 = 0; c0 < p.chunks; c0++)
     {
-        if (active)
-            a[rr * ld + j] = l;
-        nxt[rr] = np;
-    }
-    [ForceUnroll]
-    for (uint i = 0; i < MAXC; i++)
-    {
-        uint c = j + 1 + lane + LANES * i;
-        if (c < cend && active)
+        uint r = base + rl + RW * c0;
+        if (r >= m)
+            break;
+        int pc = cur[r];
+        int np = r == prow ? int(j) : (pc == int(j) ? int(q) : pc);
+        if (lane == 0)
+            nxt[r] = np;
+        if (pc < int(j))
+            continue;
+        bool active = r != prow && !zero;
+        T l = active ? dv(a[r * ld + j], pivot) : ZERO;
+        if (lane == 0 && active)
+            a[r * ld + j] = l;
+        T x0 = ZERO;
+        [ForceUnroll]
+        for (uint i = 0; i < MAXC; i++)
         {
-            x[i] = x[i] - mul(l, a[prow * ld + c]);
-            a[rr * ld + c] = x[i];
+            uint c = j + 1 + lane + LANES * i;
+            if (c < cend)
+            {
+                T x = a[r * ld + c];
+                if (active)
+                {
+                    x = x - mul(l, a[prow * ld + c]);
+                    a[r * ld + c] = x;
+                }
+                if (i == 0)
+                    x0 = x;
+            }
+        }
+        if (lane == 0 && np > int(j) && j + 1 < cend)
+        {
+            R v = mag1(x0);
+            if (better(v, np, bv, bpos))
+            {
+                bv = v;
+                bpos = np;
+                brow = int(r);
+            }
         }
     }
-    // candidates for column j + 1 (lane 0 holds it): rows at positions > j
+    // candidates for column j + 1
     if (j + 1 < cend)
     {
         barrier();  // (sv: everyone has read the pivot)
         if (lane == 0)
         {
-            bool cand = valid && np > int(j);
-            sv[rl] = cand ? mag1(x[0]) : R(-1);
-            sp[rl] = cand ? np : NONE;
-            sr[rl] = int(rr);
+            sv[rl] = bv;
+            sp[rl] = bpos;
+            sr[rl] = brow;
         }
         reduce_best(t, RW);
         put_candidate(t, gx, z, 1 - par);
