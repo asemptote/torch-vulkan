@@ -218,42 +218,157 @@ double3 cr64_exp_w(double3 r)
     return wt;
 }
 
+// 2^(j1/64) 2^(j2/4096) as a double-double (to 2^-104) and as a triple
+double2 cr64_exp_t(int j1, int j2)
+{
+    return dd_mul(cr64_d2(CR64_EXP_T1[3 * j1], CR64_EXP_T1[3 * j1 + 1]),
+                  cr64_d2(CR64_EXP_T2[3 * j2], CR64_EXP_T2[3 * j2 + 1]));
+}
+
+double3 cr64_exp_t3(int j1, int j2)
+{
+    return td_mul(cr64_d3(CR64_EXP_T1[3 * j1], CR64_EXP_T1[3 * j1 + 1], CR64_EXP_T1[3 * j1 + 2]),
+                  cr64_d3(CR64_EXP_T2[3 * j2], CR64_EXP_T2[3 * j2 + 1], CR64_EXP_T2[3 * j2 + 2]));
+}
+
+// 2^(k/4096) e^r for r = hi + lo, |r| < 2^-13.4 (the fast path, with Ziv's
+// test): e^r - 1 = r + p, p = r^2/2 + ... + r^5/120 (< 2^-28) in double, its
+// rounding under 2^-80; y = T (1 + q) = T + T q
+double cr64_exp_tail(double2 r, int k, out bool ok)
+{
+    double rh = r.x;
+    double p = (rh * rh) * (0.5l + rh * (cr64_d(CR64_INV_FACT[3 * 3]) + rh * (cr64_d(CR64_INV_FACT[3 * 4])
+                                                                             + rh * cr64_d(CR64_INV_FACT[3 * 5]))));
+    double2 q = cr64_fast_two_sum(rh, r.y + p);
+    double2 t = cr64_exp_t((k >> 6) & 63, k & 63);
+    double2 tq = dd_mul(t, q);
+    double2 y = cr64_two_sum(t.x, tq.x);
+    y = cr64_fast_two_sum(y.x, (y.y + tq.y) + t.y);
+    return cr64_round(double3(y.x, y.y, 0.0l), k >> 12, 5.29395592033937977e-23l, ok);  // 2^-74 (the error is under 2^-78)
+}
+
+// the same for r as a triple (the slow path)
+double cr64_exp_tail_slow(double3 r, int k)
+{
+    bool ok;
+    return cr64_round(td_mul(cr64_exp_t3((k >> 6) & 63, k & 63), cr64_exp_w(r)), k >> 12, 0.0l, ok);
+}
+
+// x = k ln2/4096 + r, k = 4096 e + 64 j1 + j2, |r| <= ln2/8192 (2^-13.5):
+// r as hi + lo (slow = false) or as a triple. ln2/4096 = C1 + C2 + C3 + C4,
+// C1 and C2 with 30 bits: k C1 and k C2 are exact (|k| < 2^23), and x - k C1
+// is exact (k C1 is near x).
+double3 cr64_exp_reduce(double x, double kf, bool slow)
+{
+    double a = x - kf * cr64_d(CR64_EXP_C[0]);
+    double kc2 = kf * cr64_d(CR64_EXP_C[1]);
+    if (slow)
+    {
+        double2 p3 = cr64_two_prod(kf, cr64_d(CR64_EXP_C[2]));
+        double3 rt = td_add(double3(a, 0.0l, 0.0l), double3(-kc2, 0.0l, 0.0l));
+        return td_add(rt, double3(-p3.x, -p3.y, -(kf * cr64_d(CR64_EXP_C[3]))));
+    }
+    double2 r = cr64_two_sum(a, -kc2);
+    return td_of(cr64_two_sum(r.x, r.y - kf * cr64_d(CR64_EXP_C[2])));
+}
+
 double exp_cr64(double x)
 {
     if (isnan(x)) return x + x;
     if (x > 709.782712893383973096l) return f64_inf();  // (0x40862e42fefa39ef: the largest x with a finite e^x)
     if (x < -745.2l) return 0.0l;                       // (e^x < 2^-1075, half the smallest subnormal)
     if (abs(x) < 5.5511151231257827e-17l) return 1.0l;  // |x| < 2^-54
-    // x = k ln2/4096 + r, k = 4096 e + 64 j1 + j2, |r| <= ln2/8192 (2^-13.5)
     double kf = floor(x * cr64_d(CR64_EXP_C[4]) + 0.5l);
     int k = int(kf);
-    int j2 = k & 63, j1 = (k >> 6) & 63, e = k >> 12;
-    double a = x - kf * cr64_d(CR64_EXP_C[0]);  // exact: k C1 has 53 bits (|k| < 2^23), and is near x
-    double kc2 = kf * cr64_d(CR64_EXP_C[1]);    // exact
-    double2 r = cr64_two_sum(a, -kc2);
-    r = cr64_two_sum(r.x, r.y - kf * cr64_d(CR64_EXP_C[2]));
-    // q = e^r - 1 = r + p, p = r^2/2 + r^3/6 + ... (< 2^-28) in double: its
-    // rounding is under 2^-80
-    double rh = r.x;
-    double p = (rh * rh) * (0.5l + rh * (cr64_d(CR64_INV_FACT[3 * 3]) + rh * (cr64_d(CR64_INV_FACT[3 * 4])
-                                                                             + rh * cr64_d(CR64_INV_FACT[3 * 5]))));
-    double2 q = cr64_fast_two_sum(rh, r.y + p);
-    // y = T (1 + q) = T + T q, T = 2^(j1/64) 2^(j2/4096) to 2^-104
-    double2 t = dd_mul(cr64_d2(CR64_EXP_T1[3 * j1], CR64_EXP_T1[3 * j1 + 1]),
-                       cr64_d2(CR64_EXP_T2[3 * j2], CR64_EXP_T2[3 * j2 + 1]));
-    double2 tq = dd_mul(t, q);
-    double2 y = cr64_two_sum(t.x, tq.x);
-    y = cr64_fast_two_sum(y.x, (y.y + tq.y) + t.y);
     bool ok;
-    double res = cr64_round(double3(y.x, y.y, 0.0l), e, 5.29395592033937977e-23l, ok);  // 2^-74 (the error is under 2^-78)
+    double res = cr64_exp_tail(cr64_exp_reduce(x, kf, false).xy, k, ok);
     if (ok) return res;
-    // the slow path: r and T as triples
-    double2 p3 = cr64_two_prod(kf, cr64_d(CR64_EXP_C[2]));
-    double3 rt = td_add(double3(a, 0.0l, 0.0l), double3(-kc2, 0.0l, 0.0l));
-    rt = td_add(rt, double3(-p3.x, -p3.y, -(kf * cr64_d(CR64_EXP_C[3]))));
-    double3 tt = td_mul(cr64_d3(CR64_EXP_T1[3 * j1], CR64_EXP_T1[3 * j1 + 1], CR64_EXP_T1[3 * j1 + 2]),
-                        cr64_d3(CR64_EXP_T2[3 * j2], CR64_EXP_T2[3 * j2 + 1], CR64_EXP_T2[3 * j2 + 2]));
-    return cr64_round(td_mul(tt, cr64_exp_w(rt)), e, 0.0l, ok);
+    return cr64_exp_tail_slow(cr64_exp_reduce(x, kf, true), k);
+}
+
+// 2^x = 2^(k/4096) e^(r' ln 2), r' = x - k/4096 (exact, |r'| <= 2^-13)
+double exp2_cr64(double x)
+{
+    if (isnan(x)) return x + x;
+    if (x >= 1024.0l) return f64_inf();
+    if (x <= -1075.0l) return 0.0l;  // (2^-1075 is half of 2^-1074: to even)
+    if (abs(x) < 5.5511151231257827e-17l) return 1.0l;  // |x| < 2^-54
+    double kf = floor(x * 4096.0l + 0.5l);
+    int k = int(kf);
+    double rp = x - kf * 2.44140625e-4l;  // exact
+    double3 l = cr64_d3(CR64_LN2_T[0], CR64_LN2_T[1], CR64_LN2_T[2]);
+    double2 p = cr64_two_prod(rp, l.x);
+    bool ok;
+    double res = cr64_exp_tail(cr64_fast_two_sum(p.x, p.y + rp * l.y), k, ok);
+    if (ok) return res;
+    return cr64_exp_tail_slow(td_mul(double3(rp, 0.0l, 0.0l), l), k);
+}
+
+// e^r - 1 for r = hi + lo, |r| < 2^-13.4, accurate relative to itself (about
+// 2^-80): r + r^2/2 as a double-double, r^3 (1/6 + r/24 + r^2/120 + r^3/720)
+// in double
+double2 cr64_expm1_q(double2 r)
+{
+    double rh = r.x;
+    double2 s2 = cr64_two_prod(rh, rh);
+    double p3 = (rh * s2.x) * (cr64_d(CR64_INV_FACT[3 * 3]) + rh * (cr64_d(CR64_INV_FACT[3 * 4])
+                    + rh * (cr64_d(CR64_INV_FACT[3 * 5]) + rh * cr64_d(CR64_INV_FACT[3 * 6]))));
+    double2 t = cr64_two_sum(rh, 0.5l * s2.x);
+    return cr64_fast_two_sum(t.x, t.y + ((r.y + (0.5l * s2.y + rh * r.y)) + p3));
+}
+
+// e^x - 1 for |x| < 2^-10 as a triple (the slow path): x + x^2 w,
+// w = 1/2 + x/6 + ...: 1/8!..1/13! in double, 1/4!..1/7! double-double,
+// 1/2 and 1/3! triple
+double3 cr64_expm1_slow(double x)
+{
+    double v = 0.0l;
+    [ForceUnroll]
+    for (int k = 13; k >= 8; k--)
+        v = cr64_d(CR64_INV_FACT[3 * k]) + x * v;
+    double2 w = double2(v, 0.0l);
+    double2 xx = double2(x, 0.0l);
+    [ForceUnroll]
+    for (int k = 7; k >= 4; k--)
+        w = dd_add(cr64_inv_fact(k).xy, dd_mul(xx, w));
+    double3 xt = double3(x, 0.0l, 0.0l);
+    double3 wt = td_of(w);
+    wt = td_add(cr64_inv_fact(3), td_mul(xt, wt));
+    wt = td_add(cr64_inv_fact(2), td_mul(xt, wt));
+    return td_add(xt, td_mul(td_of(cr64_two_prod(x, x)), wt));
+}
+
+// e^x - 1 = 2^e (T (1 + q) - 2^-e), T = 2^(j1/64) 2^(j2/4096): T - 2^-e by
+// a two-sum (exact), so the cancellation near 0 loses nothing (for k = 0 the
+// result is q itself). The slow path takes the series on x for |x| < 2^-10,
+// where T e^r - 1 in triple-double is not accurate enough relative to the
+// result.
+double expm1_cr64(double x)
+{
+    if (isnan(x)) return x + x;
+    if (x > 709.782712893383973096l) return f64_inf();  // (as exp: the -1 cannot move it)
+    if (x < -37.5l) return -1.0l;                       // e^x < 2^-54: -1 + e^x rounds to -1
+    if (abs(x) < 5.5511151231257827e-17l) return x;     // |x| < 2^-54: x + x^2/2 rounds to x
+    double kf = floor(x * cr64_d(CR64_EXP_C[4]) + 0.5l);
+    int k = int(kf);
+    int e = k >> 12;  // e in [-55, 1023]
+    // 2^-e (dropped for e > 1021, where it is below 2^-1021 of the rest)
+    double sub = e <= 1021 ? bit_cast<double>(uint64_t(1023 - e) << 52) : 0.0l;
+    // 2^e as two factors, each a normal double
+    double p1 = bit_cast<double>(uint64_t(1023 + e / 2) << 52), p2 = bit_cast<double>(uint64_t(1023 + e - e / 2) << 52);
+    double2 t = cr64_exp_t((k >> 6) & 63, k & 63);
+    double2 q = cr64_expm1_q(cr64_exp_reduce(x, kf, false).xy);
+    double2 d = dd_add(dd_add(cr64_two_sum(t.x, -sub), double2(t.y, 0.0l)), dd_mul(t, q));
+    bool ok;
+    double res = cr64_round_any(d, 5.29395592033937977e-23l, ok);  // 2^-74
+    if (ok) return (res * p1) * p2;  // (exact: the result is normal)
+    double3 st;
+    if (abs(x) < 9.765625e-4l)
+        st = cr64_expm1_slow(x);
+    else
+        st = td_add(td_mul(cr64_exp_t3((k >> 6) & 63, k & 63), cr64_exp_w(cr64_exp_reduce(x, kf, true))),
+                    double3(-sub, 0.0l, 0.0l));
+    return (cr64_round3(st.x, st.y, st.z) * p1) * p2;
 }
 
 // ---------------------------------------------------------------- ln x
@@ -345,15 +460,54 @@ double3 cr64_ln(double x, bool slow)
     return td_of(dd_add_quick(dd_add_quick(el, dd_add_quick(lt1.xy, lt2.xy)), lp));
 }
 
-double log_cr64(double x)
+// ln x (k = 0), log2 x (k = 1) or log10 x (k = 2): ln x times 1/ln 2 or
+// 1/ln 10 (double-double on the fast path, triple-double on the slow one)
+double cr64_log_k(double x, int k)
 {
     if (isnan(x) || x == f64_inf()) return x + x;
     if (x == 0.0l) return -f64_inf();
     if (x < 0.0l) return f64_nan();
     if (x == 1.0l) return 0.0l;
+    double3 kt = k == 1 ? cr64_d3(CR64_INV_LN2[0], CR64_INV_LN2[1], CR64_INV_LN2[2])
+                        : cr64_d3(CR64_INV_LN10[0], CR64_INV_LN10[1], CR64_INV_LN10[2]);
     bool ok;
-    double res = cr64_round_any(cr64_ln(x, false).xy, 2.11758236813575e-22l, ok);  // 2^-72
+    double2 s = cr64_ln(x, false).xy;
+    if (k != 0) s = dd_mul(s, kt.xy);
+    double res = cr64_round_any(s, 2.11758236813575e-22l, ok);  // 2^-72
     if (ok) return res;
     double3 st = cr64_ln(x, true);
+    if (k != 0) st = td_mul(st, kt);
+    return cr64_round3(st.x, st.y, st.z);
+}
+
+double log_cr64(double x) { return cr64_log_k(x, 0); }
+double log2_cr64(double x) { return cr64_log_k(x, 1); }
+double log10_cr64(double x) { return cr64_log_k(x, 2); }
+
+// ln(1 + x): 1 + x = a + b exactly (two-sum), ln(a + b) = ln a + ln(1 + d),
+// d = b / a (|d| <= 2^-53) as a double-double, ln(1 + d) = d - d^2/2. The
+// slow path takes the series on x itself for |x| < 2^-7 (d - d^2/2 is not
+// accurate enough there relative to the result).
+double log1p_cr64(double x)
+{
+    if (isnan(x)) return x + x;
+    if (x == -1.0l) return -f64_inf();
+    if (x < -1.0l) return f64_nan();
+    if (x == f64_inf()) return x;
+    if (abs(x) < 5.5511151231257827e-17l) return x;  // |x| < 2^-54: x - x^2/2 rounds to x
+    double2 a = cr64_two_sum(1.0l, x);
+    double q = a.y / a.x;
+    double q2 = 0.0l;  // (for a > 2^995, |d| < 2^-995: its double is plenty, and Dekker's split would overflow)
+    if (a.x < 4.0e299l)
+    {
+        double2 pq = cr64_two_prod(q, a.x);
+        q2 = ((a.y - pq.x) - pq.y) / a.x;  // (a.y - pq.x exact: pq.x is within a few ulps of a.y)
+    }
+    double2 d = cr64_fast_two_sum(q, q2 - 0.5l * q * q);
+    bool ok;
+    double res = cr64_round_any(dd_add(cr64_ln(a.x, false).xy, d), 2.11758236813575e-22l, ok);  // 2^-72
+    if (ok) return res;
+    double3 st = abs(x) < 0.0078125l ? cr64_log1p_slow(double2(x, 0.0l))
+                                     : td_add(cr64_ln(a.x, true), double3(d.x, d.y, 0.0l));
     return cr64_round3(st.x, st.y, st.z);
 }

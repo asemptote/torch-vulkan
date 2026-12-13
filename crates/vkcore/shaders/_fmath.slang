@@ -440,11 +440,11 @@ double m_expm1(double x) { return expm1_64(x); }
 double m_log(double x) { return log64(x); }
 double m_exp_cr(double x) { return exp_cr64(x); }
 double m_log_cr(double x) { return log_cr64(x); }
-double m_exp2_cr(double x) { return exp2_64(x); }
-double m_log2_cr(double x) { return log2_64(x); }
-double m_log10_cr(double x) { return log10_64(x); }
-double m_expm1_cr(double x) { return expm1_64(x); }
-double m_log1p_cr(double x) { return log1p64(x); }
+double m_exp2_cr(double x) { return exp2_cr64(x); }
+double m_log2_cr(double x) { return log2_cr64(x); }
+double m_log10_cr(double x) { return log10_cr64(x); }
+double m_expm1_cr(double x) { return expm1_cr64(x); }
+double m_log1p_cr(double x) { return log1p_cr64(x); }
 double m_log2(double x) { return log2_64(x); }
 double m_log10(double x) { return log10_64(x); }
 double m_log1p(double x) { return log1p64(x); }

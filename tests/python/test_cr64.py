@@ -1,4 +1,5 @@
-"""Correctly rounded float64 exp and log (shaders/_cr64.slang, #54): a sample
+"""Correctly rounded float64 exp, exp2, expm1, log, log2, log10 and log1p
+(shaders/_cr64.slang, #54): a sample
 of inputs, the special values and the edges of the ranges, against mpmath's
 result rounded once. tools/dev/cr64_check.py checks larger samples."""
 
@@ -30,10 +31,21 @@ EDGES = {
             5e-324, -5e-324, 700.0, -700.0,
             # within 2^-106 of a rounding boundary next to 1 (e^x = 1 + x + x^2/2 + ...): the slow path decides
             2.0**-53 - 2.0**-106, 2.0**-53 + 2.0**-105, -(2.0**-54), -(2.0**-54 + 2.0**-106)],
+    # 1024 and below; -1075 (half of 2^-1074) and above; -1074, -1022 and around
+    "exp2": [1024 - 2.0**-42, 1023.5, -1074.0, -1074.5, -1075 + 2.0**-42, -1022.0, -1022.5, -1021.75, 3.0, -3.0,
+             0.5, -0.5, 2.0**-54, -(2.0**-54), 2.0**-53, 1e-300, 5e-324, 52.0, 1023.0],
+    "expm1": [f64(0x40862E42FEFA39EF), -37.5, -37.4, -38.0, -36.7, 2.0**-54, -(2.0**-54), 2.0**-53, -(2.0**-53),
+              2.0**-10, -(2.0**-10), 2.0**-10 + 2.0**-60, 0.6931471805599453, -0.6931471805599453, 1e-300, 5e-324,
+              -5e-324, 1.0, -1.0, 2.0**-52, 3e-5, -3e-5],
+    "log1p": [-1 + 2.0**-53, -0.5, -(2.0**-54), 2.0**-53, -(2.0**-53), 1e300, 1.7976931348623157e308, 5e-324, -5e-324,
+              2.0**-7, -(2.0**-7), 1.718281828459045, 1.0, 2.0**53, 2.0**53 + 2, 3e299, 5e299, 1e-10, -1e-10],
     "log": [5e-324, f64(0x000FFFFFFFFFFFFF), 2.2250738585072014e-308, 1.7976931348623157e308, f64(0x3FEFFFFFFFFFFFFF),
             f64(0x3FF0000000000001), 1 + 2.0**-7, 1 - 2.0**-8, 1 + 2.0**-6, 1 - 2.0**-7, 2.718281828459045, 2.0, 0.5,
             10.0, 1.5, 0.75, 1e-300, 1e300, 3.0, 0.1],
 }
+POWERS = [2.0**k for k in range(-1074, 1024, 37)] + [10.0**k for k in range(-20, 23)]
+EDGES["log2"] = EDGES["log"] + POWERS
+EDGES["log10"] = EDGES["log"] + POWERS
 FNS = list(EDGES)
 
 
@@ -50,10 +62,14 @@ def test_correctly_rounded(fn):
 @pytest.mark.parametrize("fn", FNS)
 def test_special_values(fn):
     inf, nan = float("inf"), float("nan")
-    x = torch.tensor([0.0, -0.0, inf, -inf, nan, -1.0, 1.0, -5e-324, -3.5, -1e300, 1000.0, -1000.0],
+    x = torch.tensor([0.0, -0.0, inf, -inf, nan, -1.0, 1.0, -5e-324, -3.5, -1e300, 1000.0, -1000.0, -2.0],
                      dtype=torch.float64)
     with on_gpu():
         got = getattr(torch, fn)(x.to("vk")).cpu()
     want = getattr(torch, fn)(x)
+    # the CPU's own finite results may be off (its log1p(-2^-1074) is 0): those from mpmath
+    for i, v in enumerate(x.tolist()):
+        if torch.isfinite(want[i]) and x[i] != 0 and torch.isfinite(x[i]):
+            want[i] = cr64_check.exact(fn, v)
     torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
-    assert not torch.signbit(got[6])  # exp(-0) = 1, log(1) = +0
+    assert torch.equal(torch.signbit(got), torch.signbit(want))  # (log(1) = +0, expm1(-0) = -0, ...)

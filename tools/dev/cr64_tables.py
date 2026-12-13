@@ -84,6 +84,10 @@ def main():
     l4 = rnd(ln2 - l1 - l2 - l3)
     out.append("// ln 2 = L1 + L2 + L3 + L4 (L1 and L2 with 42 significant bits)")
     out.append(f"static const uint64_t CR64_LN2[4] = {{ {hexes([l1, l2, l3, l4])} }};")
+    # exp2, log2, log10: ln 2, 1/ln 2 and 1/ln 10 as plain triples
+    out.append(f"static const uint64_t CR64_LN2_T[3] = {{ {hexes(split(ln2))} }};")
+    out.append(f"static const uint64_t CR64_INV_LN2[3] = {{ {hexes(split(1 / ln2))} }};")
+    out.append(f"static const uint64_t CR64_INV_LN10[3] = {{ {hexes(split(1 / mpmath.log(10)))} }};")
     # m in [0.75, 1.5): bin i of the significand's top 7 bits (m in [1, 2)),
     # halved for i >= 64; c1 ~ 1 / (the bin's centre) to 26 bits (1 for the
     # bins either side of 1, i = 0 and 127), and -ln(c1) as a triple

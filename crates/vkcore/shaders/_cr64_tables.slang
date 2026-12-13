@@ -160,6 +160,9 @@ static const uint64_t CR64_INV_FACT[48] = {
 };
 // ln 2 = L1 + L2 + L3 + L4 (L1 and L2 with 42 significant bits)
 static const uint64_t CR64_LN2[4] = { 0x3fe62e42fefa3800ull, 0x3d2ef35793c76800ull, 0xba59ff0342542fc3ull, 0xb6e79b31ace93a4full };
+static const uint64_t CR64_LN2_T[3] = { 0x3fe62e42fefa39efull, 0x3c7abc9e3b39803full, 0x3907b57a079a1934ull };
+static const uint64_t CR64_INV_LN2[3] = { 0x3ff71547652b82feull, 0x3c7777d0ffda0d24ull, 0xb9160bb8a5442ab9ull };
+static const uint64_t CR64_INV_LN10[3] = { 0x3fdbcb7b1526e50eull, 0x3c695355baaafad3ull, 0x38fee191f71a3012ull };
 // c1 ~ 1 / centre of bin i (26 bits; 1 for i = 0 and 127), then -ln(c1) (hi, mid, lo), i < 128
 static const uint64_t CR64_LOG_T1[512] = {
     0x3ff0000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull, 0x0000000000000000ull,
