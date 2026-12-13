@@ -345,23 +345,35 @@ static_assert(sizeof(GetrfParams) == 88, "must match shaders/getrf.slang");
 constexpr int64_t kGetrfRows = 32;  // RW in shaders/getrf.slang
 constexpr int64_t kGetrfPanelRows = 256;  // PANEL_ROWS in shaders/getrf.slang
 
+// START and STEP run on at most this many workgroups per matrix, each taking
+// as many chunks of kGetrfRows rows as that needs (M137): every workgroup of
+// a STEP reduces every workgroup's candidate, and a workgroup per 32 rows
+// cost far more than a few workgroups on the HD 530 (best at about 8 in all,
+// across the batch) and, for one matrix or two, on the AMD iGPU (best at
+// 8 to 16; batches of 4 or more were fastest with no limit). So: with the
+// device's compute units known, max(units, 16) for fewer than 4 matrices and
+// no limit for more; unknown (the HD 530 reports none), 8 shared by the
+// batch. TORCH_VK_LU_GROUPS=n sets n per matrix.
+int64_t lu_groups(int64_t batch) {
+  static const int64_t env = [] {
+    const char* e = std::getenv("TORCH_VK_LU_GROUPS");
+    return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
+  }();
+  if (env > 0) {
+    return env;
+  }
+  int64_t units = vkt_compute_units();
+  if (units > 0) {
+    return batch >= 4 ? std::numeric_limits<int32_t>::max() : std::max<int64_t>(units, 16);
+  }
+  return std::max<int64_t>(8 / batch, 1);
+}
+
 // Panels of at most this many rows run on one workgroup per matrix
 // (getrf.slang's PANEL: one dispatch instead of 66; M133), up to 128 rows
 // for fewer than 4 matrices, where the column-per-dispatch STEPs' many
 // workgroups win on the taller panels. TORCH_VK_LU_PANEL_ROWS=n sets it
 // (0: a dispatch per column always), up to 256.
-// START and STEP run on at most this many workgroups per matrix, each taking
-// as many chunks of kGetrfRows rows as that needs (M137): every workgroup
-// reduces all the workgroups' candidates, so on the HD 530 a STEP's time grew
-// with the number of workgroups. TORCH_VK_LU_GROUPS=n sets the limit.
-int64_t lu_groups() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_LU_GROUPS");
-    return std::max<int64_t>(env != nullptr ? std::atoll(env) : 1000000, 1);
-  }();
-  return n;
-}
-
 int64_t lu_panel_rows() {
   static const int64_t n = [] {
     const char* env = std::getenv("TORCH_VK_LU_PANEL_ROWS");
@@ -387,7 +399,7 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     return r;
   }
   // the panels on many workgroups (shaders/getrf.slang), a column per dispatch
-  int64_t groups = std::min((m + kGetrfRows - 1) / kGetrfRows, lu_groups());
+  int64_t groups = std::min((m + kGetrfRows - 1) / kGetrfRows, lu_groups(B));
   at::Tensor pval = at::empty({B, 2, groups}, a.options().dtype(c10::toRealValueType(a.scalar_type())));
   at::Tensor pidx = at::empty({B, 2, groups, 2}, a.options().dtype(at::kInt));
   at::Tensor pos = at::empty({B, 2, m}, a.options().dtype(at::kInt));
