@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i64=I64
+// axis T: f32=float f64=double i64=I64 f16=half bf16=uint16_t
 //
 // Max pooling over up to 3 spatial dims (2-D pooling has depth 1), on
 // contiguous [planes, D, H, W] tensors, with the CPU kernel's semantics:
@@ -22,10 +22,31 @@
 //                      outputs whose windows cover i, in output order.
 // Average pooling has no dilation; its settings take the dilation slots:
 // dl = (divisor_override or 0, count_include_pad, truncate).
+//
+// float16 and bfloat16 (the f16 and bf16 variants) are read and written as
+// they are and computed in float32 (_store16.slang), as the CPU's kernels
+// accumulate them: one launch, not a widening and a narrowing copy around
+// the float32 kernel's (M116). A maximum keeps its input's bits.
+//
+// Layout: isz.w = 0 for [planes, D, H, W]; isz.w = C for channels last,
+// [N, D, H, W, C] with plane = (n, c): the C planes' elements interleaved,
+// so neighbouring threads (channels) read neighbouring addresses. Indices
+// are within a plane either way, as the CPU's.
 
 #include "_int64.slang"  // (the i64 variant's T)
 #include "opcodes.slang"
 #include "_wide.slang"
+
+#if defined(T_f16) || defined(T_bf16)
+#include "_store16.slang"
+typedef float V;  // (values computed in float32)
+V ld(T x) { return load16(x); }
+T st(V v) { return store16(v); }
+#else
+typedef T V;
+V ld(T x) { return x; }
+T st(V v) { return v; }
+#endif
 
 struct Params
 {
@@ -46,7 +67,7 @@ struct Params
 
 [vk::constant_id(0)] const int OP = POOL_MAX_FORWARD;
 
-T neg_inf()
+V neg_inf()
 {
 #if defined(T_f64)
     return bit_cast<double>(0xfff0000000000000ull);
@@ -57,7 +78,7 @@ T neg_inf()
 #endif
 }
 
-bool is_nan(T v)
+bool is_nan(V v)
 {
 #if defined(T_i64)
     return false;
@@ -88,13 +109,36 @@ int3 avg_window(uint o, uint k, uint s, int pad, uint n)
     return int3(max(start, 0), min(end, int(n)), end - start);
 }
 
-T avg_divisor(int3 z, int3 y, int3 x)
+V avg_divisor(int3 z, int3 y, int3 x)
 {
     if (p.dl.x != 0)
-        return T(int(p.dl.x));  // (the override may be negative)
+        return V(int(p.dl.x));  // (the override may be negative)
     if (p.dl.y != 0)
-        return T(z.z * y.z * x.z);
-    return T((z.y - z.x) * (y.y - y.x) * (x.y - x.x));
+        return V(z.z * y.z * x.z);
+    return V((z.y - z.x) * (y.y - y.x) * (x.y - x.x));
+}
+
+// Element t of a tensor of `v` spatial elements per plane, in memory order:
+// its spatial index r, and the other tensor's (`w` per plane) plane base
+// and element stride.
+void locate(uint t, uint v, uint w, out uint r, out uint base, out uint es)
+{
+    uint C = p.isz.w;
+    if (C == 0)
+    {
+        uint plane = t / v;
+        r = t - plane * v;
+        base = plane * w;
+        es = 1;
+    }
+    else
+    {
+        uint c = t % C, q = t / C;
+        uint n = q / v;
+        r = q - n * v;
+        base = n * w * C + c;
+        es = C;
+    }
 }
 
 [shader("compute")]
@@ -107,35 +151,37 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     {
         if (OP == POOL_AVG_FORWARD)
         {
-            uint plane = t / ov, r = t - plane * ov;
+            uint r, ib, es;
+            locate(t, ov, iv, r, ib, es);
             uint ox = r % p.osz.z;
             r /= p.osz.z;
             uint oy = r % p.osz.y, oz = r / p.osz.y;
             int3 wz = avg_window(oz, p.ks.x, p.st.x, p.pd.x, p.isz.x);
             int3 wy = avg_window(oy, p.ks.y, p.st.y, p.pd.y, p.isz.y);
             int3 wx = avg_window(ox, p.ks.z, p.st.z, p.pd.z, p.isz.z);
-            T sum = T(0);
+            V sum = V(0);
             for (int iz = wz.x; iz < wz.y; iz++)
                 for (int iy = wy.x; iy < wy.y; iy++)
                     for (int ix = wx.x; ix < wx.y; ix++)
-                        sum += p.a[plane * iv + (uint(iz) * p.isz.y + uint(iy)) * p.isz.z + uint(ix)];
-            T q = sum / avg_divisor(wz, wy, wx);
+                        sum += ld(p.a[ib + ((uint(iz) * p.isz.y + uint(iy)) * p.isz.z + uint(ix)) * es]);
+            V q = sum / avg_divisor(wz, wy, wx);
 #if defined(T_i64)
             p.out[t] = q;  // (integer division truncates)
 #else
-            p.out[t] = p.dl.z != 0 ? trunc(q) : q;
+            p.out[t] = st(p.dl.z != 0 ? trunc(q) : q);
 #endif
         }
         else if (OP == POOL_AVG_BACKWARD)
         {
-            uint plane = t / iv, r = t - plane * iv;
+            uint r, ob, es;
+            locate(t, iv, ov, r, ob, es);
             uint ix = r % p.isz.z;
             r /= p.isz.z;
             uint iy = r % p.isz.y, iz = r / p.isz.y;
             uint2 rz = covering(iz, p.osz.x, p.ks.x, p.st.x, p.pd.x, 1);
             uint2 ry = covering(iy, p.osz.y, p.ks.y, p.st.y, p.pd.y, 1);
             uint2 rx = covering(ix, p.osz.z, p.ks.z, p.st.z, p.pd.z, 1);
-            T sum = T(0);
+            V sum = V(0);
             for (uint oz = rz.x; oz < rz.y; oz++)
             {
                 int3 wz = avg_window(oz, p.ks.x, p.st.x, p.pd.x, p.isz.x);
@@ -145,20 +191,22 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                     for (uint ox = rx.x; ox < rx.y; ox++)
                     {
                         int3 wx = avg_window(ox, p.ks.z, p.st.z, p.pd.z, p.isz.z);
-                        sum += p.a[plane * ov + (oz * p.osz.y + oy) * p.osz.z + ox] / avg_divisor(wz, wy, wx);
+                        sum += ld(p.a[ob + ((oz * p.osz.y + oy) * p.osz.z + ox) * es]) / avg_divisor(wz, wy, wx);
                     }
                 }
             }
-            p.out[t] = sum;
+            p.out[t] = st(sum);
         }
         else if (OP == POOL_MAX_FORWARD)
         {
-            uint plane = t / ov, r = t - plane * ov;
+            uint r, ib, es;
+            locate(t, ov, iv, r, ib, es);
             uint ox = r % p.osz.z;
             r /= p.osz.z;
             uint oy = r % p.osz.y, oz = r / p.osz.y;
             int z0 = int(oz * p.st.x) - p.pd.x, y0 = int(oy * p.st.y) - p.pd.y, x0 = int(ox * p.st.z) - p.pd.z;
-            T best = neg_inf();
+            V best = neg_inf();
+            T bits = st(best);
             int at = -1;
             for (uint kz = 0; kz < p.ks.x; kz++)
             {
@@ -176,40 +224,43 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                         if (ix < 0 || ix >= int(p.isz.z))
                             continue;
                         uint index = (uint(iz) * p.isz.y + uint(iy)) * p.isz.z + uint(ix);
-                        T v = p.a[plane * iv + index];
+                        T raw = p.a[ib + index * es];
+                        V v = ld(raw);
                         if (at < 0)
                             at = int(index);
                         if (v > best || is_nan(v))
                         {
                             best = v;
+                            bits = raw;
                             at = int(index);
                         }
                     }
                 }
             }
-            p.out[t] = best;
+            p.out[t] = bits;
             p.idx[t] = i64w_from(at);
         }
         else
         {
-            uint plane = t / iv, r = t - plane * iv;
+            uint r, ob, es;
+            locate(t, iv, ov, r, ob, es);
+            i64w index = i64w_from(int(r));
             uint ix = r % p.isz.z;
             r /= p.isz.z;
             uint iy = r % p.isz.y, iz = r / p.isz.y;
-            i64w index = i64w_from(int(t - plane * iv));
             uint2 rz = covering(iz, p.osz.x, p.ks.x, p.st.x, p.pd.x, p.dl.x);
             uint2 ry = covering(iy, p.osz.y, p.ks.y, p.st.y, p.pd.y, p.dl.y);
             uint2 rx = covering(ix, p.osz.z, p.ks.z, p.st.z, p.pd.z, p.dl.z);
-            T sum = T(0);
+            V sum = V(0);
             for (uint oz = rz.x; oz < rz.y; oz++)
                 for (uint oy = ry.x; oy < ry.y; oy++)
                     for (uint ox = rx.x; ox < rx.y; ox++)
                     {
-                        uint o = plane * ov + (oz * p.osz.y + oy) * p.osz.z + ox;
+                        uint o = ob + ((oz * p.osz.y + oy) * p.osz.z + ox) * es;
                         if (all(p.idx[o] == index))
-                            sum += p.a[o];
+                            sum += ld(p.a[o]);
                     }
-            p.out[t] = sum;
+            p.out[t] = st(sum);
         }
     }
 }

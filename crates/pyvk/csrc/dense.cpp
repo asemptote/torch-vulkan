@@ -2105,6 +2105,13 @@ at::Tensor eigvals_vk(const at::Tensor& a) {
 template <bool Upper>
 at::Tensor& triangle_out(const at::Tensor& self, int64_t diagonal, at::Tensor& out) {
   const char* label = dtype_label(self.scalar_type());
+  if (label == nullptr && !self.is_complex()) {
+    // (1- and 2-byte dtypes, float16 and bfloat16 among them: their bits,
+    // zero being all zero bits, in one launch rather than a widening copy
+    // and a narrowing one around the float32 kernel: M125)
+    int64_t size = self.element_size();
+    label = size == 1 && has_feature(kFeatureInt8) ? "b8" : size == 2 && has_feature(kFeatureInt16) ? "b2" : nullptr;
+  }
   at::native::resize_output(out, self.sizes());
   if (label == nullptr || !is_vk(self) || !is_vk(out) || self.dim() < 2 || out.scalar_type() != self.scalar_type()) {
     on_cpu(Upper ? "aten::triu" : "aten::tril", "out", self, diagonal, out);
