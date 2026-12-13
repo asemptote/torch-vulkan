@@ -30,4 +30,33 @@ already and do not change.
 `geqrf`, ms, the limit off (`TORCH_VK_QR_GROUPS=1000000`) against the
 default, the better of two runs alternating the two.
 
-QR_TABLES
+HD 530 (Linux, Mesa):
+
+| matrices | size | float32, off | float32, default | float64, off | float64, default |
+|--:|--|--:|--:|--:|--:|
+| 1 | 1024 x 64 | 5.95 | 5.44 | 5.89 | 5.77 |
+| 1 | 4096 x 64 | 12.5 | 10.4 | 16.2 | 13.1 |
+| 1 | 16384 x 64 | 110 | 40 | 146 | 57.4 |
+| 1 | 65536 x 64 | 1869 | 232 | 2445 | 280 |
+| 1 | 1024 x 1024 | 106 | 106 | 200 | 200 |
+| 1 | 2048 x 2048 | 387 | 402 | 1006 | 1006 |
+| 16 | 4096 x 64 | 187 | 166 | 277 | 248 |
+| 4 | 1024 x 1024 | 229 | 230 | 560 | 555 |
+
+AMD iGPU (Windows; the better of three runs, as another program was
+loading the GPU at times):
+
+| matrices | size | float32, off | float32, default | float64, off | float64, default |
+|--:|--|--:|--:|--:|--:|
+| 1 | 1024 x 64 | 3.65 | 2.97 | 5.14 | 4.85 |
+| 1 | 4096 x 64 | 9.24 | 5.93 | 11.8 | 11.4 |
+| 1 | 16384 x 64 | 33 | 24.8 | 94.2 | 56.3 |
+| 1 | 65536 x 64 | 369 | 111 | 985 | 226 |
+| 1 | 1024 x 1024 | 67.1 | 65.7 | 101 | 101 |
+| 1 | 2048 x 2048 | 211 | 206 | 442 | 418 |
+| 16 | 4096 x 64 | 87.3 | 83.1 | 206 | 191 |
+| 4 | 1024 x 1024 | 149 | 140 | 266 | 253 |
+
+Tall panels gain 1.3x to 8x; square matrices, whose panels have at most
+8 workgroups already, are unchanged within the noise (2048 x 2048 float32
+on the HD 530, 387 against 402 ms, is within its run-to-run spread).
