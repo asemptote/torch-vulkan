@@ -204,6 +204,89 @@ def test_index_add_rows(dtype):
         assert torch.equal(red.cpu(), self_.index_reduce(dim, idx, s, "amax", include_self=False))
 
 
+_HALF16 = {torch.float16: 4, torch.bfloat16: 2}  # (capabilities(): 16-bit storage for the dtype)
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_accumulation_in_one_kernel(dtype):
+    # 16-bit accumulation (segreduce's f16 / bf16 instances, M170): dst and
+    # src read as they are, each run folded in float32 and rounded once. The
+    # bits of the float32 ops on widened copies, rounded, which the 16-bit ops
+    # ran as before; and the launches of the float32 ops, without the copies.
+    import torch_vulkan as tv
+
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(3)
+    x = (torch.randn(7, 40, generator=g) * 50).to(dtype)
+    src = (torch.randn(7, 40, generator=g) * 50).to(dtype)
+    idx = torch.randint(0, 40, (7, 40), generator=g)
+    rows = torch.randint(0, 7, (7,), generator=g)
+    many = torch.randint(0, 5, (3000,), generator=g)
+    srcm = (torch.randn(3000, 40, generator=g) * 50).to(dtype)
+    ops = [
+        lambda t, d: torch.scatter_add(t, 1, d(idx), d(src)),
+        lambda t, d: torch.scatter_reduce(t, 1, d(idx), d(src), "sum", include_self=False),
+        lambda t, d: torch.scatter_reduce(t, 1, d(idx), d(src), "prod"),
+        lambda t, d: torch.scatter_reduce(t, 1, d(idx), d(src), "amax", include_self=False),
+        lambda t, d: torch.scatter_reduce(t, 1, d(idx), d(src), "mean"),
+        lambda t, d: t.index_add(0, d(rows), d(src)),
+        lambda t, d: t.index_add(0, d(many), d(srcm)),  # (rows: accumulate_rows)
+        lambda t, d: t.index_reduce(0, d(rows), d(src), "mean"),
+        lambda t, d: t.clone().index_put_((d(rows),), d(src), accumulate=True),
+    ]
+    vk = lambda t: t.to("vk")  # noqa: E731
+    wide = lambda t: t.to("vk").float() if t.is_floating_point() else t.to("vk")  # noqa: E731
+    for k, op in enumerate(ops):
+        with on_gpu():
+            got = op(vk(x), vk)
+            n0 = tv._native.dispatch_count()
+            op(vk(x), vk)
+            n16 = tv._native.dispatch_count() - n0
+            want = op(wide(x), wide).to(dtype)
+            n0 = tv._native.dispatch_count()
+            op(wide(x), wide)
+            n32 = tv._native.dispatch_count() - n0
+        assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), k
+        assert n16 <= n32, (k, n16, n32)
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_embedding_backward(dtype):
+    # embedding's weight gradient for 16-bit grad_output: grad_output's rows
+    # summed in float32 and rounded once (M170), the bits of the float32
+    # gradient rounded, in the float32 gradient's launches.
+    import torch_vulkan as tv
+
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(4)
+    ids = torch.randint(0, 50, (8, 300), generator=g)
+    ids[0, :5] = 3
+    gy = (torch.randn(8, 300, 24, generator=g) * 10).to(dtype)
+    for kw in ({}, {"padding_idx": 3}, {"scale_grad_by_freq": True}):
+        with on_gpu():
+            got = torch.ops.aten.embedding_dense_backward(gy.to("vk"), ids.to("vk"), 50, kw.get("padding_idx", -1),
+                                                          kw.get("scale_grad_by_freq", False))
+            n0 = tv._native.dispatch_count()
+            torch.ops.aten.embedding_dense_backward(gy.to("vk"), ids.to("vk"), 50, kw.get("padding_idx", -1),
+                                                    kw.get("scale_grad_by_freq", False))
+            n16 = tv._native.dispatch_count() - n0
+            want32 = torch.ops.aten.embedding_dense_backward(gy.to("vk").float(), ids.to("vk"), 50,
+                                                             kw.get("padding_idx", -1),
+                                                             kw.get("scale_grad_by_freq", False))
+            n0 = tv._native.dispatch_count()
+            torch.ops.aten.embedding_dense_backward(gy.to("vk").float(), ids.to("vk"), 50, kw.get("padding_idx", -1),
+                                                    kw.get("scale_grad_by_freq", False))
+            n32 = tv._native.dispatch_count() - n0
+        assert got.dtype == dtype
+        assert torch.equal(got.cpu().view(torch.int16), want32.to(dtype).cpu().view(torch.int16)), kw
+        assert n16 <= n32, (kw, n16, n32)
+        check(got.float(), torch.ops.aten.embedding_dense_backward(gy.float(), ids, 50, kw.get("padding_idx", -1),
+                                                                  kw.get("scale_grad_by_freq", False)),
+              rtol=1e-2, atol=1e-2)
+
+
 def test_accumulation_order_matches_cpu_sum():
     # Many float32 values into one bin: the CPU adds them in order, and so do we.
     vals = torch.randn(10000) * 1e3
