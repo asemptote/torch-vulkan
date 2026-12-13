@@ -42,10 +42,21 @@
 typedef float V;  // (values computed in float32)
 V ld(T x) { return load16(x); }
 T st(V v) { return store16(v); }
+#define FMATH_F32 1
 #else
 typedef T V;
 V ld(T x) { return x; }
 T st(V v) { return v; }
+#endif
+
+// An average's quotient: correctly rounded, as the CPU's (Vulkan allows
+// OpFDiv 2.5 ulp, and the Intel HD 530's float32 division is 1 ulp off the
+// CPU's for some averages: M116); integers truncate.
+#if defined(T_i64)
+V avg_div(V a, V b) { return a / b; }
+#else
+#include "_fmath.slang"
+V avg_div(V a, V b) { return m_div(a, b); }
 #endif
 
 struct Params
@@ -164,7 +175,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 for (int iy = wy.x; iy < wy.y; iy++)
                     for (int ix = wx.x; ix < wx.y; ix++)
                         sum += ld(p.a[ib + ((uint(iz) * p.isz.y + uint(iy)) * p.isz.z + uint(ix)) * es]);
-            V q = sum / avg_divisor(wz, wy, wx);
+            V q = avg_div(sum, avg_divisor(wz, wy, wx));
 #if defined(T_i64)
             p.out[t] = q;  // (integer division truncates)
 #else
@@ -191,7 +202,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                     for (uint ox = rx.x; ox < rx.y; ox++)
                     {
                         int3 wx = avg_window(ox, p.ks.z, p.st.z, p.pd.z, p.isz.z);
-                        sum += ld(p.a[ob + ((oz * p.osz.y + oy) * p.osz.z + ox) * es]) / avg_divisor(wz, wy, wx);
+                        sum += avg_div(ld(p.a[ob + ((oz * p.osz.y + oy) * p.osz.z + ox) * es]), avg_divisor(wz, wy, wx));
                     }
                 }
             }
