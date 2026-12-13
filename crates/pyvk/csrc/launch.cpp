@@ -245,12 +245,16 @@ void copy_reversed(const at::Tensor& dst, const at::Tensor& src, const std::vect
   }
   int64_t itemsize = src.itemsize();
   uint64_t out = gpu_address_out(dst), a = gpu_address(src) + start * itemsize;
-  if (!copy8_dims(merge_dims<2>(dst.sizes(), {dst.strides().vec(), strides}), out, a, itemsize,
+  // (dims in dst's memory order, M115: a flip of a channels-last weight, as
+  // the transposed convolution of an input gradient flips one, wrote 512
+  // elements apart and ran 11 times as long as a contiguous one's, M118)
+  if (!copy8_dims(merge_in_memory_order<2>(dst.sizes(), {dst.strides().vec(), strides}), out, a, itemsize,
                   kernel.c_str() + kernel.find('_') + 1)) {
     // (move.slang's layout is _strided.slang's three operands: b absent)
     std::vector<int64_t> none(dst.dim(), 0);
-    launch_dims<3>(kernel.c_str(), {op::MOVE_COPY}, merge_dims<3>(dst.sizes(), {dst.strides().vec(), strides, none}),
-                   {out, a, 0}, {itemsize, itemsize, 0}, {});
+    launch_dims<3>(kernel.c_str(), {op::MOVE_COPY},
+                   merge_in_memory_order<3>(dst.sizes(), {dst.strides().vec(), strides, none}), {out, a, 0},
+                   {itemsize, itemsize, 0}, {});
   }
 }
 
