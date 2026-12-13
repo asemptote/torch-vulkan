@@ -907,6 +907,54 @@ bool gemm4s(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor& c_
   return true;
 }
 
+// gemm()'s float16 and bfloat16 products on shaders/gemmsg.slang's f16 and
+// bf16 instances, where the device runs gemmsg (subgroup_lanes) and has
+// 16-bit storage: the operands read as they are and the result written
+// rounded once, as the float32 product of widened copies that runs
+// otherwise, in one launch rather than four (M128). Products gemmsg would
+// split along k (its workspace is float32) keep that route.
+bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, const at::Tensor* cin, double alpha,
+              double beta) {
+  at::ScalarType t = c.scalar_type();
+  uint32_t lanes = subgroup_lanes(at::kFloat);
+  if (lanes == 0 || storage_label(t) == nullptr || a.scalar_type() != t || b.scalar_type() != t ||
+      (cin != nullptr && cin->scalar_type() != t) || c.size(0) > kMaxGroups) {
+    return false;
+  }
+  for (const at::Tensor* x : {&a, &b, &c, cin}) {
+    if (x != nullptr && (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31))) {
+      return false;
+    }
+  }
+  std::string kernel = std::string("gemmsg_") + storage_label(t);
+  if (vkt_kernel_subgroup_size(kernel.c_str()) != lanes) {
+    return false;
+  }
+  int64_t batch = c.size(0), m = c.size(1), n = c.size(2), k = a.size(2);
+  if (c.numel() == 0) {
+    return true;
+  }
+  int64_t tile_m = kSgThreads / lanes * kSgRows, tile_n = lanes * 4;
+  int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
+  if (sx > kMaxGroups || sy > kMaxGroups) {
+    return false;
+  }
+  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t splits = split_pieces(
+      long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
+                    long_k_pieces_sg(sg_groups)),
+      k, kc, kSgSplitAlign);
+  if (splits > 1) {
+    return false;
+  }
+  GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
+  p.alpha = pack_param(alpha, at::kFloat);  // (the kernel scales in float32)
+  p.beta = pack_param(beta, at::kFloat);
+  dispatch(kernel, {p.cin != 0 ? 1u : 0u, 0u}, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy),
+           static_cast<uint32_t>(batch));
+  return true;
+}
+
 // gemm() for a product whose grid fits one dispatch (see gemm below).
 bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, const at::Tensor* cin, double alpha,
                 double beta) {
@@ -915,7 +963,8 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
     return true;
   }
   if (c.scalar_type() == at::kHalf || c.scalar_type() == at::kBFloat16) {
-    return coop_gemm(a, b, c, cin, alpha, beta) || gemm4s(a, b, c, cin, alpha, beta);
+    return coop_gemm(a, b, c, cin, alpha, beta) || gemm4s(a, b, c, cin, alpha, beta) ||
+           gemmsg16(a, b, c, cin, alpha, beta);
   }
   if (c.scalar_type() == at::kFloat && coop_gemm(a, b, c, cin, alpha, beta)) {
     return true;  // (at torch.set_float32_matmul_precision's "high" or "medium")
