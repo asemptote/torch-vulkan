@@ -423,6 +423,7 @@ float m_sqrt(float x)
 #elif defined(T_f64) || defined(FMATH_F64)
 #include "_math64.slang"
 #include "_math64_ext.slang"
+#include "_cr64.slang"
 
 typedef uint64_t UBITS;
 typedef double FT;
@@ -437,8 +438,8 @@ double m_exp(double x) { return exp64(x); }
 double m_exp2(double x) { return exp2_64(x); }
 double m_expm1(double x) { return expm1_64(x); }
 double m_log(double x) { return log64(x); }
-double m_exp_cr(double x) { return exp64(x); }
-double m_log_cr(double x) { return log64(x); }
+double m_exp_cr(double x) { return exp_cr64(x); }
+double m_log_cr(double x) { return log_cr64(x); }
 double m_exp2_cr(double x) { return exp2_64(x); }
 double m_log2_cr(double x) { return log2_64(x); }
 double m_log10_cr(double x) { return log10_64(x); }
