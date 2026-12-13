@@ -354,19 +354,23 @@ constexpr int64_t kGetrfPanelRows = 256;  // PANEL_ROWS in shaders/getrf.slang
 // device's compute units known, max(units, 16) for fewer than 4 matrices and
 // no limit for more; unknown (the HD 530 reports none), 8 shared by the
 // batch. TORCH_VK_LU_GROUPS=n sets n per matrix.
-int64_t lu_groups(int64_t batch) {
-  static const int64_t env = [] {
-    const char* e = std::getenv("TORCH_VK_LU_GROUPS");
-    return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
-  }();
-  if (env > 0) {
-    return env;
-  }
+// (also the QR panel's, M180)
+int64_t default_panel_groups(int64_t batch) {
   int64_t units = vkt_compute_units();
   if (units > 0) {
     return batch >= 4 ? std::numeric_limits<int32_t>::max() : std::max<int64_t>(units, 16);
   }
   return std::max<int64_t>(8 / batch, 1);
+}
+
+int64_t env_groups(const char* name) {
+  const char* e = std::getenv(name);
+  return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
+}
+
+int64_t lu_groups(int64_t batch) {
+  static const int64_t env = env_groups("TORCH_VK_LU_GROUPS");
+  return env > 0 ? env : default_panel_groups(batch);
 }
 
 // Panels of at most this many rows run on one workgroup per matrix
@@ -550,16 +554,12 @@ constexpr int64_t kGeqrfRows = 256;  // RW in shaders/geqrf.slang
 // The QR panel's DOT and UPD on at most this many workgroups per matrix,
 // each taking as many chunks of kGeqrfRows rows as that needs (M180): every
 // workgroup forms the column's reflector from all of its rows and adds up
-// every workgroup's partial sums. TORCH_VK_QR_GROUPS=n sets n per matrix.
+// every workgroup's partial sums, so on a workgroup per 256 rows a panel's
+// time grew with the square of its rows. LU's limit (best at 8 on the HD
+// 530, 16 on the AMD iGPU here too); TORCH_VK_QR_GROUPS=n sets n per matrix.
 int64_t qr_groups(int64_t batch) {
-  static const int64_t env = [] {
-    const char* e = std::getenv("TORCH_VK_QR_GROUPS");
-    return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
-  }();
-  if (env > 0) {
-    return env;
-  }
-  return std::numeric_limits<int32_t>::max();
+  static const int64_t env = env_groups("TORCH_VK_QR_GROUPS");
+  return env > 0 ? env : default_panel_groups(batch);
 }
 
 // In-place geqrf of a3 [B, m, n]; returns tau [B, min(m, n)]. Each panel is
