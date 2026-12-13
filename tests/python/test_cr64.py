@@ -1,0 +1,59 @@
+"""Correctly rounded float64 exp and log (shaders/_cr64.slang, #54): a sample
+of inputs, the special values and the edges of the ranges, against mpmath's
+result rounded once. tools/dev/cr64_check.py checks larger samples."""
+
+import os
+import struct
+import sys
+
+import numpy as np
+import pytest
+import torch
+
+import torch_vulkan  # noqa: F401
+from _util import on_gpu
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools", "dev"))
+cr64_check = pytest.importorskip("cr64_check")  # (needs mpmath)
+
+
+def f64(bits):
+    return struct.unpack("<d", struct.pack("<Q", bits))[0]
+
+
+EDGES = {
+    # the largest x with a finite e^x and the next; the smallest x rounding up
+    # to 2^-1074 and the next; around the normal/subnormal boundary; tiny x
+    "exp": [f64(0x40862E42FEFA39EF), f64(0x40862E42FEFA39F0), f64(0xC0874910D52D3051), f64(0xC0874910D52D3052),
+            -708.3964185322641, -708.39641853226408, -708.3964185322642, -745.0, -740.0, 2.0**-54, -2.0**-54,
+            2.0**-53, -2.0**-53, 2.0**-60, 1.0, -1.0, 0.6931471805599453, 0.0054, -0.0054, 0.0108, 1e-300,
+            5e-324, -5e-324, 700.0, -700.0,
+            # within 2^-106 of a rounding boundary next to 1 (e^x = 1 + x + x^2/2 + ...): the slow path decides
+            2.0**-53 - 2.0**-106, 2.0**-53 + 2.0**-105, -(2.0**-54), -(2.0**-54 + 2.0**-106)],
+    "log": [5e-324, f64(0x000FFFFFFFFFFFFF), 2.2250738585072014e-308, 1.7976931348623157e308, f64(0x3FEFFFFFFFFFFFFF),
+            f64(0x3FF0000000000001), 1 + 2.0**-7, 1 - 2.0**-8, 1 + 2.0**-6, 1 - 2.0**-7, 2.718281828459045, 2.0, 0.5,
+            10.0, 1.5, 0.75, 1e-300, 1e300, 3.0, 0.1],
+}
+FNS = list(EDGES)
+
+
+@pytest.mark.parametrize("fn", FNS)
+def test_correctly_rounded(fn):
+    x = np.concatenate([cr64_check.samples(fn, 20000, seed=3), np.array(EDGES[fn])])
+    with on_gpu():
+        got = getattr(torch, fn)(torch.from_numpy(x).to("vk")).cpu().numpy()
+    want = np.array([cr64_check.exact(fn, v) for v in x.tolist()])
+    bad = np.nonzero(got != want)[0]
+    assert bad.size == 0, [(x[i].hex(), got[i].hex(), want[i].hex()) for i in bad[:5]]
+
+
+@pytest.mark.parametrize("fn", FNS)
+def test_special_values(fn):
+    inf, nan = float("inf"), float("nan")
+    x = torch.tensor([0.0, -0.0, inf, -inf, nan, -1.0, 1.0, -5e-324, -3.5, -1e300, 1000.0, -1000.0],
+                     dtype=torch.float64)
+    with on_gpu():
+        got = getattr(torch, fn)(x.to("vk")).cpu()
+    want = getattr(torch, fn)(x)
+    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
+    assert not torch.signbit(got[6])  # exp(-0) = 1, log(1) = +0
