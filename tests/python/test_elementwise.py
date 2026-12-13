@@ -512,6 +512,73 @@ def test_isinf_isfinite_one_launch(dtype):
         assert torch.equal(got.cpu(), f(x)), f
 
 
+_MASK16_OPS = {
+    "x * bool": lambda x, m, i, u: x * m, "bool * x": lambda x, m, i, u: m * x, "x + bool": lambda x, m, i, u: x + m,
+    "x + bool alpha": lambda x, m, i, u: torch.add(x, m, alpha=0.5), "x * int8": lambda x, m, i, u: x * i,
+    "uint8 / x": lambda x, m, i, u: u / x, "maximum int8": lambda x, m, i, u: torch.maximum(x, i),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_MASK16_OPS))
+def test_16bit_with_bool_or_8bit_operand(dtype, name):
+    # A float16/bfloat16 tensor with a bool or 8-bit integer one (a mask):
+    # the latter cast to the dtype, which is exact, then the 16-bit kernel,
+    # 2 launches where widening both and narrowing back took 4 (M127). The
+    # CPU's bits, NaN aside.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    if "int8" in name and not tv._native.capabilities() & 8:
+        pytest.skip("no 8-bit integer kernels on this device")
+    g = torch.Generator().manual_seed(11)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40, 0.1, -3.0])
+    x = torch.cat([special, torch.randn(990, generator=g) * 3]).to(dtype).view(10, 100)
+    m = torch.rand(10, 100, generator=g) < 0.5
+    i = torch.randint(-128, 128, (10, 100), generator=g, dtype=torch.int8)
+    u = torch.randint(0, 256, (10, 100), generator=g, dtype=torch.uint8)
+    f = _MASK16_OPS[name]
+    args = [t.to("vk") for t in (x, m, i, u)]
+    with on_gpu():
+        f(*args)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(*args)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+    want = f(x, m, i, u)
+    assert got.dtype == want.dtype == dtype
+    assert launches == 2, name
+    nan = want.isnan()
+    assert torch.equal(got.cpu().isnan(), nan), name
+    assert torch.equal(got.cpu()[~nan].view(torch.int16), want[~nan].view(torch.int16)), name
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, *_HALF16], ids=str)
+def test_dropout_launches_and_values(dtype):
+    # 16-bit dropout takes float32's launches (its mask product above), and
+    # its values are the CPU's x * mask * scale for the mask it drew (M127).
+    if dtype in _HALF16 and not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(2)
+    x = (torch.randn(64, 256, generator=g) * 3).to(dtype)
+    xv = x.to("vk")
+    counts = {}
+    for d, t in ((torch.float32, x.float().to("vk")), (dtype, xv)):
+        with on_gpu():
+            torch.native_dropout(t, 0.3, True)
+            tv.synchronize()
+            before = tv._native.dispatch_count()
+            out, mask = torch.native_dropout(t, 0.3, True)
+            tv.synchronize()
+            counts[d] = tv._native.dispatch_count() - before
+            back = torch.ops.aten.native_dropout_backward(t, mask, 1 / 0.7)
+    assert counts[dtype] == counts[torch.float32]
+    m = mask.cpu()
+    assert 0.6 < m.float().mean() < 0.8
+    assert torch.equal(out.cpu(), x * m * (1 / 0.7))
+    assert torch.equal(back.cpu(), x * m * (1 / 0.7))
+
+
 _MIXED_OPS = {
     "add": lambda a, b: a + b,
     "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),
