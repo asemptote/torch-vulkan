@@ -1,5 +1,5 @@
-"""Checks torch.exp, log, exp2, log2 and log10 on device "vk" (float32)
-against the correctly rounded result for every float32 input (#54,
+"""Checks torch.exp, log, exp2, log2, log10, expm1 and log1p on device "vk"
+(float32) against the correctly rounded result for every float32 input (#54,
 shaders/_cr32.slang).
 
     python tools/dev/cr32_check.py exp [--chunks 0:256]
@@ -28,9 +28,11 @@ import mpmath
 import numpy as np
 
 mpmath.mp.prec = 200
-NUMPY = {"exp": np.exp, "log": np.log, "exp2": np.exp2, "log2": np.log2, "log10": np.log10}
+NUMPY = {"exp": np.exp, "log": np.log, "exp2": np.exp2, "log2": np.log2, "log10": np.log10,
+         "expm1": np.expm1, "log1p": np.log1p}
 MPMATH = {"exp": mpmath.exp, "log": mpmath.log, "exp2": lambda v: mpmath.power(2, v),
-          "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10}
+          "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10, "expm1": mpmath.expm1,
+          "log1p": mpmath.log1p}
 CHUNK = 1 << 24
 
 
@@ -76,7 +78,7 @@ def exact_bits(fn, x):
 def inputs(fn, c):
     u = np.arange(c * CHUNK, (c + 1) * CHUNK, dtype=np.uint64).astype(np.uint32)
     x = u.view(np.float32)
-    keep = np.isfinite(x) if fn.startswith("exp") else (np.isfinite(x) & (x > 0))
+    keep = np.isfinite(x) & (True if fn.startswith("exp") else x > (-1 if fn == "log1p" else 0))
     return x[keep]
 
 

@@ -72,8 +72,8 @@ static const uint CR32_EXP_T[192] = {
     0x3ffa83b3u, 0xb2923758u, 0x24ce9f09u,
     0x3ffd3e0cu, 0x31cf486cu, 0x243a42a0u,
 };
-// 1/k!, k = 0..8
-static const uint CR32_INV_FACT[27] = {
+// 1/k!, k = 0..11
+static const uint CR32_INV_FACT[36] = {
     0x3f800000u, 0x00000000u, 0x00000000u,
     0x3f800000u, 0x00000000u, 0x00000000u,
     0x3f000000u, 0x00000000u, 0x00000000u,
@@ -83,15 +83,18 @@ static const uint CR32_INV_FACT[27] = {
     0x3ab60b61u, 0xae13e93fu, 0x21d82d83u,
     0x39500d01u, 0xac3fcbfdu, 0x1f806807u,
     0x37d00d01u, 0xaabfcbfdu, 0x1e006807u,
+    0x3638ef1du, 0x292ad8e6u, 0x1ce3eab0u,
+    0x3493f27eu, 0xa808760au, 0x9b634440u,
+    0x32d7322bu, 0x25fea89cu, 0x1963f9d2u,
 };
 static const uint CR32_LN2[4] = { 0x3f317200u, 0x35bfbe8eu, 0x29779abdu, 0x9cc3898du };
 static const uint CR32_LN2_16[3] = { 0x3f317200u, 0x35bfc000u, 0xae38c219u };
 static const uint CR32_LN2_T[3] = { 0x3f317218u, 0xb102e308u, 0xa4ca86c4u };
 static const uint CR32_INV_LN2[3] = { 0x3fb8aa3bu, 0x32a57060u, 0xa5f44418u };
 static const uint CR32_INV_LN10[3] = { 0x3ede5bd9u, 0xb22d91afu, 0xa4e6acaau };
-// c_i ~ 1 / centre of bin i (float), then -ln(c_i) (hi, mid, lo), i < 128
+// c_i ~ 1 / centre of bin i (float; 1 for i = 0 and 127), then -ln(c_i) (hi, mid, lo), i < 128
 static const uint CR32_LOG_T[512] = {
-    0x3f7f00ffu, 0x3b7f8056u, 0x2dac42f0u, 0x203410d7u,
+    0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u,
     0x3f7d08e5u, 0x3c3ee24fu, 0x2f70215cu, 0xa2a7b6b6u,
     0x3f7b1885u, 0x3c9e752fu, 0xae395a38u, 0xa13b2d11u,
     0x3f792fb2u, 0x3cdcfe05u, 0x307af91au, 0x2281ea33u,
@@ -218,7 +221,7 @@ static const uint CR32_LOG_T[512] = {
     0x3f81c636u, 0xbc618bbeu, 0x2fb38a21u, 0x228bf9c7u,
     0x3f814328u, 0xbc20c95eu, 0x2f52f9a8u, 0x2238aa2cu,
     0x3f80c122u, 0xbbc090deu, 0x2f3a7979u, 0x2188fa3du,
-    0x3f804020u, 0xbb001febu, 0x2ea2a77au, 0x21863e65u,
+    0x3f800000u, 0x00000000u, 0x00000000u, 0x00000000u,
 };
 // 1/k, k = 1..16
 static const uint CR32_INV_K[48] = {
