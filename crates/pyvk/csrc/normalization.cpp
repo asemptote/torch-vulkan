@@ -157,10 +157,15 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> batch_norm_impl(const at::Tensor&
   // affine; others, e.g. channels-last, keep their layout through the
   // element-wise ops, in acc)
   int64_t C = x.size(1), n = x.numel() / std::max<int64_t>(C, 1);
-  bool kernels = xf.is_contiguous() && dtype_label(acc) != nullptr && x.numel() > 0 &&
+  // (channels last, the same kernels see x as [N H W, C, 1]: slice o is
+  // channel o, its values C apart, M113)
+  bool last = x.dim() == 4 && !xf.is_contiguous() && xf.is_contiguous(at::MemoryFormat::ChannelsLast);
+  bool kernels = (xf.is_contiguous() || last) && dtype_label(acc) != nullptr && x.numel() > 0 &&
                  x.numel() < (int64_t(1) << 31);
   if (!kernels) xf = xf.to(acc);
-  at::Tensor x3 = kernels ? xf.view({x.size(0), C, n / x.size(0)}) : at::Tensor();
+  at::Tensor x3 = !kernels ? at::Tensor()
+                  : last   ? xf.permute({0, 2, 3, 1}).view({n, C, 1})
+                           : xf.view({x.size(0), C, n / x.size(0)});
   at::Tensor mean, var, invstd, save_mean, save_invstd, scale, shift;
   // (the momentum as the running statistics' update takes it: rounded to
   // acc first; see below)
@@ -229,8 +234,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> batch_norm_impl(const at::Tensor&
       shift = bias->to(acc) - mean * scale;
     }
   }
-  at::Tensor out = kernels ? slice_affine(x3, scale, shift).view(x.sizes()).to(x.scalar_type())
-                           : (xf * scale.view(shape) + shift.view(shape)).to(x.scalar_type());
+  at::Tensor out =
+      !kernels ? (xf * scale.view(shape) + shift.view(shape)).to(x.scalar_type())
+      : last   ? slice_affine(x3, scale, shift).view({x.size(0), x.size(2), x.size(3), C}).permute({0, 3, 1, 2}).to(
+                   x.scalar_type())
+               : slice_affine(x3, scale, shift).view(x.sizes()).to(x.scalar_type());
   // (saved statistics in float32 for 16-bit inputs, as PyTorch's meta kernel
   // and decomposition say for devices other than the CPU and CUDA gives them:
   // FakeTensor and torch.compile go by the meta kernel. The CPU keeps them in
