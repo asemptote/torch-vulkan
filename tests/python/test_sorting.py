@@ -375,11 +375,13 @@ def test_radix_sort_skipped_passes_and_decoded_values():
 
 @pytest.mark.parametrize("route", [{"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_TILE": "2048"},
                                    {"TORCH_VK_RADIX_MIN": "1", "TORCH_VK_RADIX_TILE": "4096"},
-                                   {"TORCH_VK_RADIX_MIN": "1000000000"}])
+                                   {"TORCH_VK_RADIX_MIN": "1000000000"},
+                                   {"TORCH_VK_SELECT_MIN": "1"}, {"TORCH_VK_SELECT_MIN": "1000000000"}])
 def test_sort_routes(route):
     # (developer switches: the radix sort for every row length, with tiles of
-    # 2048 or 4096 entries, or never; the sorting tests above in a fresh
-    # process)
+    # 2048 or 4096 entries, or never; radix select for topk, kthvalue and
+    # median at every row length, or never; the sorting tests above in a
+    # fresh process)
     import os
     import subprocess
     import sys
@@ -389,8 +391,86 @@ def test_sort_routes(route):
     env = dict(os.environ, **route)
     sel = (
         "test_sort_stable or test_sort_floats or test_topk or test_large_sort or test_radix_sort or test_unique"
-        " or test_accumulating or test_index_add"
+        " or test_accumulating or test_index_add or test_kthvalue or test_median"
     )
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
                          env=env, capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+@pytest.mark.parametrize("dtype", [d for d in SORTABLE if d != torch.bool])  # (no bool topk, as the CPU)
+def test_topk_radix_select(dtype):
+    # long rows take topk by radix select (M135): the first k of the stable
+    # sort (ties in index order), from k = 1 to the whole row, both orders,
+    # several rows, ties, extreme values, NaN and signed zeros; rows whose
+    # k-th entry is the last of its key digit's bucket stop early
+    if dtype == torch.float64 and not HAS_FLOAT64:
+        pytest.skip("no float64 on this device")
+    g = torch.Generator().manual_seed(7)
+    for rows, n in [(1, 70000), (3, 66000), (2, 4097)]:
+        if dtype.is_floating_point:
+            x = torch.randn(rows, n, generator=g) * 100
+            x[torch.rand(rows, n, generator=g) < 0.03] = float("nan")
+            x[torch.rand(rows, n, generator=g) < 0.03] = -0.0
+            x[torch.rand(rows, n, generator=g) < 0.03] = 0.0
+            x[torch.rand(rows, n, generator=g) < 0.01] = float("inf")
+            x = x.to(dtype)
+        else:
+            info = torch.iinfo(dtype)
+            lo, hi = max(info.min, -(1 << 40)), min(info.max, 1 << 40)
+            x = torch.randint(lo, hi, (rows, n), generator=g, dtype=torch.int64).to(dtype)
+            x[torch.rand(rows, n, generator=g) < 0.2] = 3  # ties
+            x[0, :2] = torch.tensor([info.min, info.max], dtype=dtype)
+        for largest in (True, False):
+            wv, wi = torch.sort(x, dim=1, descending=largest, stable=True)
+            for k in (1, 7, 4096, n // 2, n):
+                with on_gpu():
+                    v, i = torch.topk(x.to("vk"), k, dim=1, largest=largest)
+                check(i, wi[:, :k])
+                check(v, wv[:, :k], equal_nan=True)
+                if dtype.is_floating_point:
+                    assert torch.equal(torch.signbit(v.cpu()), torch.signbit(wv[:, :k]))
+    # along dim 0 of a 3-D tensor
+    x = torch.randint(0, 100, (66000, 2, 3), generator=g).to(dtype)
+    with on_gpu():
+        v, i = torch.topk(x.to("vk"), 10, dim=0)
+    wv, wi = torch.sort(x, dim=0, descending=True, stable=True)
+    check(i, wi[:10])
+    check(v, wv[:10])
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int32, torch.int64, torch.float16, torch.int8])
+def test_kthvalue_and_median_radix_select(dtype):
+    # long rows take kthvalue, median and nanmedian by radix select (M135):
+    # the entry at the stable sort's position (ties in index order; median's
+    # first NaN where a row has one), along dim 1 and dim 0
+    if dtype == torch.float64 and not HAS_FLOAT64:
+        pytest.skip("no float64 on this device")
+    g = torch.Generator().manual_seed(8)
+    rows, n = 3, 70001
+    if dtype.is_floating_point:
+        x = torch.randn(rows, n, generator=g) * 100
+        x[1, torch.rand(n, generator=g) < 0.05] = float("nan")
+        x[torch.rand(rows, n, generator=g) < 0.05] = 0.0
+        x = x.to(dtype)
+    else:
+        x = torch.randint(-100, 100, (rows, n), generator=g).to(dtype)  # (many ties)
+    sv, si = torch.sort(x, dim=1, stable=True)
+    nans = torch.isnan(x).sum(1) if dtype.is_floating_point else torch.zeros(rows, dtype=torch.long)
+    for k in (1, 2, 12345, n):
+        with on_gpu():
+            v, i = torch.kthvalue(x.to("vk"), k, dim=1)
+        check(i, si[:, k - 1])
+        check(v, sv[:, k - 1], equal_nan=True)
+    med = torch.where(nans > 0, n - nans, torch.full_like(nans, (n - 1) // 2))
+    nanmed = torch.clamp_min(torch.div(n - nans - 1, 2, rounding_mode="floor"), 0)
+    for fn, pos in ((torch.median, med), (torch.nanmedian, nanmed)):
+        with on_gpu():
+            v, i = fn(x.to("vk"), dim=1)
+        check(i, si.gather(1, pos[:, None])[:, 0])
+        check(v, sv.gather(1, pos[:, None])[:, 0], equal_nan=True)
+    with on_gpu():
+        v, i = torch.kthvalue(x.t().to("vk"), 5, dim=0, keepdim=True)
+        whole = torch.median(x[0].to("vk"))
+    check(i, si[:, 4][None])
+    check(whole, sv[0, (n - 1) // 2], equal_nan=True)
