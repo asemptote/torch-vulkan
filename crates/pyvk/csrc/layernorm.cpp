@@ -62,12 +62,13 @@ at::ScalarType stat_type(at::ScalarType t) {
   return at::isReducedFloatingType(t) ? at::kFloat : t;
 }
 
-// x float32, float64 or 16-bit (direct16), w and b of stat_type.
+// x float32, float64 or 16-bit (direct16), w and b of stat_type, or for a
+// 16-bit x of x's type (the f16w / bf16w kernels: params16).
 bool layernorm_kernel_ok(const at::Tensor& x, const at::Tensor& w, const at::Tensor& b) {
   at::ScalarType t = x.scalar_type();
   bool dtype = t == at::kFloat || (t == at::kDouble && vkt_has_float64()) || direct16(t);
   for (const at::Tensor* p : {&w, &b}) {
-    if (p->defined() && (!is_vk(*p) || p->scalar_type() != stat_type(t))) {
+    if (p->defined() && (!is_vk(*p) || (p->scalar_type() != stat_type(t) && !(direct16(t) && p->scalar_type() == t)))) {
       return false;
     }
   }
@@ -98,10 +99,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> empty_layer_norm(const at::Tensor
           at::full(stat_shape(input, k), std::numeric_limits<double>::quiet_NaN(), stats)};
 }
 
-void launch(uint32_t op, LayerNormParams& p, at::ScalarType t, bool has_w, bool has_b) {
+// (w16: w and b are 16-bit tensors of x's type t, read by the f16w / bf16w
+// kernels)
+void launch(uint32_t op, LayerNormParams& p, at::ScalarType t, bool has_w, bool has_b, bool w16 = false) {
   int64_t groups = std::min<int64_t>(p.m, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("layernorm_") + storage_label(t), {op, has_w ? 1u : 0u, has_b ? 1u : 0u}, p,
+  dispatch(std::string("layernorm_") + storage_label(t) + (w16 ? "w" : ""), {op, has_w ? 1u : 0u, has_b ? 1u : 0u}, p,
            static_cast<uint32_t>(groups));
 }
 
@@ -128,6 +131,19 @@ at::Tensor as_float32(const at::Tensor& t) {
   return t.defined() ? t.to(at::kFloat) : t;
 }
 
+// Whether the kernels read a 16-bit x's parameters as they are (f16w,
+// bf16w): direct16, and every defined one of x's type. Otherwise they are
+// copied to float32 for the kernel, two launches a call (M129).
+bool params16(const at::Tensor& x, const at::Tensor& w, const at::Tensor& b) {
+  at::ScalarType t = x.scalar_type();
+  return direct16(t) && (!w.defined() || w.scalar_type() == t) && (!b.defined() || b.scalar_type() == t);
+}
+
+// A parameter as the kernel takes it: as it is where params16, else float32.
+at::Tensor kernel_param(const at::Tensor& p, bool w16) {
+  return w16 ? p : as_float32(p);
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm(const at::Tensor& input,
                                                                  at::IntArrayRef normalized_shape,
                                                                  const std::optional<at::Tensor>& weight_opt,
@@ -148,9 +164,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm(const at::Tenso
     return {out.to(input.scalar_type()), mean, rstd};
   }
   if ((m == 0 || n == 0) && empty_ok(input, weight, bias)) return empty_layer_norm(input, k);
-  if (half) {  // (16-bit parameters in float32 for the kernel)
-    weight = as_float32(weight);
-    bias = as_float32(bias);
+  bool w16 = half && params16(input, weight, bias);
+  if (half) {  // (16-bit parameters as they are, or in float32, for the kernel)
+    weight = kernel_param(weight, w16);
+    bias = kernel_param(bias, w16);
   }
   if (!layernorm_kernel_ok(input, weight, bias) || m == 0 || n == 0) {
     auto s = on_cpu("aten::native_layer_norm", "", input, normalized_shape, weight_opt, bias_opt, eps);
@@ -172,7 +189,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm(const at::Tenso
   p.m = static_cast<uint32_t>(m);
   p.n = static_cast<uint32_t>(n);
   p.eps = pack_param(eps, st);
-  launch(op::LAYERNORM_FORWARD, p, input.scalar_type(), w.defined(), b.defined());
+  launch(op::LAYERNORM_FORWARD, p, input.scalar_type(), w.defined(), b.defined(), w16);
   return {out, mean, rstd};
 }
 
@@ -204,7 +221,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_backward(
   // (16-bit: x and grad_output as they are, all else in float32, the
   // parameter gradients in their dtype)
   at::ScalarType st = stat_type(input.scalar_type());
-  at::Tensor w = half ? as_float32(weight) : weight, b = half ? as_float32(bias) : bias;
+  bool w16 = half && params16(input, weight, bias);
+  at::Tensor w = half ? kernel_param(weight, w16) : weight, b = half ? kernel_param(bias, w16) : bias;
   at::Tensor mu = half ? mean.to(st) : mean, rs = half ? rstd.to(st) : rstd;
   if (!layernorm_kernel_ok(input, w, b) || (st != input.scalar_type() && !half) || m == 0 || n == 0 ||
       !is_vk(grad_out) || grad_out.scalar_type() != input.scalar_type() || mu.scalar_type() != st ||
@@ -229,15 +247,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_backward(
     p.rstd = gpu_address(rs);
     p.m = static_cast<uint32_t>(m);
     p.n = static_cast<uint32_t>(n);
-    launch(op::LAYERNORM_BACKWARD, p, input.scalar_type(), w.defined(), false);
+    launch(op::LAYERNORM_BACKWARD, p, input.scalar_type(), w.defined(), false, w16);
   }
-  at::Tensor g2 = g.view({m, n}).to(st);
+  // (16-bit x and g as they are: x - mean and g * xhat are products of a
+  // 16-bit and a float32 tensor, one launch each with the bits of widened
+  // copies (#134), and g's sum accumulates in float32, where copying x and g
+  // to float32 took two launches over the whole tensor: M129)
+  at::Tensor g2 = g.view({m, n});
   if (mask[1] && weight.defined()) {
-    at::Tensor xhat = (x.view({m, n}).to(st) - mu.view({m, 1})) * rs.view({m, 1});
+    at::Tensor xhat = (x.view({m, n}) - mu.view({m, 1})) * rs.view({m, 1});
     gw = (g2 * xhat).sum(0).view(normalized_shape).to(weight.scalar_type());
   }
   if (mask[2] && bias.defined()) {
-    gb = g2.sum(0).view(normalized_shape).to(bias.scalar_type());
+    gb = g2.sum(0, false, st).view(normalized_shape).to(bias.scalar_type());
   }
   return {gx, gw, gb};
 }
@@ -274,7 +296,8 @@ std::tuple<at::Tensor, at::Tensor> fused_rms_norm(const at::Tensor& input, at::I
   int64_t m = n == 0 ? 0 : input.numel() / n;
   bool half = at::isReducedFloatingType(input.scalar_type());
   at::Tensor x = half && !direct16(input.scalar_type()) ? input.to(at::kFloat) : input;
-  at::Tensor w = half ? as_float32(weight) : weight;
+  bool w16 = half && params16(x, weight, at::Tensor());
+  at::Tensor w = half ? kernel_param(weight, w16) : weight;
   at::ScalarType st = stat_type(x.scalar_type());
   if (!layernorm_kernel_ok(x, w, at::Tensor()) || m == 0 || n == 0 || k < 1) {
     return rms_norm_composite(input, normalized_shape, weight_opt, eps);
@@ -293,7 +316,7 @@ std::tuple<at::Tensor, at::Tensor> fused_rms_norm(const at::Tensor& input, at::I
   p.m = static_cast<uint32_t>(m);
   p.n = static_cast<uint32_t>(n);
   p.eps = pack_param(e, st);
-  launch(op::LAYERNORM_RMS_FORWARD, p, x.scalar_type(), w.defined(), false);
+  launch(op::LAYERNORM_RMS_FORWARD, p, x.scalar_type(), w.defined(), false, w16);
   return {out.to(input.scalar_type()), rstd};
 }
 
@@ -306,7 +329,9 @@ std::tuple<at::Tensor, at::Tensor> fused_rms_norm_backward(const at::Tensor& gra
   int64_t m = n == 0 ? 0 : input.numel() / n;
   bool half = at::isReducedFloatingType(input.scalar_type());
   bool direct = half && direct16(input.scalar_type()) && grad_out.scalar_type() == input.scalar_type();
-  at::Tensor x = half && !direct ? input.to(at::kFloat) : input, w = half ? as_float32(weight) : weight;
+  at::Tensor x = half && !direct ? input.to(at::kFloat) : input;
+  bool w16 = half && params16(x, weight, at::Tensor());
+  at::Tensor w = half ? kernel_param(weight, w16) : weight;
   at::ScalarType st = stat_type(x.scalar_type());
   at::Tensor g = grad_out.to(x.scalar_type()).contiguous(), rs = rstd.to(st).contiguous();
   x = x.contiguous();
@@ -323,7 +348,7 @@ std::tuple<at::Tensor, at::Tensor> fused_rms_norm_backward(const at::Tensor& gra
       p.rstd = gpu_address(rs);
       p.m = static_cast<uint32_t>(m);
       p.n = static_cast<uint32_t>(n);
-      launch(op::LAYERNORM_RMS_BACKWARD, p, x.scalar_type(), wc.defined(), false);
+      launch(op::LAYERNORM_RMS_BACKWARD, p, x.scalar_type(), wc.defined(), false, w16);
     } else {  // (the formula with tensor ops)
       at::Tensor x2 = x.view({m, n}).to(st), g2 = g.view({m, n}).to(st), r2 = rs.view({m, 1});
       at::Tensor gw2 = w.defined() ? g2 * w.reshape({1, n}) : g2;

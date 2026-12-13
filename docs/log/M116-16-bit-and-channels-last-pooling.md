@@ -70,3 +70,21 @@ channels last.
 - Result and gradient strides must be the CPU's.
 - One launch each way (two for channels-last `avg_pool3d`), where the
   device has the 16-bit storage.
+
+## Follow-up: correctly rounded averages
+
+On the Intel HD 530 (Mesa), 12 of these tests failed: some averages and
+their gradients were 1 ulp off the CPU's in float32, and so, after
+rounding, sometimes 1 ulp off in 16-bit. Vulkan allows OpFDiv an error of
+2.5 ulp (M24), and that driver uses it. The AMD test GPU's division happens
+to be exact on these values. Average pooling's forward and backward now
+divide with `_fmath.slang`'s `m_div` (`m_div32` for float32 and the 16-bit
+types, which compute in float32), correctly rounded as the CPU's; the
+integer variant still truncates. The test's bit-for-bit comparison is
+unchanged.
+
+The exact quotient costs some time. On the HD 530, [32, 256, 28, 28] with
+a 2 × 2 window went from 2.09 to 2.61 ms forward and from 9.78 to 10.58 ms
+backward (float32, contiguous; the other dtypes and layouts alike). On the
+AMD test GPU it is about 10% forward and up to 25% backward, measured in
+different sessions. Max pooling and the integer variant are unchanged.

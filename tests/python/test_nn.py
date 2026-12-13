@@ -994,6 +994,53 @@ def test_16bit_norms_read_16_bits(dtype, name):
 
 
 @pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("norm", ["layer_norm", "rms_norm"])
+def test_16bit_norm_parameters_and_gradients(dtype, norm):
+    # 16-bit parameters of x's dtype are read as they are (layernorm.slang's
+    # f16w / bf16w), and layer norm's weight and bias gradients take x and g
+    # as they are (products with float32 tensors, a float32 sum) rather than
+    # float32 copies of both (M129): fewer launches than the float32 route,
+    # and its bits, forward and backward, for x's, the weight's and the
+    # bias's gradients.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(6)
+    x = (torch.randn(64, _N, generator=g) * 3 + 1).to(dtype).to("vk")
+    gy = torch.randn(64, _N, generator=g).to(dtype).to("vk")
+    w = (torch.randn(_N, generator=g) + 1).to(dtype).to("vk")
+    b = torch.randn(_N, generator=g).to(dtype).to("vk")
+    if norm == "layer_norm":
+        f = lambda x, w, b: F.layer_norm(x, (_N,), w, b)  # noqa: E731
+    else:
+        f = lambda x, w, b: F.rms_norm(x, (_N,), w) + 0 * b  # noqa: E731
+
+    def run(x, w, b):
+        ts = [t.detach().requires_grad_() for t in (x, w, b)]
+        y = f(*ts)
+        return [y.detach(), *torch.autograd.grad(y, ts, gy.to(y.dtype), allow_unused=True)]
+
+    def launches(fn):
+        fn()
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        r = fn()
+        tv.synchronize()
+        return r, tv._native.dispatch_count() - before
+
+    got, n16 = launches(lambda: run(x, w, b))
+    want, nwide = launches(lambda: [t.to(dtype) if t is not None else None for t in run(x.float(), w.float(), b.float())])
+    assert n16 < nwide, (n16, nwide)
+    for name, a, e in zip(("y", "gx", "gw", "gb"), got, want):
+        if a is None:
+            continue
+        assert a.dtype == dtype, name
+        assert torch.equal(a.cpu().view(torch.int16), e.cpu().view(torch.int16)), name
+    with on_gpu():  # (the forward alone: one launch, where the parameters' float32 copies took two more)
+        fwd = (lambda: F.layer_norm(x, (_N,), w, b)) if norm == "layer_norm" else (lambda: F.rms_norm(x, (_N,), w))
+        assert launches(fwd)[1] == 1
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
 def test_16bit_reductions_to_float32(dtype):
     # (autocast's float32 norms of 16-bit tensors) a float32 dtype= reads the
     # 16-bit input as it is, not a float32 copy, with the same bits
