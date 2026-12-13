@@ -58,5 +58,4 @@ loading the GPU at times):
 | 4 | 1024 x 1024 | 149 | 140 | 266 | 253 |
 
 Tall panels gain 1.3x to 8x; square matrices, whose panels have at most
-8 workgroups already, are unchanged within the noise (2048 x 2048 float32
-on the HD 530, 387 against 402 ms, is within its run-to-run spread).
+8 workgroups already, change by at most 4%.
