@@ -139,6 +139,16 @@ PyTorch's `SDPBackend` values:
 | Radix | `sort_keys`, `radix` (8-bit digits; tiles of 2048 entries, 4096 on AMD) | rows of at least 65536 | `TORCH_VK_RADIX_MIN=n`, `TORCH_VK_RADIX_TILE=2048` / `4096` | L40S, an integrated AMD Radeon, HD 530 (M130) |
 | Bitonic | `sort_keys`, `sort` | shorter rows | `TORCH_VK_RADIX_MIN` larger than the rows | — |
 
+## Sparse @ dense
+
+`addmm` and `mm` of a sparse matrix (COO or CSR) and a dense one
+(`sparse.cpp`), and dense @ sparse computed transposed:
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| By rows | `spmm`: a thread per output element over its row's entries (CSR: its row pointers; COO: a stable sort of the rows first when uncoalesced) | float32, float64 | `TORCH_VK_SPMM=0` turns it off | HD 530, an integrated AMD Radeon (M134) |
+| Gathered rows | each entry's scaled row of the dense matrix, the rows summed per output row in entry order (`segreduce`) | other dtypes | `TORCH_VK_SPMM=0` | — |
+
 ## Other ops
 
 These choose by shape or layout only, with no switch; the project's tests
@@ -149,7 +159,7 @@ cover each route by shape.
 | Reductions (`reduce.cpp`) | one thread per output where there are at least 256 outputs and the reduced dim is strided with contiguous outputs, or at most 32 long (lavapipe); else workgroups per output, with the reduced dim split in chunks of at least 2048 elements over up to 1024 workgroups and further passes; 1-D `max`/`min` of 2^31 or more elements in rows of 65536 |
 | `index_add`, `scatter_reduce`, `index_put` with accumulation (`indexing.cpp`) | whole rows by `segreduce` when dim 0 is contiguous and the index expanded; for `scatter_add`/`scatter_reduce` with an index expanded along other dims than the scattered one, its distinct rows sorted once and the expanded dims as the rows' width (out copied with them last, and back); else per element; indices beyond 2^26 elements in slices |
 | `bincount`, `histc` (`indexing.cpp`) | counted in shared memory by `bincount` (unweighted counts of up to 4096 bins; `histc` where its counts are exact in its dtype: up to 2^24 float32 values, 2^53 float64); else accumulated by `segreduce` (M132) |
-| Sparse products (`sparse.cpp`) | sparse @ sparse by `spgemm` without dense dims, else densified; dense @ sparse computed transposed; compressed layouts through COO |
+| Sparse @ sparse (`sparse.cpp`) | `spgemm` without dense dims, else densified; compressed layouts through COO |
 | Copies (`launch.cpp`), and `flip` as a copy that reads the flipped dims backwards (a bit per dim) | `copy8` for 5 to 8 dims after merging, else the strided kernels with a dispatch per outer index |
 | Interpolation, grid sampling (`python/torch_vulkan/_kernels.py`) | uint8 bilinear/bicubic/antialiased resizes in fixed point; float resizes by `resample` or by products, bicubic ones by `gridsample` (its upsample mode, as the backward's per-dim matrices); `grid_sample` by `gridsample` (bicubic: the composite of gathers for an input extent of 2^31 or more, which only an expanded view has) |
 | Every kernel (`crates/vkcore/src/lib.rs`, `wide_address.rs`) | with its addresses computed in 64-bit integers where an address in its push constants has more than 4 GiB of its tensor's allocation after it (NVIDIA wraps 32-bit offsets there; refused without `shaderInt64`), else as compiled (M56). Forced by `TORCH_VK_WIDE_ADDRESSES=1` (`test_addressing.py`) |
@@ -164,7 +174,7 @@ cover each route by shape.
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
 `TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_EIGH_QL`,
-`TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_addressing.py`
+`TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
 (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,

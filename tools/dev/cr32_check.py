@@ -1,5 +1,6 @@
-"""Checks torch.exp / torch.log on device "vk" (float32) against the
-correctly rounded result for every float32 input (#54, shaders/_cr32.slang).
+"""Checks torch.exp, log, exp2, log2 and log10 on device "vk" (float32)
+against the correctly rounded result for every float32 input (#54,
+shaders/_cr32.slang).
 
     python tools/dev/cr32_check.py exp [--chunks 0:256]
     python tools/dev/cr32_check.py exp --chunks 0:16 --dump DIR
@@ -11,7 +12,7 @@ saves vk's results (DIR/exp-NNN.npy, 64 MB a chunk) and --compare checks
 them against the reference on the CPU, in parallel, deleting each file once
 it is checked.
 
-The reference is numpy's float64 exp / log rounded to float32; where the
+The reference is numpy's float64 function rounded to float32; where the
 float64 value lies within 2^-44 (relative) of a float32 rounding boundary, so
 that float64's own error could decide the rounding, mpmath decides it at 200
 bits. Prints the mismatches (input, vk, reference) and a count per chunk
@@ -27,13 +28,16 @@ import mpmath
 import numpy as np
 
 mpmath.mp.prec = 200
+NUMPY = {"exp": np.exp, "log": np.log, "exp2": np.exp2, "log2": np.log2, "log10": np.log10}
+MPMATH = {"exp": mpmath.exp, "log": mpmath.log, "exp2": lambda v: mpmath.power(2, v),
+          "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10}
 CHUNK = 1 << 24
 
 
 def reference(fn, x):
     """float32 bits of fn(x), correctly rounded; x float32 (finite)."""
     with np.errstate(all="ignore"):
-        d = (np.exp if fn == "exp" else np.log)(x.astype(np.float64))
+        d = NUMPY[fn](x.astype(np.float64))
         f = d.astype(np.float32)
     # the two rounding boundaries around f, in float64 (exact)
     f64 = f.astype(np.float64)
@@ -54,7 +58,7 @@ def reference(fn, x):
 
 
 def exact_bits(fn, x):
-    v = mpmath.exp(mpmath.mpf(x)) if fn == "exp" else mpmath.log(mpmath.mpf(x))
+    v = MPMATH[fn](mpmath.mpf(x))
     c = np.float32(float(v))  # within an ulp or so; pick among its neighbours exactly
     best = None
     for cand in (np.nextafter(c, np.float32(-np.inf)), c, np.nextafter(c, np.float32(np.inf))):
@@ -64,7 +68,7 @@ def exact_bits(fn, x):
         if best is None or err < best[0]:
             best = (err, cand)
     r = best[1]
-    if fn == "exp" and v >= mpmath.mpf(2) ** 128 * (1 - mpmath.mpf(2) ** -25):
+    if fn.startswith("exp") and v >= mpmath.mpf(2) ** 128 * (1 - mpmath.mpf(2) ** -25):
         r = np.float32(np.inf)
     return np.array([r], np.float32).view(np.uint32)[0]
 
@@ -72,7 +76,7 @@ def exact_bits(fn, x):
 def inputs(fn, c):
     u = np.arange(c * CHUNK, (c + 1) * CHUNK, dtype=np.uint64).astype(np.uint32)
     x = u.view(np.float32)
-    keep = np.isfinite(x) if fn == "exp" else (np.isfinite(x) & (x > 0))
+    keep = np.isfinite(x) if fn.startswith("exp") else (np.isfinite(x) & (x > 0))
     return x[keep]
 
 
@@ -103,7 +107,7 @@ def compare_file(job):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("fn", choices=["exp", "log"])
+    ap.add_argument("fn", choices=list(NUMPY))
     ap.add_argument("--chunks", default="0:256")
     ap.add_argument("--dump", metavar="DIR", help="only save vk's results, one .npy a chunk")
     ap.add_argument("--compare", metavar="DIR", help="check saved results (no GPU)")

@@ -46,8 +46,8 @@ T unary_op(int op, T x)
     case UNARY_COS: return m_cos(x);
     case UNARY_TANH: return m_tanh(x);
     case UNARY_SIGMOID: return m_sigmoid(x);
-    case UNARY_EXP2: return m_exp2(x);
-    case UNARY_LOG2: return m_log2(x);
+    case UNARY_EXP2: return m_exp2_cr(x);
+    case UNARY_LOG2: return m_log2_cr(x);
     case UNARY_TAN: return m_tan(x);
     case UNARY_ASIN: return m_asin(x);
     case UNARY_ACOS: return m_acos(x);
@@ -57,7 +57,7 @@ T unary_op(int op, T x)
     case UNARY_ASINH: return m_asinh(x);
     case UNARY_ACOSH: return m_acosh(x);
     case UNARY_ATANH: return m_atanh(x);
-    case UNARY_LOG10: return m_log10(x);
+    case UNARY_LOG10: return m_log10_cr(x);
     case UNARY_LOG1P: return m_log1p(x);
     case UNARY_EXPM1: return m_expm1(x);
     case UNARY_ERF: return m_erf(x);
