@@ -152,6 +152,46 @@ def test_tril_triu(dtype, diagonal):
         check(got, want)
 
 
+# (the feature bit the bits kernel needs: 2 int16, 8 int8, as capabilities())
+_NARROW = {torch.float16: 2, torch.bfloat16: 2, torch.int16: 2, torch.int8: 8, torch.uint8: 8,
+           torch.float8_e4m3fn: 8}
+
+
+@pytest.mark.parametrize("dtype", list(_NARROW), ids=str)
+def test_tril_triu_narrow_dtypes_one_launch(dtype):
+    # 1- and 2-byte dtypes move their bits through triangle_b8 / triangle_b2
+    # (zero is all zero bits): one launch, not a widening copy, the wider
+    # kernel and a narrowing copy (M125). The CPU's bits, NaN payloads and
+    # signed zeros included.
+    if not tv._native.capabilities() & _NARROW[dtype]:
+        pytest.skip("no 8- or 16-bit integer kernels on this device")
+    g = torch.Generator().manual_seed(5)
+    bits = torch.randint(-128 if dtype.itemsize == 1 else -32768, 128 if dtype.itemsize == 1 else 32768,
+                         (3, 7, 9), generator=g, dtype=torch.int8 if dtype.itemsize == 1 else torch.int16)
+    x = bits.view(dtype)
+    v = x.to("vk")
+    for diagonal in (0, 2, -3):
+        for f in (lambda t: t.tril(diagonal), lambda t: t.triu(diagonal), lambda t: t.transpose(1, 2).triu(diagonal)):
+            with on_gpu():
+                f(v)
+                tv.synchronize()
+                before = tv._native.dispatch_count()
+                got = f(v)
+                tv.synchronize()
+                launches = tv._native.dispatch_count() - before
+            assert launches == 1
+            assert got.dtype == dtype
+            # (the CPU's tril of the bits, as it has no float8 tril: zero is
+            # all zero bits in each of these dtypes)
+            assert torch.equal(got.cpu().view(bits.dtype), f(bits))
+            if dtype in (torch.float16, torch.bfloat16):
+                assert torch.equal(got.cpu().view(bits.dtype), f(x).view(bits.dtype))
+    with on_gpu():
+        w = v.clone()
+        w.tril_(1)
+    assert torch.equal(w.cpu().view(bits.dtype), bits.tril(1))
+
+
 @pytest.mark.float64
 def test_small_and_batched_linalg_use_cpu_correctly():
     a = make((4, 50, 50), torch.float64) + 50 * torch.eye(50, dtype=torch.float64)

@@ -339,11 +339,35 @@ at::Tensor tri_solve(const at::Tensor& a3, const at::Tensor& b3, bool upper, boo
 
 struct GetrfParams {
   uint64_t a, piv, info, pval, pidx, pos;
-  uint32_t rows, cols, ld, sa, k, b, j, spiv, groups, pad;
+  uint32_t rows, cols, ld, sa, k, b, j, spiv, groups, chunks;
 };
 static_assert(sizeof(GetrfParams) == 88, "must match shaders/getrf.slang");
 constexpr int64_t kGetrfRows = 32;  // RW in shaders/getrf.slang
 constexpr int64_t kGetrfPanelRows = 256;  // PANEL_ROWS in shaders/getrf.slang
+
+// START and STEP run on at most this many workgroups per matrix, each taking
+// as many chunks of kGetrfRows rows as that needs (M137): every workgroup of
+// a STEP reduces every workgroup's candidate, and a workgroup per 32 rows
+// cost far more than a few workgroups on the HD 530 (best at about 8 in all,
+// across the batch) and, for one matrix or two, on the AMD iGPU (best at
+// 8 to 16; batches of 4 or more were fastest with no limit). So: with the
+// device's compute units known, max(units, 16) for fewer than 4 matrices and
+// no limit for more; unknown (the HD 530 reports none), 8 shared by the
+// batch. TORCH_VK_LU_GROUPS=n sets n per matrix.
+int64_t lu_groups(int64_t batch) {
+  static const int64_t env = [] {
+    const char* e = std::getenv("TORCH_VK_LU_GROUPS");
+    return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
+  }();
+  if (env > 0) {
+    return env;
+  }
+  int64_t units = vkt_compute_units();
+  if (units > 0) {
+    return batch >= 4 ? std::numeric_limits<int32_t>::max() : std::max<int64_t>(units, 16);
+  }
+  return std::max<int64_t>(8 / batch, 1);
+}
 
 // Panels of at most this many rows run on one workgroup per matrix
 // (getrf.slang's PANEL: one dispatch instead of 66; M133), up to 128 rows
@@ -375,7 +399,7 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     return r;
   }
   // the panels on many workgroups (shaders/getrf.slang), a column per dispatch
-  int64_t groups = (m + kGetrfRows - 1) / kGetrfRows;
+  int64_t groups = std::min((m + kGetrfRows - 1) / kGetrfRows, lu_groups(B));
   at::Tensor pval = at::empty({B, 2, groups}, a.options().dtype(c10::toRealValueType(a.scalar_type())));
   at::Tensor pidx = at::empty({B, 2, groups, 2}, a.options().dtype(at::kInt));
   at::Tensor pos = at::empty({B, 2, m}, a.options().dtype(at::kInt));
@@ -398,7 +422,9 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     int64_t b = std::min(kBlock, kmax - k);
     g.k = static_cast<uint32_t>(k);
     g.b = static_cast<uint32_t>(b);
-    uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows - 1) / kGetrfRows);
+    int64_t chunks = ((m - k + kGetrfRows - 1) / kGetrfRows + groups - 1) / groups;
+    g.chunks = static_cast<uint32_t>(chunks);
+    uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows * chunks - 1) / (kGetrfRows * chunks));
     if (m - k <= std::min<int64_t>(lu_panel_rows(), B >= 4 ? 256 : 128)) {
       dispatch(kernel, {op::GETRF_PANEL, unit}, g, 1u, bz);
     } else {
@@ -2079,6 +2105,13 @@ at::Tensor eigvals_vk(const at::Tensor& a) {
 template <bool Upper>
 at::Tensor& triangle_out(const at::Tensor& self, int64_t diagonal, at::Tensor& out) {
   const char* label = dtype_label(self.scalar_type());
+  if (label == nullptr && !self.is_complex()) {
+    // (1- and 2-byte dtypes, float16 and bfloat16 among them: their bits,
+    // zero being all zero bits, in one launch rather than a widening copy
+    // and a narrowing one around the float32 kernel: M125)
+    int64_t size = self.element_size();
+    label = size == 1 && has_feature(kFeatureInt8) ? "b8" : size == 2 && has_feature(kFeatureInt16) ? "b2" : nullptr;
+  }
   at::native::resize_output(out, self.sizes());
   if (label == nullptr || !is_vk(self) || !is_vk(out) || self.dim() < 2 || out.scalar_type() != self.scalar_type()) {
     on_cpu(Upper ? "aten::triu" : "aten::tril", "out", self, diagonal, out);

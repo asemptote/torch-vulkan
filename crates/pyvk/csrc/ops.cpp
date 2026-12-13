@@ -484,6 +484,21 @@ bool binary_gpu(const BinaryOp& op, const at::Tensor& self, const at::Tensor* ot
   // and writes them, computing in float32 (shaders/_store16.slang): one
   // launch, the bits of the widening path below (#134).
   const char* label16 = is_half(dtype) ? storage_label(dtype) : nullptr;
+  // A bool or 8-bit integer operand of such an op (a mask: x * mask, as
+  // dropout's) is cast to the dtype first, which is exact, as the CPU
+  // converts it: a small launch, then the 16-bit kernel, where widening
+  // copies of both operands and a narrowing one back took four (M127).
+  at::Tensor lhs16, other16;
+  if (label16 != nullptr && out.scalar_type() == dtype && !scalar && is_vk(*lhs) && is_vk(*other)) {
+    auto exact = [](at::ScalarType t) { return t == at::kBool || t == at::kByte || t == at::kChar; };
+    if (lhs->scalar_type() == dtype && exact(other->scalar_type())) {
+      other16 = other->to(dtype);
+      other = &other16;
+    } else if (other->scalar_type() == dtype && exact(lhs->scalar_type())) {
+      lhs16 = lhs->to(dtype);
+      lhs = &lhs16;
+    }
+  }
   bool direct16 = label16 != nullptr && out.scalar_type() == dtype && lhs->scalar_type() == dtype &&
                   (scalar || other->scalar_type() == dtype);
   // A float32 result of a 16-bit and a float32 tensor (autocast's mixed

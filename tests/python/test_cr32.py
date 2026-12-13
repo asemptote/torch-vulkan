@@ -1,4 +1,4 @@
-"""Correctly rounded float32 exp, log, exp2, log2 and log10
+"""Correctly rounded float32 exp, log, exp2, log2, log10, expm1 and log1p
 (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
 edges of the ranges, against the correctly rounded result (float64 rounded
 once, mpmath where float64 alone could round the wrong way).
@@ -22,18 +22,22 @@ def sample(fn, n=1 << 20, seed=0):
     rng = np.random.default_rng(seed)
     u = rng.integers(0, 1 << 32, n, dtype=np.uint64).astype(np.uint32)
     x = u.view(np.float32)
+    def unif(a, b, m):
+        return rng.uniform(a, b, m).astype(np.float32)
     if fn.startswith("exp"):
-        # most of the interesting range, plus the subnormal results
-        lo, sub, hi = (-104, -87, 89) if fn == "exp" else (-150, -126, 128)
-        x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)],
-                            rng.uniform(lo, hi, n // 4).astype(np.float32),
-                            rng.uniform(lo, sub, n // 8).astype(np.float32),
-                            rng.uniform(-2.0**-10, 2.0**-10, n // 8).astype(np.float32)])
+        # most of the interesting range, the subnormal results (exp, exp2) or
+        # the -1 end (expm1), and around 0
+        lo, sub, hi = {"exp": (-104, -87, 89), "exp2": (-150, -126, 128), "expm1": (-18, -10, 89)}[fn]
+        x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(lo, hi, n // 4), unif(lo, sub, n // 8),
+                            unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.04, 0.04, n // 8)])
+    elif fn == "log1p":
+        x = np.concatenate([x[np.isfinite(x) & (x > -1)], unif(-1, -0.98, n // 8), unif(-0.04, 0.04, n // 4),
+                            unif(-2.0**-10, 2.0**-10, n // 8)])
     else:
-        x = np.concatenate([np.abs(x[np.isfinite(x) & (x != 0)]),
-                            rng.uniform(0.98, 1.02, n // 4).astype(np.float32),
+        x = np.concatenate([np.abs(x[np.isfinite(x) & (x != 0)]), unif(0.98, 1.02, n // 4),
                             (u[: n // 8] & 0x007fffff).view(np.float32)])  # subnormals
-    return x[np.isfinite(x) & ((x > 0) if fn.startswith("log") else True)]
+    keep = np.isfinite(x) & (x > (-1 if fn == "log1p" else 0) if fn.startswith("log") else True)
+    return x[keep]
 
 
 LOG_EDGES = [0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x3f7fffff, 0x3f800001, 0x3f7c0000, 0x3f820000,
@@ -45,6 +49,12 @@ EDGES = {
     # 128 and below, -150 (half of 2^-149) and above, -149, -126 and around, small integers
     "exp2": [0x43000000, 0x42ffffff, 0xc3160000, 0xc315ffff, 0xc3150000, 0xc2fc0000, 0xc2fbffff, 0xc2fc0001,
              0x3f800000, 0xbf800000, 0x40400000, 0x3f000000, 0x33000000, 0xb3000000, 0x00000001, 0x80000001],
+    # the overflow and -1 ends, 2^-25 and +-2^-5 (where the series ends) and around them
+    "expm1": [0x42b17217, 0x42b17218, 0xc18c0000, 0xc18bffff, 0x33000000, 0xb3000000, 0x33000001, 0xb3000001,
+              0x3d000000, 0xbd000000, 0x3cffffff, 0xbcffffff, 0x3f800000, 0xbf800000, 0x00000001, 0x80000001],
+    # -1 and above, 2^-25 and +-2^-6, around them, large values
+    "log1p": [0xbf800000, 0xbf7fffff, 0xbf000000, 0x33000000, 0xb3000000, 0x33000001, 0xb3000001, 0x3c800000,
+              0xbc800000, 0x3c7fffff, 0xbc7fffff, 0x3c800001, 0x7f7fffff, 0x4b800000, 0x00000001, 0x80000001],
     "log": LOG_EDGES,
     "log2": LOG_EDGES,
     "log10": LOG_EDGES,
@@ -68,7 +78,7 @@ def test_special_values(fn):
     x = torch.tensor([0.0, -0.0, inf, -inf, nan, -1.0, 1.0, -2.0**-149, -3.5, -1e-30, -1e30, -2.0**-130])
     with on_gpu():
         got = getattr(torch, fn)(x.to("vk")).cpu()
-    want = getattr(torch, fn)(x)
+    want = getattr(torch, fn)(x.double()).float()  # (the CPU's float32 log1p(2^-149) is 0)
     torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
     # (exp(+-0) = 1 exactly, log(+-0) = -inf, log(1) = +0)
     assert not torch.signbit(got[6])
