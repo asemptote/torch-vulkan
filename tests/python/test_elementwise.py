@@ -579,6 +579,35 @@ def test_dropout_launches_and_values(dtype):
     assert torch.equal(back.cpu(), x * m * (1 / 0.7))
 
 
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("kw", [{}, {"nan": 0.1}, {"posinf": 1e10, "neginf": -70000.0}, {"posinf": 65520.0},
+                                {"nan": 1e-8, "neginf": -0.0}], ids=str)
+def test_16bit_nan_to_num_one_launch(dtype, kw):
+    # float16/bfloat16 nan_to_num runs the 16-bit unary kernel: one launch,
+    # the replacements (by default the dtype's extremes) rounded to the
+    # dtype as the CPU rounds them, so the CPU's bits (M126).
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(3)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40, 0.1])
+    x = torch.cat([special, torch.randn(991, generator=g) * 3]).to(dtype)
+    x[torch.rand(1000, generator=g) < 0.1] = float("nan")
+    x[torch.rand(1000, generator=g) < 0.05] = float("inf")
+    xv = x.to("vk")
+    with on_gpu():
+        torch.nan_to_num(xv, **kw)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = torch.nan_to_num(xv, **kw)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+        inplace = xv.clone().nan_to_num_(**kw)
+    want = torch.nan_to_num(x, **kw)
+    assert launches == 1
+    assert torch.equal(got.cpu().view(torch.int16), want.view(torch.int16))
+    assert torch.equal(inplace.cpu().view(torch.int16), want.view(torch.int16))
+
+
 _MIXED_OPS = {
     "add": lambda a, b: a + b,
     "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),
