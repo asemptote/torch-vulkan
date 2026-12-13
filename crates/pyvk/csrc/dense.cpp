@@ -542,10 +542,25 @@ at::Tensor block_t_gemm(const at::Tensor& v_in, const at::Tensor& tau_panel) {
 
 struct GeqrfParams {
   uint64_t a, tau, part, refl;
-  uint32_t rows, ld, sa, k, b, j, groups, ntau;
+  uint32_t rows, ld, sa, k, b, j, groups, ntau, chunks, pad;
 };
-static_assert(sizeof(GeqrfParams) == 64, "must match shaders/geqrf.slang");
+static_assert(sizeof(GeqrfParams) == 72, "must match shaders/geqrf.slang");
 constexpr int64_t kGeqrfRows = 256;  // RW in shaders/geqrf.slang
+
+// The QR panel's DOT and UPD on at most this many workgroups per matrix,
+// each taking as many chunks of kGeqrfRows rows as that needs (M180): every
+// workgroup forms the column's reflector from all of its rows and adds up
+// every workgroup's partial sums. TORCH_VK_QR_GROUPS=n sets n per matrix.
+int64_t qr_groups(int64_t batch) {
+  static const int64_t env = [] {
+    const char* e = std::getenv("TORCH_VK_QR_GROUPS");
+    return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
+  }();
+  if (env > 0) {
+    return env;
+  }
+  return std::numeric_limits<int32_t>::max();
+}
 
 // In-place geqrf of a3 [B, m, n]; returns tau [B, min(m, n)]. Each panel is
 // factored over many workgroups, two dispatches per column
@@ -558,7 +573,7 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   if (B == 0 || kmax == 0) {
     return tau;
   }
-  int64_t groups = (m + kGeqrfRows - 1) / kGeqrfRows;
+  int64_t groups = std::min((m + kGeqrfRows - 1) / kGeqrfRows, qr_groups(B));
   at::Tensor part = at::empty({B, groups, kBlock}, a3.options());
   at::Tensor refl = at::empty({B, 4}, a3.options());
   GeqrfParams g{};
@@ -579,7 +594,9 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
     g.b = static_cast<uint32_t>(b);
     for (int64_t j = k; j < k + b; ++j) {
       g.j = static_cast<uint32_t>(j);
-      uint32_t gx = static_cast<uint32_t>((m - j + kGeqrfRows - 1) / kGeqrfRows);
+      int64_t chunks = ((m - j + kGeqrfRows - 1) / kGeqrfRows + groups - 1) / groups;
+      g.chunks = static_cast<uint32_t>(chunks);
+      uint32_t gx = static_cast<uint32_t>((m - j + kGeqrfRows * chunks - 1) / (kGeqrfRows * chunks));
       dispatch(kernel, {op::GEQRF_DOT}, g, gx, bz);
       dispatch(kernel, {op::GEQRF_UPD}, g, gx, bz);
     }
