@@ -1611,6 +1611,61 @@ def test_rms_norm_and_robust_loss_backward_kernels(dtype):
             torch.testing.assert_close(grads[1], grads[0])
 
 
+_ELEMENTWISE_LOSSES = {
+    "mse": lambda a, t, r: F.mse_loss(a, t, reduction=r),
+    "smooth_l1": lambda a, t, r: F.smooth_l1_loss(a, t, reduction=r, beta=0.7),
+    "smooth_l1_beta0": lambda a, t, r: F.smooth_l1_loss(a, t, reduction=r, beta=0.0),
+    "huber": lambda a, t, r: F.huber_loss(a, t, reduction=r, delta=1.3),
+    "bce_with_logits": lambda a, t, r: F.binary_cross_entropy_with_logits(a, t.sigmoid(), reduction=r),
+    "bce_with_logits_weights": lambda a, t, r: F.binary_cross_entropy_with_logits(
+        a, t.sigmoid(), weight=t.abs()[:1], pos_weight=t.abs()[0] + 0.5, reduction=r),
+}
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("name", list(_ELEMENTWISE_LOSSES))
+def test_elementwise_losses_in_one_kernel(name, dtype, reduction):
+    # (the loss of each element by one binary kernel, the CPU's formula, then
+    # the mean or sum (M119): values and gradients as the CPU's, a broadcast
+    # target, and 2 launches for a mean or sum where the decompositions took
+    # 10 or more)
+    fn = _ELEMENTWISE_LOSSES[name]
+    x = make((37, 50), torch.float32, 1).to(dtype)
+    t = make((37, 50), torch.float32, 2).to(dtype)
+    if name.startswith("bce"):
+        x[0, :4] = torch.tensor([-200.0, 200.0, 0.0, -0.0]).to(dtype)  # (log_sigmoid's tails)
+    res = []
+    for dev in ("cpu", "vk"):
+        xd = x.to(dev).detach().requires_grad_()  # (a leaf on each device)
+        with on_gpu() if dev == "vk" else contextlib.nullcontext():
+            y = fn(xd, t.to(dev), reduction)
+            y.backward(torch.ones_like(y))
+        res.append((y.detach().cpu(), xd.grad.cpu()))
+    (y_c, g_c), (y_v, g_v) = res
+    assert y_v.dtype == y_c.dtype and y_v.shape == y_c.shape
+    tol = dict(rtol=1e-5, atol=1e-5) if dtype == torch.float32 else dict(rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(y_v, y_c, **tol)
+    torch.testing.assert_close(g_v, g_c, **tol)
+    # (beta = 0 is l1_loss in torch.nn.functional, not smooth_l1_loss)
+    if not name.endswith(("weights", "beta0")) and reduction != "none":
+        xv, tv_ = x.to("vk"), t.to("vk")
+        if name.startswith("bce"):
+            tv_ = tv_.sigmoid()
+            fn2 = lambda: F.binary_cross_entropy_with_logits(xv, tv_, reduction=reduction)
+        else:
+            fn2 = lambda: fn(xv, tv_, reduction)
+        _, n = launches(fn2)
+        assert n == 2, n
+    # a broadcast target (not for BCE: torch.nn.functional requires equal sizes)
+    if name.startswith("bce"):
+        return
+    tb = t[:1]
+    with on_gpu():
+        got = fn(x.to("vk"), tb.to("vk"), reduction)
+    torch.testing.assert_close(got.cpu(), fn(x, tb, reduction), **tol)
+
+
 DIRECT_CONV_SCRIPT = r"""
 import os, torch, torch.nn.functional as F, torch_vulkan as tv
 if os.environ["TORCH_VK_CONV"] == "direct" and tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
