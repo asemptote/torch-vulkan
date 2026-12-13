@@ -329,6 +329,53 @@ COOPMAT = {torch.float16: bool(tv._native.capabilities() & 16), torch.bfloat16: 
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_subgroup_gemm_16bit(dtype):
+    # float16 and bfloat16 products where they run on shaders/gemmsg.slang
+    # (no 16-bit cooperative matrices; not Arm's gemm4s): its f16 and bf16
+    # instances read the operands as they are and round the result once, in
+    # one launch, with the bits of the float32 product of widened copies that
+    # ran before (M128). Edges, column-major operands (x @ W.t()), batches,
+    # alpha, beta, a broadcast bias, a view, and sums past float16's range.
+    if COOPMAT[dtype] or tv._native.kernel_subgroup_size("gemmsg_f32") == 0 or "Mali" in tv.device_name():
+        pytest.skip("16-bit products do not run on gemmsg here")
+    if not tv._native.capabilities() & (4 if dtype == torch.float16 else 2):
+        pytest.skip("no 16-bit storage for this dtype")
+    g = torch.Generator().manual_seed(4)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g).to(dtype).to("vk")
+
+    def wide(f, *ts):  # (the float32 route: widened copies, rounded once)
+        return f(*(t.float() for t in ts)).to(dtype)
+
+    def check(f, *ts, launches=1):
+        f(*ts)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(*ts)
+        tv.synchronize()
+        assert tv._native.dispatch_count() - before == launches
+        want = wide(f, *ts)
+        assert got.dtype == dtype
+        assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16))
+
+    for m, k, n in [(64, 32, 64), (65, 36, 63), (17, 200, 129), (33, 12, 20), (300, 1004, 70), (512, 128, 384)]:
+        a, b, w = rand(m, k), rand(k, n), rand(n, k)
+        check(torch.matmul, a, b)
+        check(lambda a, w: a @ w.t(), a, w)  # (B along k: a Linear's forward)
+        check(lambda a, b: a.t().contiguous().t() @ b, a, b, launches=2)  # (column-major A: its copy, then one)
+        bias = rand(n)
+        check(lambda a, w, bias: torch.nn.functional.linear(a, w, bias), a, w, bias)
+    a, b, c = rand(3, 20, 16), rand(3, 16, 36), rand(20, 36)
+    check(torch.bmm, a, b)
+    check(lambda c, a, b: torch.addmm(c, a, b, beta=0.5, alpha=2), c, a[1], b[1])
+    x = rand(65, 40)
+    check(lambda x, w: x[1:, 4:] @ w, x, rand(36, 24))
+    big = torch.full((40, 64), 300.0, dtype=dtype, device="vk")  # (sums past float16's range: inf)
+    check(lambda u, v: u @ v.t(), big, big)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_coopmat_16bit_gemm(dtype):
     # shaders/gemmcm.slang: 16-bit products accumulated in float32 and rounded
     # once, as the CPU's float32 product of the same values rounded to the
