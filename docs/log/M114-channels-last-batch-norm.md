@@ -54,7 +54,52 @@ AMD test GPU (no cooperative matrices), bfloat16, ms, 10 launches at a time
 | [8, 256, 14, 14] forward | 0.118 | — | 0.122 |
 | [8, 256, 14, 14] backward | 0.109 | — | 0.141 |
 
-L40S: see below once measured.
+Both GPUs again after merging main (13 Dec), channels last, ms, 10 launches
+at a time (best of 5), main → this change:
+
+| | AMD test GPU | Intel HD 530 |
+|---|--:|--:|
+| bfloat16 [4, 64, 28, 28] forward | 2.146 → 0.104 | 1.011 → 0.568 |
+| bfloat16 [4, 64, 28, 28] backward | 0.641 → 0.121 | 0.718 → 0.449 |
+| bfloat16 [8, 64, 56, 56] forward | 2.962 → 0.459 | 10.61 → 1.884 |
+| bfloat16 [8, 64, 56, 56] backward | 1.043 → 0.395 | 5.354 → 1.699 |
+| bfloat16 [8, 256, 28, 28] forward | 1.563 → 0.521 | 6.538 → 1.686 |
+| bfloat16 [8, 256, 28, 28] backward | 1.476 → 0.551 | 5.381 → 1.644 |
+| bfloat16 [8, 2048, 7, 7] forward | 1.196 → 0.161 | 3.301 → 0.902 |
+| bfloat16 [8, 2048, 7, 7] backward | 0.775 → 0.192 | 3.949 → 0.799 |
+| float32 [8, 64, 56, 56] forward | 2.715 → 0.454 | 9.278 → 1.857 |
+| float32 [8, 256, 28, 28] backward | 2.907 → 0.755 | 5.804 → 1.783 |
+| float32 [8, 2048, 7, 7] forward | 0.702 → 0.201 | 2.612 → 0.850 |
+
+Every channels-last shape measured, in both dtypes, is faster on both GPUs.
+Contiguous inputs take the same launches as before; their differences
+between runs are noise. (The AMD GPU's channels-last figures before the
+change are higher than in the table above, measured on another day.)
+
+Intel HD 530 (Mesa, no cooperative matrices), ms, 10 launches at a time
+(best of 5), main against this change. Contiguous inputs take the same
+launches as before; their differences are run-to-run noise.
+
+| | dtype | channels last, before | channels last, after | contiguous |
+|---|---|--:|--:|--:|
+| [4, 64, 28, 28] forward | bfloat16 | 1.011 | 0.568 | 0.550 |
+| [4, 64, 28, 28] backward | bfloat16 | 0.718 | 0.449 | 0.471 |
+| [8, 64, 56, 56] forward | bfloat16 | 10.61 | 1.884 | 1.555 |
+| [8, 64, 56, 56] backward | bfloat16 | 5.354 | 1.699 | 1.502 |
+| [8, 256, 28, 28] forward | bfloat16 | 6.538 | 1.686 | 1.597 |
+| [8, 256, 28, 28] backward | bfloat16 | 5.381 | 1.644 | 1.594 |
+| [8, 2048, 7, 7] forward | bfloat16 | 3.301 | 0.902 | 2.119 |
+| [8, 2048, 7, 7] backward | bfloat16 | 3.949 | 0.799 | 2.142 |
+| [8, 64, 56, 56] forward | float32 | 9.278 | 1.857 | 1.511 |
+| [8, 64, 56, 56] backward | float32 | 5.968 | 1.862 | 1.699 |
+| [8, 2048, 7, 7] forward | float32 | 2.612 | 0.850 | 2.073 |
+| [8, 2048, 7, 7] backward | float32 | 3.991 | 0.806 | 2.131 |
+
+Every channels-last shape measured is faster, by 1.6 to 5.6 times; with
+few, long rows ([8, 2048, 7, 7]) channels last is now faster than
+contiguous.
+
+The L40S timing is a follow-up for when the cluster is reachable again.
 
 ## Tests
 
