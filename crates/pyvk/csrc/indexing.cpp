@@ -1189,6 +1189,38 @@ at::Tensor& index_reduce_out(const at::Tensor& self, int64_t dim, const at::Tens
   return out;
 }
 
+struct BincountParams {
+  uint64_t x, partial, counts;
+  uint32_t n, bins, groups, pad;
+};
+static_assert(sizeof(BincountParams) == 40, "must match shaders/bincount.slang");
+constexpr int64_t kCountBinsMax = 4096;  // MAX_BINS in shaders/bincount.slang
+
+// The counts [bins] (int32) of the values of v (int32 or int64) in [0, bins),
+// bins <= kCountBinsMax, by shaders/bincount.slang (M132); values outside
+// are not counted.
+at::Tensor count_bins(const at::Tensor& v_in, int64_t bins) {
+  at::Tensor v = v_in.scalar_type() == at::kInt || v_in.scalar_type() == at::kLong ? v_in.reshape({-1}).contiguous()
+                                                                                   : v_in.reshape({-1}).to(at::kInt);
+  int64_t n = v.numel();
+  at::Tensor counts = at::empty({bins}, v.options().dtype(at::kInt));
+  // a workgroup per 16384 values, at most 256 (the second dispatch sums
+  // the workgroups' counts per bin)
+  uint32_t groups = static_cast<uint32_t>(std::clamp<int64_t>((n + 16383) / 16384, 1, 256));
+  at::Tensor partial = at::empty({groups, bins}, v.options().dtype(at::kInt));
+  BincountParams p{};
+  p.x = gpu_address(v);
+  p.partial = gpu_address(partial);
+  p.counts = gpu_address(counts);
+  p.n = static_cast<uint32_t>(n);
+  p.bins = static_cast<uint32_t>(bins);
+  p.groups = groups;
+  std::string kernel = v.scalar_type() == at::kLong ? "bincount_i64" : "bincount_i32";
+  dispatch(kernel, {0u}, p, groups);
+  dispatch(kernel, {1u}, p, static_cast<uint32_t>((bins + 255) / 256));
+  return counts;
+}
+
 at::Tensor bincount(const at::Tensor& self, const std::optional<at::Tensor>& weights, int64_t minlength) {
   TORCH_CHECK(minlength >= 0, "minlength should be >= 0");
   reject_dtype("bincount", self.scalar_type(), at::isFloatingType(self.scalar_type()) || self.scalar_type() == at::kBool);
@@ -1206,6 +1238,9 @@ at::Tensor bincount(const at::Tensor& self, const std::optional<at::Tensor>& wei
   at::Tensor bounds = at::stack({self.min(), self.max()}).to(at::kLong).cpu();
   TORCH_CHECK(bounds[0].item<int64_t>() >= 0, "bincount only supports 1-d non-negative integral inputs.");
   int64_t size = std::max(bounds[1].item<int64_t>() + 1, minlength);
+  if (!has_w && size <= kCountBinsMax && self.numel() < (int64_t(1) << 31)) {
+    return count_bins(self, size).to(at::kLong);
+  }
   at::Tensor out = at::zeros({size}, self.options().dtype(dtype));
   at::Tensor values = has_w ? *weights : at::ones({self.numel()}, self.options().dtype(dtype));
   at::Tensor dst_view = out.as_strided({self.numel()}, {0});
@@ -1248,13 +1283,22 @@ at::Tensor& histc_out(const at::Tensor& self, int64_t bins, const at::Scalar& mi
   if (self.numel() == 0) {
     return out;
   }
-  // Bin b holds edges[b] <= x < edges[b + 1]; x == max goes in the last bin.
-  at::Tensor edges = at::linspace(lo, hi, bins + 1, self.options());
+  // The CPU's bin (its histc kernel's linear interpolation): x in
+  // [lo, hi] goes in bin trunc((x - lo) * bins / (hi - lo)), in x's dtype
+  // and in that order (elementwise ops round as the CPU's: M132), and
+  // x == hi in the last.
   at::Tensor x = self.reshape({-1});
-  at::Tensor last = edges.narrow(0, bins, 1), first = edges.narrow(0, 0, 1);
-  at::Tensor bucket = at::searchsorted(edges, x, false, /*right=*/true) - 1;
-  bucket = at::where(at::eq(x, last), at::full_like(bucket, bins - 1), bucket);
+  at::Tensor first = at::scalar_tensor(lo, self.options()), last = at::scalar_tensor(hi, self.options());
+  at::Tensor bucket = at::div(at::mul(at::sub(x, first), static_cast<double>(bins)), at::sub(last, first)).to(at::kLong);
+  bucket = at::clamp_max(bucket, bins - 1);
   at::Tensor keep = at::logical_and(at::ge(x, first), at::le(x, last));
+  // counted without a sort where the counts are exact in out's dtype (the
+  // CPU adds ones in it)
+  int64_t exact = t == at::kDouble ? (int64_t(1) << 53) : t == at::kFloat ? (int64_t(1) << 24) : 0;
+  if (bins <= kCountBinsMax && x.numel() <= exact) {
+    out.copy_(count_bins(at::where(keep, bucket, at::full_like(bucket, -1)), bins));
+    return out;
+  }
   at::Tensor offsets = at::masked_select(bucket, keep) * out.stride(0);  // (elements apart in out)
   at::Tensor dst_view = out.as_strided({offsets.numel()}, {0});
   accumulate(dst_view, offsets, at::ones({offsets.numel()}, out.options()), op::SEGREDUCE_SUM, true);
@@ -1269,12 +1313,12 @@ at::Tensor histc(const at::Tensor& self, int64_t bins, const at::Scalar& min, co
 
 // ---------------------------------------------------------------- nonzero, masked_select, masked_scatter_
 
-struct NonzeroParams {
-  uint64_t mask, csum, out;
-  uint32_t n, ndim, stride, pad;
+struct CompactParams {
+  uint64_t mask, counts, out;
+  uint32_t n, ndim, tiles, groups;
   uint32_t size[8];
 };
-static_assert(sizeof(NonzeroParams) == 72, "must match shaders/nonzero.slang");
+static_assert(sizeof(CompactParams) == 72, "must match shaders/compact.slang");
 
 at::Tensor& nonzero_out(const at::Tensor& self, at::Tensor& out) {
   TORCH_CHECK(self.device() == out.device(), "Expected all tensors to be on the same device, but found at least two "
@@ -1301,32 +1345,38 @@ at::Tensor& nonzero_out(const at::Tensor& self, at::Tensor& out) {
   int64_t ndim = self.dim();
   // (a cast to bool is x != 0, for every dtype: uint8 masks too)
   at::Tensor mask = self.to(at::kBool).contiguous().reshape({-1});
-  int64_t count = 0;
-  at::Tensor csum;
-  if (mask.numel() > 0) {
-    csum = at::cumsum(mask, 0, at::kLong);
-    count = csum[-1].item<int64_t>();
+  TORCH_CHECK(mask.numel() < kKernelOffsets, "torch_vulkan: nonzero of more than 2^31 elements");
+  if (mask.numel() == 0) {
+    at::native::resize_output(out, {0, ndim});
+    return out;
   }
+  // Each tile's count, their prefix and total, then each tile writes its
+  // elements' coordinates in order (shaders/compact.slang, M136).
+  constexpr int64_t kTile = 4096;  // TILE in shaders/compact.slang
+  int64_t tiles = (mask.numel() + kTile - 1) / kTile;
+  at::Tensor counts = at::empty({tiles + 1}, mask.options().dtype(at::kInt));
+  CompactParams p{};
+  p.mask = gpu_address(mask);
+  p.counts = gpu_address(counts);
+  p.n = static_cast<uint32_t>(mask.numel());
+  p.ndim = static_cast<uint32_t>(ndim);
+  p.tiles = static_cast<uint32_t>(tiles);
+  p.groups = static_cast<uint32_t>(std::min<int64_t>(tiles, 65535));
+  for (int64_t d = 0; d < ndim; ++d) {
+    p.size[d] = static_cast<uint32_t>(self.size(d));
+  }
+  dispatch("compact", {0u}, p, p.groups);
+  dispatch("compact", {1u}, p, 1u);
+  int64_t count = static_cast<uint32_t>(counts[tiles].item<int32_t>());
   at::native::resize_output(out, {count, ndim});
   if (count == 0 || ndim == 0) {
     return out;
   }
+  TORCH_CHECK(count * ndim < kKernelOffsets, "torch_vulkan: nonzero of 2^31 coordinates or more");
   // The kernel writes rows contiguously; use a temporary if out is strided.
   at::Tensor target = out.is_contiguous() ? out : at::empty({count, ndim}, out.options());
-  NonzeroParams p{};
-  p.mask = gpu_address(mask);
-  p.csum = gpu_address(csum);
   p.out = gpu_address_out(target);
-  TORCH_CHECK(mask.numel() < kKernelOffsets && count * ndim < kKernelOffsets,
-              "torch_vulkan: nonzero of more than 2^31 elements, or coordinates");
-  p.n = static_cast<uint32_t>(mask.numel());
-  p.ndim = static_cast<uint32_t>(ndim);
-  for (int64_t d = 0; d < ndim; ++d) {
-    p.size[d] = static_cast<uint32_t>(self.size(d));
-  }
-  uint32_t groups = 0;
-  check(vkt_grid_1d(p.n, &groups, &p.stride));
-  dispatch("nonzero", {}, p, groups);
+  dispatch("compact", {2u}, p, p.groups);
   if (!target.is_same(out)) {
     out.copy_(target);
   }

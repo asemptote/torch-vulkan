@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from _util import HAS_FLOAT64, check, make, on_gpu
+from _util import FLOATS, HAS_FLOAT64, check, make, on_gpu
 
 SORTABLE = [torch.float32, torch.float64, torch.int32, torch.int64, torch.bool, torch.uint8, torch.int8,
             torch.int16, torch.float16, torch.bfloat16]
@@ -225,6 +225,37 @@ def test_bincount_histc():
             torch.histc(f, 10, -2, 2), torch.histc(f, 7)]
     for g, k in zip(got, want):
         check(g, k, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int32, torch.int16, torch.uint8, torch.int8])
+def test_bincount_counts(dtype):
+    # Unweighted counts of up to 4096 bins take shaders/bincount.slang, more
+    # the accumulating route (M132).
+    g = torch.Generator().manual_seed(1)
+    for n, hi, minlength in ((1, 1, 0), (1000, 7, 0), (100003, 127, 5), (1 << 20, 100, 4096), (3000, 4096, 0),
+                             (3000, 5000, 0), (5, 3, 6000)):
+        if hi > torch.iinfo(dtype).max + 1:
+            continue
+        x = torch.randint(0, hi, (n,), generator=g).to(dtype)
+        with on_gpu():
+            got = torch.bincount(x.to("vk"), minlength=minlength)
+        want = torch.bincount(x, minlength=minlength)
+        assert got.dtype == want.dtype and torch.equal(got.cpu(), want), (n, hi, minlength)
+
+
+@pytest.mark.parametrize("dtype", FLOATS)
+def test_histc_bins_as_the_cpu(dtype):
+    # The CPU's bins exactly, values on bin edges included (M132), up to
+    # 4096 bins counted by shaders/bincount.slang, more by accumulation.
+    g = torch.Generator().manual_seed(2)
+    for n in (10, 100003, 1 << 20):
+        f = torch.randn(n, generator=g).to(dtype)
+        f[: n // 10] = torch.round(f[: n // 10] * 4) / 4
+        f[-1] = 2.0
+        for args in ((10, -2, 2), (7, 0, 0), (4096, -1, 1), (100, -3, 3), (4096, 0, 0), (5000, -2, 2), (3, 0.5, 0.5)):
+            with on_gpu():
+                got = torch.histc(f.to("vk"), *args)
+            assert torch.equal(got.cpu(), torch.histc(f, *args)), (n, args)
 
 
 def test_small_reductions():

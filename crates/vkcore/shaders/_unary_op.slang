@@ -40,14 +40,14 @@ T unary_op(int op, T x)
     case UNARY_TRUNC: return trunc(x);
     case UNARY_ROUND: return m_round_even(x);
     case UNARY_FRAC: return x - trunc(x);
-    case UNARY_EXP: return m_exp(x);
-    case UNARY_LOG: return m_log(x);
+    case UNARY_EXP: return m_exp_cr(x);  // (correctly rounded, #54)
+    case UNARY_LOG: return m_log_cr(x);
     case UNARY_SIN: return m_sin(x);
     case UNARY_COS: return m_cos(x);
     case UNARY_TANH: return m_tanh(x);
     case UNARY_SIGMOID: return m_sigmoid(x);
-    case UNARY_EXP2: return m_exp2(x);
-    case UNARY_LOG2: return m_log2(x);
+    case UNARY_EXP2: return m_exp2_cr(x);
+    case UNARY_LOG2: return m_log2_cr(x);
     case UNARY_TAN: return m_tan(x);
     case UNARY_ASIN: return m_asin(x);
     case UNARY_ACOS: return m_acos(x);
@@ -57,7 +57,7 @@ T unary_op(int op, T x)
     case UNARY_ASINH: return m_asinh(x);
     case UNARY_ACOSH: return m_acosh(x);
     case UNARY_ATANH: return m_atanh(x);
-    case UNARY_LOG10: return m_log10(x);
+    case UNARY_LOG10: return m_log10_cr(x);
     case UNARY_LOG1P: return m_log1p(x);
     case UNARY_EXPM1: return m_expm1(x);
     case UNARY_ERF: return m_erf(x);
@@ -67,9 +67,10 @@ T unary_op(int op, T x)
     case UNARY_DIGAMMA: return m_digamma(x);
     case UNARY_SINC: return m_sinc(x);
     // (activations as the CPU's formulas, #54: x / (1 + e^-x), and mish's
-    // log1p(e^x), which overflows to x * tanh(inf) = x as the CPU's does)
-    case UNARY_SILU: return m_div(x, T(1) + m_exp(-x));
-    case UNARY_MISH: return x * m_tanh(m_log1p(m_exp(x)));
+    // log1p(e^x), which overflows to x * tanh(inf) = x as the CPU's does;
+    // with the exp and log ops' correctly rounded e^x and ln x)
+    case UNARY_SILU: return m_div(x, T(1) + m_exp_cr(-x));
+    case UNARY_MISH: return x * m_tanh(m_log1p(m_exp_cr(x)));
     case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf(x * LIT(0.7071067811865476)));
     case UNARY_GELU_TANH: {
         T inner = LIT(0.7978845608028654) * (x + LIT(0.044715) * (x * x * x));  // (the CPU's order)
@@ -78,7 +79,7 @@ T unary_op(int op, T x)
     case UNARY_LOG_SIGMOID: return -m_softplus(-x);
     case UNARY_SOFTPLUS: {  // beta = alpha, threshold = beta
         T b = T(alpha()), bx = b * x;
-        return bx > T(beta()) ? x : m_div(m_log1p(m_exp(bx)), b);  // (the CPU's formula)
+        return bx > T(beta()) ? x : m_div(m_log1p(m_exp_cr(bx)), b);  // (the CPU's formula)
     }
     case UNARY_ELU:  // alpha, scale = beta, input_scale = gamma
         return x > T(0) ? T(beta()) * x : T(beta()) * T(alpha()) * m_expm1(x * T(gamma()));
@@ -86,7 +87,7 @@ T unary_op(int op, T x)
         if (isnan(x)) return x;  // explicit: float64 comparisons with NaN are not trusted to be false
         T z = x;
         if (T(gamma()) != T(0)) z = z < T(alpha()) ? T(alpha()) : (z > T(1) - T(alpha()) ? T(1) - T(alpha()) : z);  // NaN stays
-        return m_log(m_div(z, T(1) - z));
+        return m_log_cr(m_div(z, T(1) - z));
     }
     case UNARY_HARDTANH:
         // (NaN tested first: NVIDIA's compiler turns these selects into

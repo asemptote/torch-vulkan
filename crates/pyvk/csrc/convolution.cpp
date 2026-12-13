@@ -316,8 +316,9 @@ struct ConvcmParams {
   int32_t ph, pw;
   uint32_t kr, kc, splits;
   uint64_t ws;
+  uint32_t Cx, mo;
 };
-static_assert(sizeof(ConvcmParams) == 112, "must match shaders/convcm.slang");
+static_assert(sizeof(ConvcmParams) == 120, "must match shaders/convcm.slang");
 
 // Whether 2-D convolutions of 16-bit type t run as shaders/convcm.slang:
 // where the device multiplies that type on cooperative matrices (gemmcm.slang)
@@ -346,23 +347,31 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
                          at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
   at::ScalarType t = x.scalar_type();
   bool use_bias = bias.has_value() && bias->defined();
-  if (x.dim() != 4 || groups != 1 || !use_convcm(t) || w.scalar_type() != t ||
+  if (x.dim() != 4 || groups < 1 || !use_convcm(t) || w.scalar_type() != t ||
       (use_bias && bias->scalar_type() != t)) {
     return {};
   }
-  int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3), Co = w.size(0), KH = w.size(2),
-          KW = w.size(3);
+  // (C and Cm: a group's input and output channels; Cx and Co: x's and y's)
+  int64_t N = x.size(0), Cx = x.size(1), C = Cx / groups, H = x.size(2), W = x.size(3), Co = w.size(0),
+          Cm = Co / groups, KH = w.size(2), KW = w.size(3);
   // (k8: the weight's rows padded to a multiple of 8 for C not one, whose
   // pieces of the input then take each value's own tap)
   int64_t L = out[0] * out[1], n = N * L, k = KH * KW * C, k8 = ceil_div(k, 8) * 8;
   bool any_c = C % 8 != 0;
+  // (groups, M113: each group's product in its own workgroups (z), for
+  // groups of a multiple of 8 channels; of 4, ResNeXt's first stage, it was
+  // no faster than conv_few_outputs on the L40S, 0.42 ms against 0.40)
   if (KH * KW < 2 || k == 0 || x.numel() >= kKernelOffsets || N * Co * L >= kKernelOffsets ||
-      Co * k8 >= kKernelOffsets) {
+      Co * k8 >= kKernelOffsets || groups > kMaxGroups || (groups > 1 && any_c)) {
     return {};
   }
   int64_t bm = 0, bn = 0, splits = 1, kc = k8;
-  const char* tile = coop_tile(Co, n, k8, bm, bn);
-  if (tile == nullptr) {
+  const char* tile = groups > 1 && Cm <= 64 ? nullptr : coop_tile(Cm, n, k8, bm, bn);
+  if (tile == nullptr && groups > 1) {
+    tile = "s";  // (the small tile: a group's few rows, or too few tiles; its groups fill the GPU)
+    bm = 64;
+    bn = 128;
+  } else if (tile == nullptr) {
     // Too few output tiles to fill the GPU (ResNet's 512 channels at 7 x 7):
     // the small tile with k split into pieces, enough for about two
     // workgroups per SM, of at least 16 blocks of k (M112). Unsplit, this
@@ -426,11 +435,13 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
   p.w = gpu_address(wc);
   p.y = gpu_address_out(y);
   p.bias = use_bias ? gpu_address(b) : 0;
-  p.m = static_cast<uint32_t>(Co);
+  p.m = static_cast<uint32_t>(Cm);
+  p.mo = static_cast<uint32_t>(Co);
   p.n = static_cast<uint32_t>(n);
   p.k = static_cast<uint32_t>(k8);
   p.kr = static_cast<uint32_t>(k);
   p.C = static_cast<uint32_t>(C);
+  p.Cx = static_cast<uint32_t>(Cx);
   p.H = static_cast<uint32_t>(H);
   p.W = static_cast<uint32_t>(W);
   p.OW = static_cast<uint32_t>(out[1]);
@@ -450,9 +461,10 @@ at::Tensor conv_implicit(const at::Tensor& x, const at::Tensor& w, const std::op
     p.y = 0;
   }
   dispatch(std::string(t == at::kHalf ? "convcm_f16_" : "convcm_bf16_") + tile,
-           {use_bias ? 1u : 0u, last ? 0u : any_c ? 2u : 1u, y_last ? 1u : 0u, splits > 1 ? 1u : 0u}, p,
-           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)),
-           static_cast<uint32_t>(splits));
+           {use_bias ? 1u : 0u, last ? 0u : any_c ? 2u : 1u, y_last ? 1u : 0u, splits > 1 ? 1u : 0u,
+            groups > 1 ? 1u : 0u},
+           p, static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Cm, bm)),
+           static_cast<uint32_t>(groups > 1 ? groups : splits));
   if (splits > 1) {
     // (the pieces added up in a fixed order, the bias added, rounded once)
     at::Tensor bias3 = use_bias ? b.view({1, Co, 1}).expand({N, Co, L}) : at::Tensor();
@@ -466,8 +478,9 @@ struct ConvcmwParams {
   uint64_t x, g, ws;
   uint32_t m, n, k, kc, C, H, W, OW, L, KW, sh, sw, dh, dw;
   int32_t ph, pw;
+  uint32_t Cx, mo, G, pad_;
 };
-static_assert(sizeof(ConvcmwParams) == 88, "must match shaders/convcmw.slang");
+static_assert(sizeof(ConvcmwParams) == 104, "must match shaders/convcmw.slang");
 
 // The weight's gradient of an ungrouped 2-D float16 or bfloat16 convolution
 // with more than one tap, where use_convcm, as an implicit product on
@@ -486,11 +499,13 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   at::ScalarType t = x.scalar_type();
   static const bool f16 = vkt_kernel_subgroup_size("convcmw_f16_l") == 32;
   static const bool bf16 = vkt_kernel_subgroup_size("convcmw_bf16_l") == 32;
-  if (x.dim() != 4 || groups != 1 || !use_convcm(t) || !(t == at::kHalf ? f16 : bf16) || g.scalar_type() != t) {
+  if (x.dim() != 4 || groups < 1 || groups > kMaxGroups || !use_convcm(t) || !(t == at::kHalf ? f16 : bf16) ||
+      g.scalar_type() != t) {
     return {};
   }
-  int64_t N = x.size(0), C = x.size(1), H = x.size(2), W = x.size(3), Co = g.size(1), KH = wsize[2],
-          KW = wsize[3], OW = g.size(3), L = g.size(2) * OW;
+  // (C and Cm: a group's channels of x and of g, M113; Cx and Co: all of them)
+  int64_t N = x.size(0), Cx = x.size(1), C = Cx / groups, H = x.size(2), W = x.size(3), Co = g.size(1),
+          Cm = Co / groups, KH = wsize[2], KW = wsize[3], OW = g.size(3), L = g.size(2) * OW;
   int64_t n = KH * KW * C, k = N * L;
   // (C not a multiple of 8, e.g. an image's 3 channels: x read channels
   // first, one value at a time, each under its own tap; M112)
@@ -499,28 +514,48 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   // large, and the implicit product was no faster on the L40S: 64 to 128
   // channels from 56 x 56 at stride 2, 0.122 ms with the rows, 0.132
   // without; ResNet's stem, 3 channels at stride 2, see M112)
-  if (KH * KW < 2 || k == 0 || (!bf && (stride[0] != 1 || stride[1] != 1)) || x.numel() >= kKernelOffsets ||
+  // (grouped, M113: the rows are a product per group; any stride)
+  // (groups of fewer than 8 channels: conv_grouped_weight_grad, which for
+  // ResNeXt's groups of 4 at 56 x 56 took 0.46 ms against this one's 1.37)
+  if (KH * KW < 2 || k == 0 || (!bf && groups == 1 && (stride[0] != 1 || stride[1] != 1)) ||
+      (groups > 1 && C < 8) ||
+      x.numel() >= kKernelOffsets ||
       g.numel() >= kKernelOffsets) {
     return {};
   }
-  // ([N, H, W, C], or [N, C, H, W] for bf; [N, Co, OH, OW])
-  at::Tensor xc = bf ? x.contiguous() : x.permute({0, 2, 3, 1}).contiguous(), gc = g.contiguous();
   // (OH OW not a multiple of 8: g read one value at a time, which for
   // ResNet's 14 x 14 outputs took 0.190 ms against the rows' 0.215 on the
   // L40S, but for its 7 x 7 ones 0.214 against 0.185: not for fewer than 64
   // positions, whose pieces of 8 cross from one sample's row into the next
-  // too often)
+  // too often. There, with a group's output channels a multiple of 8, g
+  // channels last instead (a copy unless it is so already), 8 channels at a
+  // position in one load (AT, M113): on the L40S, ResNeXt's 1024 channels in
+  // groups of 32 at 7 x 7 took 0.106 ms against the rows' 0.251, 64
+  // channels 0.070 against 0.119, 2048 to 512 0.427 against 0.496, but 512
+  // channels 0.196 against 0.182; at 14 x 14, AT was slower than one value
+  // at a time for groups of 16, 0.181 ms against 0.150.
+  // TORCH_VK_CONVCMW=noat: never AT, at: AT wherever a group's channels
+  // allow, for comparisons)
+  static const int at_env = [] {
+    const char* env = std::getenv("TORCH_VK_CONVCMW");
+    return env == nullptr ? 0 : std::string(env) == "noat" ? 1 : std::string(env) == "at" ? 2 : 0;
+  }();
   bool aligned = L % 8 == 0;
-  if (!aligned && L < 64) {
+  bool at_mode = Cm % 8 == 0 && at_env != 1 && ((!aligned && L < 64) || at_env == 2);
+  if (!aligned && !at_mode && L < 64) {
     return {};
   }
-  if ((!bf && gpu_address(xc) % 16 != 0) || (aligned && gpu_address(gc) % 16 != 0)) {
+  // ([N, H, W, C], or [N, C, H, W] for bf; [N, Co, OH, OW], or [N, OH, OW, Co] for AT)
+  at::Tensor xc = bf ? x.contiguous() : x.permute({0, 2, 3, 1}).contiguous();
+  at::Tensor gc = at_mode ? g.permute({0, 2, 3, 1}).contiguous() : g.contiguous();
+  if ((!bf && gpu_address(xc) % 16 != 0) || ((aligned || at_mode) && gpu_address(gc) % 16 != 0)) {
     return {};
   }
   // (the small tile for 64 channels or fewer: half the large tile's rows would be empty)
-  bool small = Co <= 64;
+  bool small = Cm <= 64;
   int64_t bm = small ? 64 : 128, bn = small ? 128 : 256, bk = 32;
-  int64_t tiles = ceil_div(Co, bm) * ceil_div(n, bn), units = std::max<int64_t>(vkt_compute_units(), 32);
+  int64_t tiles = ceil_div(Cm, bm) * ceil_div(n, bn) * groups,
+          units = std::max<int64_t>(vkt_compute_units(), 32);
   // pieces of at least 16 blocks of k, enough for about 8 subgroups per SM:
   // one large tile's workgroup, two small ones' (on the L40S, 64 to 128
   // channels at stride 2 from 56 x 56 took 0.149 ms in two large tiles per
@@ -531,7 +566,7 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
                                        std::max<int64_t>(1, k / (16 * bk)));
   int64_t kc = ceil_div(ceil_div(k, splits), bk) * bk;
   splits = ceil_div(k, kc);
-  if (ceil_div(n, bn) > kMaxGroups || ceil_div(Co, bm) > kMaxGroups || splits > kMaxGroups ||
+  if (ceil_div(n, bn) > kMaxGroups || ceil_div(Cm, bm) > kMaxGroups || splits * groups > kMaxGroups ||
       splits * Co * n >= kKernelOffsets) {
     return {};
   }
@@ -540,11 +575,14 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   p.x = gpu_address(xc);
   p.g = gpu_address(gc);
   p.ws = gpu_address_out(ws);
-  p.m = static_cast<uint32_t>(Co);
+  p.m = static_cast<uint32_t>(Cm);
+  p.mo = static_cast<uint32_t>(Co);
+  p.G = static_cast<uint32_t>(groups);
   p.n = static_cast<uint32_t>(n);
   p.k = static_cast<uint32_t>(k);
   p.kc = static_cast<uint32_t>(kc);
   p.C = static_cast<uint32_t>(C);
+  p.Cx = static_cast<uint32_t>(Cx);
   p.H = static_cast<uint32_t>(H);
   p.W = static_cast<uint32_t>(W);
   p.OW = static_cast<uint32_t>(OW);
@@ -557,9 +595,9 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   p.ph = static_cast<int32_t>(pad[0].first);
   p.pw = static_cast<int32_t>(pad[1].first);
   dispatch(std::string(t == at::kHalf ? "convcmw_f16_" : "convcmw_bf16_") + (small ? "s" : "l"),
-           {aligned ? 1u : 0u, bf ? 1u : 0u}, p,
-           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Co, bm)),
-           static_cast<uint32_t>(splits));
+           {aligned ? 1u : 0u, bf ? 1u : 0u, at_mode ? 1u : 0u}, p,
+           static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Cm, bm)),
+           static_cast<uint32_t>(splits * groups));
   at::Tensor sum = splits > 1 ? ws.sum(0) : ws[0];  // [Co, KH KW C], float32
   at::Tensor gw = at::empty(wsize, x.options());
   gw.copy_(sum.view({Co, KH, KW, C}).permute({0, 3, 1, 2}));  // (rounded once)
@@ -1355,6 +1393,12 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   if (N == 0 || L == 0) {
     return at::zeros(wsize, x.options());
   }
+  // (the implicit product first: for groups of 8 channels it beat
+  // conv_grouped_weight_grad on the L40S, 0.25 ms against 0.49 for ResNeXt's
+  // 256 channels at 28 x 28; it declines groups of fewer than 8, M113)
+  if (at::Tensor gw = weight_grad_implicit(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
+    return gw;
+  }
   if (at::Tensor gw = conv_grouped_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
@@ -1364,9 +1408,6 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     }
   }
   if (at::Tensor gw = pointwise_weight_grad(x, g, wsize, stride, pad, groups); gw.defined()) {
-    return gw;
-  }
-  if (at::Tensor gw = weight_grad_implicit(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
   if (N > 1 && N * L * C * Kp >= kKernelOffsets) {

@@ -343,6 +343,20 @@ struct GetrfParams {
 };
 static_assert(sizeof(GetrfParams) == 88, "must match shaders/getrf.slang");
 constexpr int64_t kGetrfRows = 32;  // RW in shaders/getrf.slang
+constexpr int64_t kGetrfPanelRows = 256;  // PANEL_ROWS in shaders/getrf.slang
+
+// Panels of at most this many rows run on one workgroup per matrix
+// (getrf.slang's PANEL: one dispatch instead of 66; M133), up to 128 rows
+// for fewer than 4 matrices, where the column-per-dispatch STEPs' many
+// workgroups win on the taller panels. TORCH_VK_LU_PANEL_ROWS=n sets it
+// (0: a dispatch per column always), up to 256.
+int64_t lu_panel_rows() {
+  static const int64_t n = [] {
+    const char* env = std::getenv("TORCH_VK_LU_PANEL_ROWS");
+    return std::min<int64_t>(env != nullptr ? std::atoll(env) : kGetrfPanelRows, kGetrfPanelRows);
+  }();
+  return n;
+}
 
 struct Lu {
   at::Tensor lu;     // [B, m, n]
@@ -385,10 +399,14 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     g.k = static_cast<uint32_t>(k);
     g.b = static_cast<uint32_t>(b);
     uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows - 1) / kGetrfRows);
-    dispatch(kernel, {op::GETRF_START, unit}, g, gx, bz);
-    for (int64_t j = k; j < k + b; ++j) {
-      g.j = static_cast<uint32_t>(j);
-      dispatch(kernel, {op::GETRF_STEP, unit}, g, gx, bz);
+    if (m - k <= std::min<int64_t>(lu_panel_rows(), B >= 4 ? 256 : 128)) {
+      dispatch(kernel, {op::GETRF_PANEL, unit}, g, 1u, bz);
+    } else {
+      dispatch(kernel, {op::GETRF_START, unit}, g, gx, bz);
+      for (int64_t j = k; j < k + b; ++j) {
+        g.j = static_cast<uint32_t>(j);
+        dispatch(kernel, {op::GETRF_STEP, unit}, g, gx, bz);
+      }
     }
     dispatch(kernel, {op::GETRF_SWAP, unit}, g, static_cast<uint32_t>((n + 255) / 256), bz);
     if (k + b < n) {

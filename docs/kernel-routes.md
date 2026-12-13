@@ -60,7 +60,7 @@ in chunks.
 | Route | Kernels | Selected when | Force with | Tuned on |
 |---|---|---|---|---|
 | Direct | `conv4s` (`conv4s_f16h` with float16 arithmetic); tile `r4n2` on Mali, else `r8n2` with float16 arithmetic, `r8n1` without | GPUs with 16-lane subgroups; on Mali only for float16 arithmetic, or float16/bfloat16 with 5 or more inner taps. Stride 1, inner dilation 1, 2, 3 or 5, at least 3 inner taps, not depthwise, 2-D/3-D outputs at least 8 wide, at least 2048 output positions over the batch, sizes within 32-bit offsets and 65535 workgroups | `TORCH_VK_CONV=direct` / `im2col`, `TORCH_VK_FP16_ARITHMETIC` | HD 530, Mali-G57 (M47; the 2048 and width rules on both) |
-| Implicit (cooperative matrices) | `convcm` (tiles `l`, `m`, `s` as `gemmcm`'s) | float16/bfloat16 where 16-bit products run on cooperative matrices: 2-D, one group, more than one tap, element offsets within 32 bits; where the matrix products would split k for want of tiles (e.g. 512 channels at 7 x 7 on the L40S), the small tile with k split too, the pieces added up by `splitk` (M112). The input read in place: channels last with 16-byte loads (a copy for outputs narrower than 16), channels first with one load per value, or channels first with each value's own tap where C is not a multiple of 8 | `TORCH_VK_CONV=im2col` (off); `TORCH_VK_CONVCM=last` (always the channels-last copy), `TORCH_VK_CONVCM=nosplit` (no split: the columns) | L40S (M110, M112) |
+| Implicit (cooperative matrices) | `convcm` (tiles `l`, `m`, `s` as `gemmcm`'s) | float16/bfloat16 where 16-bit products run on cooperative matrices: 2-D, one group or groups of a multiple of 8 channels (each group's product in its own workgroups, M113), more than one tap, element offsets within 32 bits; where the matrix products would split k for want of tiles (e.g. 512 channels at 7 x 7 on the L40S), the small tile with k split too, the pieces added up by `splitk` (M112). The input read in place: channels last with 16-byte loads (a copy for outputs narrower than 16), channels first with one load per value, or channels first with each value's own tap where C is not a multiple of 8 | `TORCH_VK_CONV=im2col` (off); `TORCH_VK_CONVCM=last` (always the channels-last copy), `TORCH_VK_CONVCM=nosplit` (no split: the columns) | L40S (M110, M112, M113) |
 | float16/bfloat16 in float32 | the float32 routes below | 16-bit inputs `conv4s` did not take: computed in float32, rounded once; except where 16-bit products run on cooperative matrices (`gemmcm`, the matrix products' route) and the rows layout applies: its columns in 16 bits (positions padded to a multiple of 8) and the product on `gemmcm`, accumulated in float32 with the bias, rounded once (M62) | shape; `TORCH_VK_GEMM` (any value turns `gemmcm` off) | L40S (M62) |
 | Depthwise | `dwconv` | one input channel per group (any taps, stride, dilation, multiplier; float32, float64, int32, int64, and float16/bfloat16 storage), element offsets within 32 bits: one invocation per output | `TORCH_VK_DWCONV=0` (the products below) | HD 530, Mali-G57, lavapipe, L40S (M49) |
 | Rows layout | im2col columns and `bmm` | one group, or one sample: W [Cout, Cin K] @ columns, bias as the product's beta | shape | Mali-G57, HD 530, lavapipe (M39) |
@@ -77,9 +77,13 @@ and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
 (`TORCH_VK_DWCONV=0`: the columns); in float16 and bfloat16 where `convcm`
 runs, `convcmw`: the same implicit product with the sum over positions in
 pieces, added up in float32 and rounded once, for OH OW a multiple of 8 or
-at least 64 and either stride 1 with C a multiple of 8 or C not one (each
-value read on its own, e.g. ResNet's stem) (M110, M112). Convolution
-products stay in float32 at every `float32_matmul_precision`.
+at least 64, or fewer with Co a multiple of 8 (g copied channels last, M113;
+`TORCH_VK_CONVCMW=noat`: not so), and either stride 1 with C a multiple of
+8 or C not one (each value read on its own, e.g. ResNet's stem) (M110,
+M112). Grouped, with groups of 8 channels or more, it runs at any stride
+and before `dwconv`'s grouped weight-gradient mode (M92), which keeps
+groups of fewer (M113). Convolution products stay in float32 at every
+`float32_matmul_precision`.
 
 ## FFT
 
@@ -110,10 +114,10 @@ as a reference for tests; it is not a route.
 |---|---|---|---|---|
 | `eigh`, `eigvalsh` | Jacobi (`factor`); tridiagonal reduction (`latrd`) then implicit QL (`tridiag`) or divide and conquer (`stedc`, leaves of at most 32 by QL) | n < 4: Jacobi; 4 <= n < 64: reduction and QL; n >= 64: reduction and divide and conquer. Jacobi again if QL does not converge | `TORCH_VK_EIGH_QL=1`: QL from n = 4 up | n < 4 on the UHD 620 (M19); 64 and 32 not stated (M26 measured the H100 NVL, L40S and UHD 620 at larger sizes) |
 | `svd` | one-sided Jacobi (`factor`); bidiagonalisation, divide and conquer on the Golub-Kahan tridiagonal, then orthonormalisation (Newton-Schulz, or Householder QR when far from orthonormal) | the smaller dim < 32: Jacobi; else bidiagonalisation, Jacobi if it fails | `TORCH_VK_SVD_JACOBI=1` | 32 not stated (M28 measured the H100 NVL and L40S at n = 1024 and 4096) |
-
 | Triangular solves (`solve_triangular`, `lu_solve`, `solve`, `cholesky_solve`, ...) | one dispatch per 64 x 64 diagonal block (`trsv`); block inverses (`factor`) and products | n > 64 and at most 64 right-hand sides: `trsv`; else inverses and products | `TORCH_VK_TRSV_COLS=n` (`0`: inverses and products always) | L40S, HD 530 (M131) |
+| `lu_factor` (and `solve`, `inv`, `det`, ...) panels | a dispatch per column over many workgroups (`getrf` STEP); the whole panel on one workgroup per matrix (`getrf` PANEL) | panels of at most 128 rows, or 256 with 4 or more matrices: PANEL; else STEP | `TORCH_VK_LU_PANEL_ROWS=n` (`0`: STEP always) | HD 530 (M133) |
 
-LU, QR, Cholesky and `eig` have one route each.
+QR, Cholesky and `eig` have one route each.
 
 ## Attention
 
@@ -135,6 +139,16 @@ PyTorch's `SDPBackend` values:
 | Radix | `sort_keys`, `radix` (8-bit digits; tiles of 2048 entries, 4096 on AMD) | rows of at least 65536 | `TORCH_VK_RADIX_MIN=n`, `TORCH_VK_RADIX_TILE=2048` / `4096` | L40S, an integrated AMD Radeon, HD 530 (M130) |
 | Bitonic | `sort_keys`, `sort` | shorter rows | `TORCH_VK_RADIX_MIN` larger than the rows | — |
 
+## Sparse @ dense
+
+`addmm` and `mm` of a sparse matrix (COO or CSR) and a dense one
+(`sparse.cpp`), and dense @ sparse computed transposed:
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| By rows | `spmm`: a thread per output element over its row's entries (CSR: its row pointers; COO: a stable sort of the rows first when uncoalesced) | float32, float64 | `TORCH_VK_SPMM=0` turns it off | HD 530, an integrated AMD Radeon (M134) |
+| Gathered rows | each entry's scaled row of the dense matrix, the rows summed per output row in entry order (`segreduce`) | other dtypes | `TORCH_VK_SPMM=0` | — |
+
 ## Other ops
 
 These choose by shape or layout only, with no switch; the project's tests
@@ -144,7 +158,8 @@ cover each route by shape.
 |---|---|
 | Reductions (`reduce.cpp`) | one thread per output where there are at least 256 outputs and the reduced dim is strided with contiguous outputs, or at most 32 long (lavapipe); else workgroups per output, with the reduced dim split in chunks of at least 2048 elements over up to 1024 workgroups and further passes; 1-D `max`/`min` of 2^31 or more elements in rows of 65536 |
 | `index_add`, `scatter_reduce`, `index_put` with accumulation (`indexing.cpp`) | whole rows by `segreduce` when dim 0 is contiguous and the index expanded; for `scatter_add`/`scatter_reduce` with an index expanded along other dims than the scattered one, its distinct rows sorted once and the expanded dims as the rows' width (out copied with them last, and back); else per element; indices beyond 2^26 elements in slices |
-| Sparse products (`sparse.cpp`) | sparse @ sparse by `spgemm` without dense dims, else densified; dense @ sparse computed transposed; compressed layouts through COO |
+| `bincount`, `histc` (`indexing.cpp`) | counted in shared memory by `bincount` (unweighted counts of up to 4096 bins; `histc` where its counts are exact in its dtype: up to 2^24 float32 values, 2^53 float64); else accumulated by `segreduce` (M132) |
+| Sparse @ sparse (`sparse.cpp`) | `spgemm` without dense dims, else densified; compressed layouts through COO |
 | Copies (`launch.cpp`), and `flip` as a copy that reads the flipped dims backwards (a bit per dim) | `copy8` for 5 to 8 dims after merging, else the strided kernels with a dispatch per outer index |
 | Interpolation, grid sampling (`python/torch_vulkan/_kernels.py`) | uint8 bilinear/bicubic/antialiased resizes in fixed point; float resizes by `resample` or by products, bicubic ones by `gridsample` (its upsample mode, as the backward's per-dim matrices); `grid_sample` by `gridsample` (bicubic: the composite of gathers for an input extent of 2^31 or more, which only an expanded view has) |
 | Every kernel (`crates/vkcore/src/lib.rs`, `wide_address.rs`) | with its addresses computed in 64-bit integers where an address in its push constants has more than 4 GiB of its tensor's allocation after it (NVIDIA wraps 32-bit offsets there; refused without `shaderInt64`), else as compiled (M56). Forced by `TORCH_VK_WIDE_ADDRESSES=1` (`test_addressing.py`) |
@@ -158,8 +173,8 @@ cover each route by shape.
 `TORCH_VK_GEMM_TILE`, `TORCH_VK_GEMM_GROUP`, `TORCH_VK_COMPUTE_UNITS`,
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
-`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_EIGH_QL`,
-`TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_addressing.py`
+`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_EIGH_QL`,
+`TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
 (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
