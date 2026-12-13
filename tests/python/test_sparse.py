@@ -6,7 +6,7 @@ import pytest
 import torch
 
 import torch_vulkan as tv
-from _util import WIDE, on_gpu
+from _util import HAS_FLOAT64, WIDE, on_gpu
 
 
 def dense_of(t):
@@ -290,3 +290,49 @@ def test_compressed_batched_and_reducing_products():
                                 torch.tensor([1.0, 2, 3, 4], device="vk"), (2, 3), check_invariants=True)
     with pytest.raises(RuntimeError, match="Expected all tensors to be on the same device"):
         torch.addmm(torch.rand(3, 3), torch.rand(3, 3).to_sparse().to("vk"), torch.rand(3, 3, device="vk"))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+@pytest.mark.parametrize("k", [1, 3, 64, 100])
+def test_sparse_dense_product_by_rows(dtype, k):
+    # (M134: a thread per output element over its row's entries, in entry
+    # order: the same sums as each entry's scaled row added in by index_add,
+    # bit for bit; rows without entries, duplicate entries, uncoalesced
+    # entries out of row order, a strided dense matrix, transposed sparse)
+    if dtype == torch.float64 and not HAS_FLOAT64:
+        pytest.skip("no float64 on this device")
+    g = torch.Generator().manual_seed(k)
+    n, m, nnz = 70, 50, 400
+    idx = torch.stack([torch.randint(0, n - 5, (nnz,), generator=g), torch.randint(0, m, (nnz,), generator=g)])
+    vals = torch.randn(nnz, generator=g, dtype=dtype)
+    dense = torch.randn(k, m, generator=g, dtype=dtype).t()  # (strided)
+    s = torch.sparse_coo_tensor(idx, vals, (n, m))
+    for a in (s, s.coalesce(), s.coalesce().to_sparse_csr()):
+        av, dv = vk(a, dense)
+        got = torch.mm(av, dv)
+        coo = av.to_sparse() if av.layout != torch.sparse_coo else av
+        i, v = coo._indices(), coo._values()
+        want = torch.zeros(n, k, device="vk", dtype=dtype).index_add_(0, i[0], dv[i[1]] * v.unsqueeze(1))
+        assert torch.equal(got.cpu(), want.cpu())
+        same(got, a.to_dense() @ dense, 1e-4 if dtype == torch.float32 else 1e-10)
+    # dense @ sparse (the sparse matrix transposed: uncoalesced) and addmm
+    x = torch.randn(k, n, generator=g, dtype=dtype)
+    same(torch.mm(*vk(x, s)), x @ s.to_dense(), 1e-4 if dtype == torch.float32 else 1e-10)
+    bias = torch.randn(n, k, generator=g, dtype=dtype)
+    same(torch.addmm(*vk(bias, s, dense), beta=0.5, alpha=2), torch.addmm(bias, s.to_dense(), dense, beta=0.5, alpha=2),
+         1e-4 if dtype == torch.float32 else 1e-10)
+
+
+def test_sparse_dense_product_routes():
+    # (developer switch: gathered rows and sums for every dtype; the product
+    # tests in a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if "TORCH_VK_SPMM" in os.environ:
+        pytest.skip("the switch is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_sparse_dense_product_by_rows or test_sparse_matrix_products or test_csr"],
+                         env=dict(os.environ, TORCH_VK_SPMM="0"), capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]

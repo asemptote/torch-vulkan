@@ -445,6 +445,73 @@ def test_16bit_where_and_clamp_one_launch(dtype, name):
         assert torch.equal(bits, wbits), name
 
 
+_COMPARE16_OPS = {
+    "eq": torch.eq, "ne": torch.ne, "lt": torch.lt, "le": torch.le, "gt": torch.gt, "ge": torch.ge,
+    "gt broadcast": lambda x, y: x > y[:1],
+    # (scalars the dtype cannot hold: the CPU rounds them to it first)
+    "ge 0.1": lambda x, y: x >= 0.1,
+    "eq 1e-8": lambda x, y: x == 1e-8,
+    "lt -0.0": lambda x, y: x < -0.0,
+    "eq 70000": lambda x, y: x == 70000.0,
+    "ne 2049": lambda x, y: x != 2049,
+    "le inf": lambda x, y: x <= float("inf"),
+    "eq nan": lambda x, y: x == float("nan"),
+    "gt 0-dim cpu": lambda x, y: x > torch.tensor(0.1),
+    "isnan": lambda x, y: x.isnan(), "isinf": lambda x, y: x.isinf(), "isfinite": lambda x, y: x.isfinite(),
+    "isposinf": lambda x, y: x.isposinf(), "isneginf": lambda x, y: x.isneginf(),
+    "signbit": lambda x, y: x.signbit(), "logical_not": lambda x, y: x.logical_not(),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_COMPARE16_OPS))
+def test_16bit_comparisons_one_launch(dtype, name):
+    # float16/bfloat16 comparisons and predicates read the 16-bit values
+    # (compare_f16/bf16), with a scalar rounded to the dtype as the CPU
+    # rounds it: one launch, not a widening copy of each operand first, and
+    # the CPU's answers (M124).
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(7)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 70000.0, 6e-8, 1e-8,
+                            1e-40, 0.1, -0.1, 2048.0, 2049.0, 2050.0])
+    x = torch.cat([special, torch.randn(985, generator=g) * 3]).to(dtype).view(10, 100)
+    y = torch.cat([special.flip(0), torch.randn(985, generator=g) * 3]).to(dtype).view(10, 100)
+    y[3] = x[3]  # (some equal pairs)
+    f = _COMPARE16_OPS[name]
+    xv, yv = x.to("vk"), y.to("vk")
+    with on_gpu():
+        f(xv, yv)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(xv, yv)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+    want = f(x, y)
+    assert launches == 1, name
+    assert got.dtype == want.dtype == torch.bool
+    assert torch.equal(got.cpu(), want), name
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.bool, torch.complex64], ids=str)
+def test_isinf_isfinite_one_launch(dtype):
+    # isinf and isfinite are one predicate launch for every dtype, not
+    # PyTorch's compositions of abs and comparisons (M124).
+    x = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 1.5, -3.0, 1e38])
+    x = x.to(dtype) if dtype != torch.complex64 else torch.complex(x, x.flip(0))
+    xv = x.to("vk")
+    for f in (torch.isinf, torch.isfinite, torch.isnan):
+        with on_gpu():
+            f(xv)
+            tv.synchronize()
+            before = tv._native.dispatch_count()
+            got = f(xv)
+            tv.synchronize()
+            launches = tv._native.dispatch_count() - before
+        assert launches == 1, f
+        assert torch.equal(got.cpu(), f(x)), f
+
+
 _MIXED_OPS = {
     "add": lambda a, b: a + b,
     "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),

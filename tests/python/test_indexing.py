@@ -326,3 +326,29 @@ def test_out_of_range_index_raises_on_sync():
     with pytest.raises(IndexError):  # gather and index_select take no negative indices, as on the CPU
         v.index_select(0, torch.tensor([-1]).to("vk")).cpu()
     check(v[torch.tensor([1, -1]).to("vk")], torch.tensor([1.0, 9.0]))  # the error is cleared
+
+
+def test_nonzero_tiles_and_shapes():
+    # nonzero by tiles of 4096 elements (M136): tile edges, sparse, dense,
+    # empty and full masks, up to 8 dims, zeros of both signs and NaN, into
+    # a strided out, and masked_select and boolean indexing through it
+    g = torch.Generator().manual_seed(11)
+    for shape in [(4095,), (4096,), (4097,), (12289,), (3, 5000), (2, 3, 4, 5, 6, 7, 2, 3), (70000,), ()]:
+        for p in (0.0, 0.001, 0.5, 1.0):
+            x = (torch.rand(shape, generator=g) < p).float() * torch.randn(shape, generator=g)
+            if x.numel() > 2:
+                x.view(-1)[:3] = torch.tensor([-0.0, float("nan"), 0.0])
+            with on_gpu():
+                got = [torch.nonzero(x.to("vk")), torch.masked_select(x.to("vk"), x.to("vk") > 0),
+                       x.to("vk")[x.to("vk") != 0]]
+            want = [torch.nonzero(x), torch.masked_select(x, x > 0), x[x != 0]]
+            for a, b in zip(got, want):
+                assert torch.equal(a.cpu(), b) or torch.allclose(a.cpu(), b, equal_nan=True), shape
+    x = torch.rand(20, 30, 40, generator=g) < 0.1
+    out = torch.empty(torch.nonzero(x).shape[::-1], dtype=torch.long, device="vk").t()  # (strided: a temporary)
+    torch.nonzero(x.to("vk"), out=out)
+    assert torch.equal(out.cpu(), torch.nonzero(x))
+    m = torch.randint(0, 3, (9000,), generator=g, dtype=torch.uint8)
+    with on_gpu():
+        got = torch.nonzero(m.to("vk"))
+    assert torch.equal(got.cpu(), torch.nonzero(m))

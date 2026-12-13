@@ -37,10 +37,13 @@ float m_exp(float x) { return exp32(x); }
 float m_exp2(float x) { return exp2(x); }
 float m_expm1(float x) { return expm1_32(x); }
 float m_log(float x) { return log32(x); }
-// the unary ops exp and log: correctly rounded (_cr32.slang, #54); m_exp and
+// the unary ops exp, log, exp2, log2 and log10: correctly rounded (_cr32.slang, #54); m_exp and
 // m_log stay the faster ~1 ulp versions inside other functions
 float m_exp_cr(float x) { return exp_cr32(x); }
 float m_log_cr(float x) { return log_cr32(x); }
+float m_exp2_cr(float x) { return exp2_cr32(x); }
+float m_log2_cr(float x) { return log2_cr32(x); }
+float m_log10_cr(float x) { return log10_cr32(x); }
 float m_log2(float x) { return log2(x); }
 float m_log10(float x) { return m_log(x) * M_INV_LN10; }
 float m_log1p(float x) { return log1p32(x); }
@@ -434,6 +437,9 @@ double m_expm1(double x) { return expm1_64(x); }
 double m_log(double x) { return log64(x); }
 double m_exp_cr(double x) { return exp64(x); }
 double m_log_cr(double x) { return log64(x); }
+double m_exp2_cr(double x) { return exp2_64(x); }
+double m_log2_cr(double x) { return log2_64(x); }
+double m_log10_cr(double x) { return log10_64(x); }
 double m_log2(double x) { return log2_64(x); }
 double m_log10(double x) { return log10_64(x); }
 double m_log1p(double x) { return log1p64(x); }
