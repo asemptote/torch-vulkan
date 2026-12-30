@@ -16,8 +16,8 @@
 // at a + z * sa (row i, column j at [i * ld + j]). Each column keeps only its
 // entries on and below the diagonal (in the order of the substitution), so a
 // block takes b (b + 1) / 2 entries of shared memory: XS, a specialisation
-// constant, holds the workgroup's BPW blocks (csrc/dense.cpp sizes it, with
-// b rounded up to a multiple of 8 so that few variants are built).
+// constant, holds the workgroup's BPW blocks (csrc/dense.cpp sizes it,
+// rounded up to 128 entries so that few variants are built).
 
 #if defined(T_c64) || defined(T_c128)
 #if defined(T_c64)
@@ -57,7 +57,7 @@ const int UPPER = 0;
 const int UNIT = 0;
 
 [vk::constant_id(2)]
-const int XS = 2080;  // shared entries: BPW blocks of (b rounded up to 8) (b + 1) / 2
+const int XS = 1024;  // shared entries, set by csrc/dense.cpp (this default fits 16 KiB in every dtype)
 
 #define WG 64u
 #define U 4u  // terms loaded ahead
