@@ -74,6 +74,15 @@ Without M171, most of these products split along k and widened their
 operands inside matmul. Those operands are the columns, larger than the
 inputs, so the route was slower than widening the whole op.
 
+## Open question
+
+Why are `conv4s_bf16` or `gemmsg_bf16` slower than their float32 instances
+on the HD 530? Seen above: two backward shapes 12–14% slower with the
+16-bit route, though it saves 3 launches. Not changed here, because the
+gemmsg kernels are shared with the 16-bit matrix products (M128, M171). A
+per-kernel trace of both modes on that GPU would say which kernel it is.
+If it is fixed, the default could include Intel.
+
 ## Tests
 
 `test_conv16_bits_of_the_float32_route` takes 13 convolutions in bfloat16
