@@ -254,27 +254,35 @@ at::Tensor block_inverse(const at::Tensor& a3, int64_t k, int64_t b, bool upper,
   while (bp < b) bp *= 2;
   int64_t bpw = kTrinvWG / std::min(bp, kTrinvWG);  // blocks per workgroup
   int64_t xs = (bpw * (b * (b + 1) / 2) + 127) / 128 * 128;
-  if (batch > 0 && b >= 1 && b <= kBlock && (batch + bpw - 1) / bpw <= 65535 && trinv_shared(a3.scalar_type(), b, xs)) {
-    TrinvParams p{};
-    p.a = gpu_address(a3);
-    p.inv = gpu_address(inv);
-    p.ld = static_cast<uint32_t>(a3.stride(1));
-    p.sa = static_cast<uint32_t>(a3.stride(0));
-    p.k = static_cast<uint32_t>(k);
-    p.b = static_cast<uint32_t>(b);
-    p.batch = static_cast<uint32_t>(batch);
-    p.bp = static_cast<uint32_t>(bp);
-    dispatch(std::string("trinv_") + dtype_label(a3.scalar_type()),
-             {upper ? 1u : 0u, unit ? 1u : 0u, static_cast<uint32_t>(xs)}, p,
-             static_cast<uint32_t>((batch + bpw - 1) / bpw));
-    return inv;
+  bool shared = b >= 1 && b <= kBlock && trinv_shared(a3.scalar_type(), b, xs);
+  // (in dispatches of at most kMaxBatch workgroups: a matrix broadcast
+  // against more right-hand sides than that, M184)
+  int64_t per = shared ? bpw * kMaxBatch : kMaxBatch;
+  for (int64_t z0 = 0; z0 < batch; z0 += per) {
+    int64_t nb = std::min(per, batch - z0);
+    at::Tensor a = a3.narrow(0, z0, nb), out = inv.narrow(0, z0, nb);
+    if (shared) {
+      TrinvParams p{};
+      p.a = gpu_address(a);
+      p.inv = gpu_address(out);
+      p.ld = static_cast<uint32_t>(a.stride(1));
+      p.sa = static_cast<uint32_t>(a.stride(0));
+      p.k = static_cast<uint32_t>(k);
+      p.b = static_cast<uint32_t>(b);
+      p.batch = static_cast<uint32_t>(nb);
+      p.bp = static_cast<uint32_t>(bp);
+      dispatch(std::string("trinv_") + dtype_label(a.scalar_type()),
+               {upper ? 1u : 0u, unit ? 1u : 0u, static_cast<uint32_t>(xs)}, p,
+               static_cast<uint32_t>((nb + bpw - 1) / bpw));
+    } else {
+      FactorParams p = params_for(a);
+      p.aux = gpu_address(out);
+      p.saux = static_cast<uint32_t>(b * b);
+      p.k = static_cast<uint32_t>(k);
+      p.b = static_cast<uint32_t>(b);
+      factor(op::FACTOR_TRI_INV, p, nb, a.scalar_type(), upper, unit);
+    }
   }
-  FactorParams p = params_for(a3);
-  p.aux = gpu_address(inv);
-  p.saux = static_cast<uint32_t>(b * b);
-  p.k = static_cast<uint32_t>(k);
-  p.b = static_cast<uint32_t>(b);
-  factor(op::FACTOR_TRI_INV, p, a3.size(0), a3.scalar_type(), upper, unit);
   return inv;
 }
 
@@ -639,16 +647,59 @@ void apply_pivots(const at::Tensor& x3, const at::Tensor& piv, bool reverse) {
   if (x3.numel() == 0 || piv.size(1) == 0) {
     return;
   }
-  FactorParams p = params_for(x3);
-  p.piv = gpu_address(piv);
-  p.spiv = static_cast<uint32_t>(piv.stride(0));
-  p.b = static_cast<uint32_t>(piv.size(1));
-  factor(op::FACTOR_LASWP, p, x3.size(0), x3.scalar_type(), /*upper=*/reverse);
+  // (in dispatches of at most kMaxBatch matrices: right-hand sides
+  // broadcast against one matrix can be more, M184)
+  int64_t batch = x3.size(0);
+  for (int64_t z0 = 0; z0 < batch; z0 += kMaxBatch) {
+    int64_t nb = std::min(kMaxBatch, batch - z0);
+    at::Tensor x = x3.narrow(0, z0, nb);
+    at::Tensor pv = piv.size(0) == batch ? piv.narrow(0, z0, nb) : piv;
+    FactorParams p = params_for(x);
+    p.piv = gpu_address(pv);
+    p.spiv = static_cast<uint32_t>(pv.stride(0));
+    p.b = static_cast<uint32_t>(pv.size(1));
+    factor(op::FACTOR_LASWP, p, nb, x.scalar_type(), /*upper=*/reverse);
+  }
 }
 
 // X = A^{-1} B (or A^{-T} B with adjoint) from LU factors; b3 [B, n, k].
+// LU solves of at most 64 rows (and, below, few right-hand sides) in one
+// dispatch (factor.slang's LU_SOLVE; M184); TORCH_VK_LU_SOLVE_SMALL=0 takes
+// the interchanges, then each triangle's block inverse and product. Not for
+// one right-hand side and at most 16 rows except on AMD GPUs: on the HD 530
+// the block inverses (M195) were as fast there in float32 and faster in
+// float64 (4096 of 16 x 16: 17 against 23 ms).
+bool lu_solve_small(int64_t n, int64_t k) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SOLVE_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  return on && n >= 1 && n <= kBlock && (n > 16 || k > 1 || amd);
+}
+
 at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& b3, bool adjoint) {
   at::Tensor x = b3.clone(at::MemoryFormat::Contiguous);
+  int64_t B = lu3.size(0), n = lu3.size(1), k = x.size(2);
+  int64_t np = 1;
+  while (np < n) np <<= 1;
+  int64_t tiles = (k + 256 / np - 1) / (256 / np);
+  // (up to two workgroups per matrix: each reads all of L and U, and for
+  // more columns the block inverses' products were faster; B, a workgroup
+  // row each, can exceed A's batch when A broadcasts against B)
+  if (!adjoint && lu_solve_small(n, k) && B > 0 && B <= kMaxBatch && k > 0 && tiles <= 2) {
+    at::Tensor lu = lu3.contiguous();
+    at::Tensor pv = piv.contiguous();
+    FactorParams p = params_for(lu);
+    p.piv = gpu_address(pv);
+    p.spiv = static_cast<uint32_t>(pv.stride(0));
+    p.aux = gpu_address(x);
+    p.saux = static_cast<uint32_t>(n * k);
+    p.cols = static_cast<uint32_t>(k);
+    p.b = static_cast<uint32_t>(np);
+    factor(op::FACTOR_LU_SOLVE, p, B, x.scalar_type(), false, false, static_cast<uint32_t>(tiles));
+    return x;
+  }
   if (!adjoint) {
     apply_pivots(x, piv, false);  // P^T B
     triangular_solve_inplace(lu3, x, /*upper=*/false, /*unit=*/true);
