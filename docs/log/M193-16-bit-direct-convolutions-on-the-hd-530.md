@@ -124,6 +124,7 @@ What the HD 530's compiler makes of them:
 | `gemmsg_f32` | 4361 | 98 : 165 |
 | `gemmsg_bf16` | 4845 | 98 : 165 |
 | `gemmsg_f16` | 8896 | 97 : 307 |
+| `gemmsg_f16`, with M174 | 5053 | 98 : 165 |
 
 - **bfloat16.** The main loop is the same length as float32's (1510 lines
   of ISA against 1492; the loop staging B, 51 against 49), with the same
@@ -136,10 +137,27 @@ What the HD 530's compiler makes of them:
 - **float16.** The main loop is 7% longer (the GPU's conversion plus M173's
   NaN select), and the epilogue narrows each of a thread's 64 outputs in
   software (a loop of about 110 instructions each, in `to_half`), which for
-  512³ is roughly a tenth of the thread's work. M174's narrowing by the
-  GPU's conversion should remove most of that; measure it here once it
-  merges. With `TORCH_VK_DISABLE=f16hw` (widening in software) the products
-  were 4–6% slower again.
+  512³ is roughly a tenth of the thread's work. With `TORCH_VK_DISABLE=f16hw`
+  (widening in software) the products were 4–6% slower again.
+
+  M174 (narrowing by the GPU's conversion where it rounds to nearest even,
+  which applies on the HD 530) removed the software loops: 5053 instructions and
+  float32's spills. The products, ms, best of two runs:
+
+  | product | float32 | float16 before M174 | float16 with M174 |
+  |---|--:|--:|--:|
+  | 512 × 512 × 512 | 2.56 | 3.32 | 2.98 |
+  | 512 × 512 × 512 (b transposed) | 2.97 | 3.67 | 3.45 |
+  | 64 × 6272 × 576 (b transposed) | 6.05 | 7.13 | 6.86 |
+  | 576 × 6272 × 64 | 5.06 | 6.43 | 6.04 |
+  | 64 × 576 × 6272 | 4.50 | 5.66 | 5.18 |
+  | 128 × 1152 × 1568 | 4.69 | 5.83 | 5.43 |
+  | 256 × 2304 × 392 | 5.36 | 6.70 | 6.36 |
+
+  So float16 takes 4–10% less time than before and is now 13–20% slower
+  than float32, against bfloat16's 7–12% (unchanged by M174). The rest of
+  float16's gap is presumably the main loop's conversions (M173's NaN
+  select per widened value), not measured further.
 
 ## M190's question
 
