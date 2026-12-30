@@ -89,8 +89,13 @@ the L40S: also wherever g is channels last already, read in place), and either s
 8 or C not one (each value read on its own, e.g. ResNet's stem) (M110,
 M112). Grouped, with groups of 8 channels or more, it runs at any stride
 and before `dwconv`'s grouped weight-gradient mode (M92), which keeps
-groups of fewer (M113). Convolution products stay in float32 at every
-`float32_matmul_precision`.
+groups of fewer (M113). Elsewhere, on AMD and Intel, 2-D grouped convolutions with more
+than 8 and up to 32 channels a group (input and output) take `gwgrp`: a product
+per group with the columns built in shared memory, pieces of the positions
+summed in float32 and rounded once (M194; `TORCH_VK_GWG=0` off, `=1` on
+wherever it runs,
+`TORCH_VK_GWG_PER` the positions a piece, 256). Convolution products stay
+in float32 at every `float32_matmul_precision`.
 
 ## FFT
 
