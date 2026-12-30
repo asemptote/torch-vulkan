@@ -218,9 +218,57 @@ at::Tensor empty_column_major(at::IntArrayRef sizes, const at::TensorOptions& op
 
 // ---------------------------------------------------------------- triangular solves
 
+struct TrinvParams {
+  uint64_t a, inv;
+  uint32_t ld, sa, k, b, batch, bp;
+};
+static_assert(sizeof(TrinvParams) == 40, "must match shaders/trinv.slang");
+
+// shaders/trinv.slang (M195) forms the inverses with their columns in shared
+// memory, several small blocks to a workgroup: the same arithmetic as
+// factor.slang's TRI_INV, which goes through global memory. Its shared memory
+// is the workgroup's blocks' lower triangles, xs entries (rounded up to 128
+// so that few variants are built): at most 16 KiB, which every device has,
+// except for 64 x 64 blocks in float64 and complex64 and blocks of more than
+// 44 rows in complex128 (up to 32 KiB; complex128 64 x 64 takes TRI_INV).
+// Blocks of up to 32 rows everywhere; larger ones on AMD GPUs only: on the
+// HD 530 they were as fast at 48 rows and slower at 64 (up to 1.8x), a
+// workgroup's 64 threads on one block, where TRI_INV's 256 had more
+// in flight; not yet measured elsewhere. TORCH_VK_TRI_INV_SHARED=0 takes
+// TRI_INV always.
+constexpr int64_t kTrinvWG = 64;  // WG in shaders/trinv.slang
+bool trinv_shared(at::ScalarType t, int64_t b, int64_t xs) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_TRI_INV_SHARED");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  int64_t bytes = xs * static_cast<int64_t>(c10::elementSize(t));
+  return on && (b <= 32 || amd) && (bytes <= 16384 || (bytes <= 32768 && has_feature(kFeatureShared32K)));
+}
+
 // Inverses [B, b, b] of the b x b triangular blocks at (k, k) of a3.
 at::Tensor block_inverse(const at::Tensor& a3, int64_t k, int64_t b, bool upper, bool unit) {
   at::Tensor inv = at::empty({a3.size(0), b, b}, a3.options());
+  int64_t batch = a3.size(0), bp = 1;
+  while (bp < b) bp *= 2;
+  int64_t bpw = kTrinvWG / std::min(bp, kTrinvWG);  // blocks per workgroup
+  int64_t xs = (bpw * (b * (b + 1) / 2) + 127) / 128 * 128;
+  if (batch > 0 && b >= 1 && b <= kBlock && (batch + bpw - 1) / bpw <= 65535 && trinv_shared(a3.scalar_type(), b, xs)) {
+    TrinvParams p{};
+    p.a = gpu_address(a3);
+    p.inv = gpu_address(inv);
+    p.ld = static_cast<uint32_t>(a3.stride(1));
+    p.sa = static_cast<uint32_t>(a3.stride(0));
+    p.k = static_cast<uint32_t>(k);
+    p.b = static_cast<uint32_t>(b);
+    p.batch = static_cast<uint32_t>(batch);
+    p.bp = static_cast<uint32_t>(bp);
+    dispatch(std::string("trinv_") + dtype_label(a3.scalar_type()),
+             {upper ? 1u : 0u, unit ? 1u : 0u, static_cast<uint32_t>(xs)}, p,
+             static_cast<uint32_t>((batch + bpw - 1) / bpw));
+    return inv;
+  }
   FactorParams p = params_for(a3);
   p.aux = gpu_address(inv);
   p.saux = static_cast<uint32_t>(b * b);

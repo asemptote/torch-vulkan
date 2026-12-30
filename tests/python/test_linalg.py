@@ -123,7 +123,7 @@ def test_solve_triangular_shapes_and_layouts(dtype, shape):
         check(x, torch.linalg.lu_solve(lu, piv, rhs, adjoint=adjoint), rtol=tol["rtol"] * 100, atol=tol["atol"] * 100)
 
 
-@pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}])
+@pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}, {"TORCH_VK_TRI_INV_SHARED": "0"}], ids=["products", "tri_inv_global"])
 def test_solve_triangular_routes(route):
     # (developer switch: block inverses and products for every solve; the
     # solve tests above in a fresh process)
@@ -137,6 +137,45 @@ def test_solve_triangular_routes(route):
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
                          env=dict(os.environ, **route), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+_BLOCK_INVERSES = r"""
+import sys, torch, torch_vulkan
+g = torch.Generator().manual_seed(0)
+out = {}
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+    for B, n in ((1, 1), (5, 3), (7, 16), (3, 31), (2, 45), (4, 46), (3, 63), (2, 64), (2, 100)):
+        a = torch.randn(B, n, n, generator=g, dtype=torch.float64).to(dt) + 4 * torch.eye(n, dtype=dt)
+        b = torch.randn(B, n, 2, generator=g, dtype=torch.float64).to(dt)
+        a, b = a.to("vk"), b.to("vk")
+        for up in (False, True):
+            for unit in (False, True):
+                t = a.triu() if up else a.tril()
+                out[f"{dt} {n} {up} {unit}"] = torch.linalg.solve_triangular(t, b, upper=up, unitriangular=unit).cpu()
+        out[f"{dt} {n} inv"] = torch.linalg.inv(a).cpu()
+        out[f"{dt} {n} lu"] = torch.linalg.lu_factor(a)[0].cpu()
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_block_inverses_in_shared_memory_match_tri_inv(tmp_path):
+    # Block inverses (triangular solves, inv, blocked LU) through
+    # shaders/trinv.slang, with the columns in shared memory, give
+    # factor.slang's TRI_INV results bit for bit (M195); TORCH_VK_TRI_INV_SHARED=0
+    # forces TRI_INV, as on devices without the shared memory.
+    import os
+    import subprocess
+    import sys
+
+    res = []
+    for flag in ("1", "0"):
+        path = tmp_path / f"out{flag}.pt"
+        run = subprocess.run([sys.executable, "-c", _BLOCK_INVERSES, str(path)], capture_output=True, text=True,
+                             env=dict(os.environ, TORCH_VK_TRI_INV_SHARED=flag), timeout=600)
+        assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
+        res.append(torch.load(path))
+    for k in res[0]:
+        assert res[0][k].numpy().tobytes() == res[1][k].numpy().tobytes(), k
 
 
 @pytest.mark.parametrize("dtype", NUMERIC + [torch.bool, torch.complex64])
