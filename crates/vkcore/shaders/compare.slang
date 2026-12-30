@@ -1,12 +1,24 @@
-// axis T: f32=float f64=double i32=int i64=I64 b8=uint8_t c64=float2 c128=double2
+// axis T: f32=float f64=double i32=int i64=I64 b8=uint8_t c64=float2 c128=double2 f16=float bf16=float
 //
 // out (bool, one byte) = predicate of a (and b), strided. OP is a COMPARE_*
 // code: comparisons (complex: eq, ne only), logical ops (nonzero = true) and
 // predicates of a alone. B_SCALAR compares against the scalar parameter alpha
 // (complex: real part in alpha, imaginary part in beta).
 
+// f16 and bf16 read 16-bit tensors and compare their values in float32
+// (_store16.slang), exactly; a scalar comes already rounded to the dtype
+// (M124).
+
 #define OUT_T uint8_t
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+#define IN_T S16
+#define LOAD(x) load16(x)
+#else
 #define IN_T T
+#define LOAD(x) (x)
+#endif
 #include "_strided.slang"
 
 [vk::constant_id(0)]
@@ -87,9 +99,9 @@ void main(uint3 id: SV_DispatchThreadID)
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         Offsets o = offsets(i);
-        T a = p.a[o.a];
+        T a = LOAD(p.a[o.a]);
         // (predicates of a alone get no b: its address is null)
-        T b = B_SCALAR != 0 || unary() ? scalar() : p.b[o.b];
+        T b = B_SCALAR != 0 || unary() ? scalar() : LOAD(p.b[o.b]);
 #if defined(T_b8)
         a = a != T(0) ? T(1) : T(0);  // any nonzero byte is true
         b = b != T(0) ? T(1) : T(0);

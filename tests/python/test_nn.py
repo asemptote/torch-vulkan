@@ -233,8 +233,10 @@ def test_conv_depthwise_dtypes(dtype):
     (2, 6, 1, (17, 13), 3, 2, 1, 1), (2, 4, 2, (16, 16), 5, 2, 2, 1), (2, 3, 1, (11, 12), 3, (2, 1), 1, 1),
     (2, 5, 1, (15, 14), 3, 3, 0, 2), (1, 4, 3, (29,), 4, 2, 1, 1), (3, 2, 1, (7, 6, 9), 3, 2, 1, 1)])
 def test_conv_depthwise_strided_input_grad(dims, c, m, size, k, stride, pad, dil):
-    # the input's gradient of a strided depthwise convolution, gathered per
-    # input element in one launch (dwconv.slang MODE 3, M96), against the CPU
+    # the input's gradient of a strided depthwise convolution, gathered in
+    # one launch (dwconv.slang MODE 4, a block of stride-many input elements
+    # an invocation, M191, on AMD and Intel; elsewhere M96's MODE 3, an
+    # invocation per element; both switched below), against the CPU
     conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
     x = make((3, c) + size, torch.float32)
     w = make((c * m, 1) + (k,) * dims, torch.float32, 1)
@@ -250,6 +252,46 @@ def test_conv_depthwise_strided_input_grad(dims, c, m, size, k, stride, pad, dil
             got = torch.ops.aten.convolution_backward(g.to("vk"), xh.to("vk"), wh.to("vk"), *args)[0]
         # summed in float32 and rounded once
         check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=2e-2)
+
+
+@pytest.mark.parametrize("dims,cg,groups,m,size,k,stride,pad,dil", [
+    (2, 4, 3, 4, (17, 13), 3, 2, 1, 1), (2, 8, 2, 8, (16, 15), 3, 2, 1, 1), (2, 16, 2, 16, (9, 9), 3, 2, 1, 1),
+    (2, 2, 3, 5, (12, 11), 3, (2, 1), 1, 1), (2, 3, 2, 2, (15, 14), 3, 3, 0, 2), (1, 4, 2, 3, (29,), 4, 2, 1, 1),
+    (3, 2, 2, 2, (7, 6, 9), 3, 2, 1, 1), (2, 32, 1, 4, (8, 8), 3, 2, 1, 1)])
+def test_conv_grouped_strided_input_grad(dims, cg, groups, m, size, k, stride, pad, dil):
+    # the input's gradient of a strided grouped convolution (cg input and m
+    # output channels a group), gathered in one launch (dwconv.slang MODE 4,
+    # M191) for up to 16 input channels a group on AMD and 4 on Intel, else
+    # the transposed convolution by phases (and test_strided_input_grad_switched
+    # below: MODE 4 for all), against the CPU
+    conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
+    x = make((3, cg * groups) + size, torch.float32)
+    w = make((m * groups, cg) + (k,) * dims, torch.float32, 1)
+    compare_with_cpu(lambda x, w: conv(x, w, None, stride, pad, dil, groups), x, w)
+    for dtype in [torch.float16, torch.bfloat16]:
+        xh, wh = x.to(dtype), w.to(dtype)
+        y = conv(xh.double(), wh.double(), None, stride, pad, dil, groups)
+        g = make(y.shape, torch.float32, 2).to(dtype)
+        args = ([0], [stride] * dims if isinstance(stride, int) else list(stride), [pad] * dims, [dil] * dims,
+                False, [0] * dims, groups, [True, False, False])
+        want = torch.ops.aten.convolution_backward(g.double(), xh.double(), wh.double(), *args)[0]
+        with on_gpu():
+            got = torch.ops.aten.convolution_backward(g.to("vk"), xh.to("vk"), wh.to("vk"), *args)[0]
+        # summed in float32 and rounded once
+        check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=2e-2 * max(1, m * k ** dims // 9) ** 0.5)
+
+
+@pytest.mark.parametrize("env", [dict(TORCH_VK_DW_INPUT_GRAD="elem"),
+                                 dict(TORCH_VK_DW_INPUT_GRAD="block", TORCH_VK_GRP_INPUT_GRAD="32")], ids=str)
+def test_strided_input_grad_switched(env):
+    # the two tests above with dwconv.slang's MODE 3 (an invocation per
+    # element, M96), and with MODE 4 for depthwise and grouped convolutions
+    # of up to 32 input channels a group, whatever the GPU (M191), in a
+    # subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv_depthwise_strided_input_grad or test_conv_grouped_strided_input_grad"],
+                         env=dict(os.environ, **env), capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
 def test_conv_depthwise_grouped_products():
@@ -598,6 +640,10 @@ def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, 
     (2, 64, 64, (7, 7), (3, 3), 1, 1, 1, "contiguous"),
     (2, 512, 512, (7, 7), (3, 3), 1, 1, 1, "contiguous"),      # ResNet's last stage
     (40, 16, 24, (5, 7), (3, 3), 1, 1, 1, "channels_last"),    # several pieces
+    # g channels last too (a channels-last model's backward): read in place
+    # under TORCH_VK_CONVCMW=glast (test_conv_weight_grad_g_last)
+    (2, 64, 64, (16, 16), (3, 3), 1, 1, 1, "all_last"),
+    (3, 32, 136, (14, 14), (3, 3), 1, 1, 1, "all_last"),
     # C not a multiple of 8: x read channels first, each value under its own
     # tap, at any stride (M112)
     (2, 3, 64, (40, 36), (7, 7), 2, 3, 1, "contiguous"),       # an image's channels (ResNet's stem)
@@ -620,13 +666,27 @@ def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, di
     args = (None, [stride] * 2, list(pad2), [dil] * 2, False, [0, 0], 1, [False, True, False])
     want = torch.ops.aten.convolution_backward(gy.double(), x.double(), w.double(), *args)[1]
     mag = torch.ops.aten.convolution_backward(gy.double().abs(), x.double().abs(), w.double(), *args)[1]
-    xv = x.to("vk")
-    if layout == "channels_last":
+    xv, gv = x.to("vk"), gy.to("vk")
+    if layout in ("channels_last", "all_last"):
         xv = xv.to(memory_format=torch.channels_last)
-    got = torch.ops.aten.convolution_backward(gy.to("vk"), xv, w.to("vk"), *args)[1]
+    if layout == "all_last":
+        gv = gv.to(memory_format=torch.channels_last)
+    got = torch.ops.aten.convolution_backward(gv, xv, w.to("vk"), *args)[1]
     assert got.shape == want.shape and got.dtype == dtype
     err = ((got.cpu().double() - want).abs() / (mag * torch.finfo(dtype).eps).clamp_min(1e-300)).max()
     assert err <= 0.5, float(err)
+
+
+def test_conv_weight_grad_g_last():
+    # TORCH_VK_CONVCMW=glast (off by default until measured on the L40S,
+    # M113): the weight gradient reads a channels-last g in place; the
+    # all_last cases above with the switch on, in a subprocess
+    if not tv._native.capabilities() & (16 | 32):
+        pytest.skip("no cooperative matrices")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv_implicit_weight_grad_16bit and all_last"],
+                         env=dict(os.environ, TORCH_VK_CONVCMW="glast"), capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
@@ -994,6 +1054,53 @@ def test_16bit_norms_read_16_bits(dtype, name):
 
 
 @pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("norm", ["layer_norm", "rms_norm"])
+def test_16bit_norm_parameters_and_gradients(dtype, norm):
+    # 16-bit parameters of x's dtype are read as they are (layernorm.slang's
+    # f16w / bf16w), and layer norm's weight and bias gradients take x and g
+    # as they are (products with float32 tensors, a float32 sum) rather than
+    # float32 copies of both (M129): fewer launches than the float32 route,
+    # and its bits, forward and backward, for x's, the weight's and the
+    # bias's gradients.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(6)
+    x = (torch.randn(64, _N, generator=g) * 3 + 1).to(dtype).to("vk")
+    gy = torch.randn(64, _N, generator=g).to(dtype).to("vk")
+    w = (torch.randn(_N, generator=g) + 1).to(dtype).to("vk")
+    b = torch.randn(_N, generator=g).to(dtype).to("vk")
+    if norm == "layer_norm":
+        f = lambda x, w, b: F.layer_norm(x, (_N,), w, b)  # noqa: E731
+    else:
+        f = lambda x, w, b: F.rms_norm(x, (_N,), w) + 0 * b  # noqa: E731
+
+    def run(x, w, b):
+        ts = [t.detach().requires_grad_() for t in (x, w, b)]
+        y = f(*ts)
+        return [y.detach(), *torch.autograd.grad(y, ts, gy.to(y.dtype), allow_unused=True)]
+
+    def launches(fn):
+        fn()
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        r = fn()
+        tv.synchronize()
+        return r, tv._native.dispatch_count() - before
+
+    got, n16 = launches(lambda: run(x, w, b))
+    want, nwide = launches(lambda: [t.to(dtype) if t is not None else None for t in run(x.float(), w.float(), b.float())])
+    assert n16 < nwide, (n16, nwide)
+    for name, a, e in zip(("y", "gx", "gw", "gb"), got, want):
+        if a is None:
+            continue
+        assert a.dtype == dtype, name
+        assert torch.equal(a.cpu().view(torch.int16), e.cpu().view(torch.int16)), name
+    with on_gpu():  # (the forward alone: one launch, where the parameters' float32 copies took two more)
+        fwd = (lambda: F.layer_norm(x, (_N,), w, b)) if norm == "layer_norm" else (lambda: F.rms_norm(x, (_N,), w))
+        assert launches(fwd)[1] == 1
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
 def test_16bit_reductions_to_float32(dtype):
     # (autocast's float32 norms of 16-bit tensors) a float32 dtype= reads the
     # 16-bit input as it is, not a float32 copy, with the same bits
@@ -1089,6 +1196,56 @@ def test_batch_norm_statistics_in_parts(shape, dtype, wdtype):
         scale = want.abs().max().item() + 1
         torch.testing.assert_close(got.cpu().float() / scale, want / scale, **gtol)
 
+
+@pytest.mark.parametrize("shape", [(4, 64, 28, 28), (3, 3, 20, 30), (2, 96, 7, 9), (1, 8, 300, 300)], ids=str)
+@pytest.mark.parametrize("dtype,wdtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16),
+                                          (torch.bfloat16, torch.float32), (torch.float16, torch.float16)], ids=str)
+@pytest.mark.parametrize("training", [True, False], ids=["train", "eval"])
+def test_batch_norm_channels_last(shape, dtype, wdtype, training):
+    # Channels-last inputs take normgrad.slang's kernels as [N H W, C, 1]
+    # (_COLS: neighbouring threads on neighbouring channels), no copies or
+    # float32 element-wise launches (M113): the output and the input's
+    # gradient channels last, in a few launches; as a contiguous input gives
+    # them, but for the order of the float32 sums, and against the CPU in
+    # float32
+    x = make(shape, torch.float32, 16) * 3 + 20
+    gy = make(shape, torch.float32, 19)
+    c = shape[1]
+    w, b = make((c,), torch.float32, 17), make((c,), torch.float32, 18)
+
+    def run(cl):
+        mf = torch.channels_last if cl else torch.contiguous_format
+        xv = x.to(dtype).to("vk").to(memory_format=mf).requires_grad_()
+        wv, bv = w.to(wdtype).to("vk").requires_grad_(), b.to(wdtype).to("vk").requires_grad_()
+        rmv, rvv = (torch.zeros(c) + 19).to(wdtype).to("vk"), (torch.ones(c) * 9).to(wdtype).to("vk")
+        gv = gy.to(dtype).to("vk").to(memory_format=mf)
+        with on_gpu():
+            out, n_fwd = launches(lambda: F.batch_norm(xv, rmv, rvv, wv, bv, training=training))
+            _, n_bwd = launches(lambda: out.backward(gv))
+        if cl:
+            assert out.is_contiguous(memory_format=mf) and xv.grad.is_contiguous(memory_format=mf)
+            # (the backward's one-launch coefficients where the weight is the
+            # input's dtype, in training; else separate launches, as contiguous)
+            assert n_fwd <= 4 and (n_bwd <= 4 or not training or wdtype != dtype), (n_fwd, n_bwd)
+        return [t.detach().cpu().float() for t in (out, xv.grad, wv.grad, bv.grad, rmv, rvv)]
+
+    got, want = run(True), run(False)
+    # (16-bit: 2 ulps of the format; float32: sums of up to 90000 values in
+    # another order)
+    tol = 2 * torch.finfo(dtype).eps if dtype != torch.float32 else 1e-5
+    for gt, wt in zip(got, want):
+        scale = wt.abs().max().item() + 1
+        torch.testing.assert_close(gt / scale, wt / scale, atol=tol, rtol=0)
+    if dtype == torch.float32:
+        xc, wc, bc = (t.clone().requires_grad_() for t in (x, w, b))
+        rm, rv = torch.zeros(c) + 19, torch.ones(c) * 9
+        ref = F.batch_norm(xc, rm, rv, wc, bc, training=training)
+        ref.backward(gy)
+        for gt, wt in zip(got, (ref, xc.grad, wc.grad, bc.grad, rm, rv)):
+            scale = wt.abs().max().item() + 1
+            torch.testing.assert_close(gt / scale, wt.detach() / scale, atol=1e-4, rtol=0)
+
+
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
     for dtype in (torch.int64, torch.uint8, torch.bool):
@@ -1180,6 +1337,62 @@ def test_pooling():
     x1 = make((2, 3, 13), torch.float32)
     compare_with_cpu(lambda x: F.max_pool1d(x, 4, 3), x1)
     compare_with_cpu(lambda x: F.avg_pool1d(x, 3), x1)
+
+
+_POOLS = {
+    "max2d": (2, lambda x: F.max_pool2d(x, 3, 2, 1, return_indices=True)),
+    "max2d_dilated_ceil": (2, lambda x: F.max_pool2d(x, (3, 2), (2, 3), (1, 0), dilation=(2, 1), ceil_mode=True,
+                                                     return_indices=True)),
+    "avg2d": (2, lambda x: F.avg_pool2d(x, 3, 2, 1)),
+    "avg2d_exclude_pad_ceil": (2, lambda x: F.avg_pool2d(x, 3, 2, 1, ceil_mode=True, count_include_pad=False)),
+    "avg2d_divisor": (2, lambda x: F.avg_pool2d(x, 2, divisor_override=3)),
+    "max3d": (3, lambda x: F.max_pool3d(x, 2, return_indices=True)),
+    "avg3d": (3, lambda x: F.avg_pool3d(x, (2, 3, 2), (1, 2, 2), (1, 1, 0))),
+}
+
+
+@pytest.mark.parametrize("last", [False, True])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("name", list(_POOLS))
+def test_pooling_16bit_and_channels_last(name, dtype, last):
+    # (shaders/pool.slang reads 16-bit floats and channels-last tensors as
+    # they are, M116: one launch each way, values as the CPU's float32
+    # kernel's rounded once, and the CPU's layouts)
+    k, pool = _POOLS[name]
+    if name == "avg3d" and dtype != torch.float32:
+        pytest.skip("the CPU has no 16-bit avg_pool3d")
+    x = make((2, 5) + (9, 10, 7)[-k:], torch.float32, 3)
+    if dtype != torch.float32:
+        x[0, 1, 1, 1] = float("nan") if name.startswith("max") else 0.0
+    x = x.to(dtype)
+    if last:
+        x = x.contiguous(memory_format=torch.channels_last if k == 2 else torch.channels_last_3d)
+    results = {}
+    for dev in ("cpu", "vk"):
+        xd = (x.float() if dev == "cpu" else x.to(dev)).requires_grad_()
+        out = pool(xd)
+        y = out[0] if isinstance(out, tuple) else out
+        g = make(y.shape, torch.float32, 4).to(dtype).to(y.device)
+        g = g.contiguous(memory_format=torch.channels_last if k == 2 else torch.channels_last_3d) if last else g
+        if dev == "vk":
+            n_fwd = launches(lambda: pool(xd.detach()))[1]
+            gx, n_bwd = launches(lambda: torch.autograd.grad(y, xd, g)[0])
+        else:
+            gx = torch.autograd.grad(y, xd, g.float())[0]
+        results[dev] = (out, y, gx)
+    (out_c, y_c, gx_c), (out_v, y_v, gx_v) = results["cpu"], results["vk"]
+    # (the CPU's float32 kernel rounded once: the 16-bit inputs are exact in float32)
+    torch.testing.assert_close(y_v.cpu(), y_c.to(dtype), rtol=0, atol=0, equal_nan=True)
+    torch.testing.assert_close(gx_v.cpu(), gx_c.to(dtype), rtol=0, atol=0, equal_nan=True)
+    if isinstance(out_c, tuple):
+        assert torch.equal(out_v[1].cpu(), out_c[1])
+    # (the CPU's layouts: channels last in and out, but avg_pool3d's contiguous)
+    assert y_v.stride() == y_c.stride() and gx_v.stride() == gx_c.stride()
+    if dtype == torch.float32 or tv._native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[dtype]:
+        # (avg_pool3d's contiguous results from channels-last inputs: one copy more)
+        extra = 1 if name == "avg3d" and last else 0
+        assert n_fwd == 1 + extra, n_fwd
+        assert n_bwd == 1 + extra, n_bwd
 
 
 def test_upsample_and_grid_sample():
@@ -1508,6 +1721,134 @@ def test_rms_norm_and_robust_loss_backward_kernels(dtype):
             torch.testing.assert_close(grads[1], grads[0])
 
 
+_ELEMENTWISE_LOSSES = {
+    "mse": lambda a, t, r: F.mse_loss(a, t, reduction=r),
+    "smooth_l1": lambda a, t, r: F.smooth_l1_loss(a, t, reduction=r, beta=0.7),
+    "smooth_l1_beta0": lambda a, t, r: F.smooth_l1_loss(a, t, reduction=r, beta=0.0),
+    "huber": lambda a, t, r: F.huber_loss(a, t, reduction=r, delta=1.3),
+    "bce_with_logits": lambda a, t, r: F.binary_cross_entropy_with_logits(a, t.sigmoid(), reduction=r),
+    "bce_with_logits_weights": lambda a, t, r: F.binary_cross_entropy_with_logits(
+        a, t.sigmoid(), weight=t.abs()[:1], pos_weight=t.abs()[0] + 0.5, reduction=r),
+}
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("name", list(_ELEMENTWISE_LOSSES))
+def test_elementwise_losses_in_one_kernel(name, dtype, reduction):
+    # (the loss of each element by one binary kernel, the CPU's formula, then
+    # the mean or sum (M119): values and gradients as the CPU's, a broadcast
+    # target, and 2 launches for a mean or sum where the decompositions took
+    # 10 or more)
+    fn = _ELEMENTWISE_LOSSES[name]
+    x = make((37, 50), torch.float32, 1).to(dtype)
+    t = make((37, 50), torch.float32, 2).to(dtype)
+    if name.startswith("bce"):
+        x[0, :4] = torch.tensor([-200.0, 200.0, 0.0, -0.0]).to(dtype)  # (log_sigmoid's tails)
+    res = []
+    for dev in ("cpu", "vk"):
+        xd = x.to(dev).detach().requires_grad_()  # (a leaf on each device)
+        with on_gpu() if dev == "vk" else contextlib.nullcontext():
+            y = fn(xd, t.to(dev), reduction)
+            y.backward(torch.ones_like(y))
+        res.append((y.detach().cpu(), xd.grad.cpu()))
+    (y_c, g_c), (y_v, g_v) = res
+    assert y_v.dtype == y_c.dtype and y_v.shape == y_c.shape
+    tol = dict(rtol=1e-5, atol=1e-5) if dtype == torch.float32 else dict(rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(y_v, y_c, **tol)
+    torch.testing.assert_close(g_v, g_c, **tol)
+    # (beta = 0 is l1_loss in torch.nn.functional, not smooth_l1_loss)
+    if not name.endswith(("weights", "beta0")) and reduction != "none":
+        xv, tv_ = x.to("vk"), t.to("vk")
+        if name.startswith("bce"):
+            tv_ = tv_.sigmoid()
+            fn2 = lambda: F.binary_cross_entropy_with_logits(xv, tv_, reduction=reduction)
+        else:
+            fn2 = lambda: fn(xv, tv_, reduction)
+        _, n = launches(fn2)
+        assert n == 2, n
+    # a broadcast target (not for BCE: torch.nn.functional requires equal sizes)
+    if name.startswith("bce"):
+        return
+    tb = t[:1]
+    with on_gpu():
+        got = fn(x.to("vk"), tb.to("vk"), reduction)
+    torch.testing.assert_close(got.cpu(), fn(x, tb, reduction), **tol)
+
+
+_CONV16_CASES = [
+    # (input shape, weight shape, stride, padding, dilation, groups, transposed, bias)
+    ((2, 64, 14, 14), (64, 64, 3, 3), 1, 1, 1, 1, False, False),     # ResNet's 3 x 3 blocks
+    ((2, 64, 14, 14), (128, 64, 3, 3), 2, 1, 1, 1, False, True),     # stride 2, with a bias
+    ((2, 128, 4, 4), (128, 128, 3, 3), 1, 1, 1, 1, False, False),    # few positions, long k
+    ((2, 3, 32, 32), (16, 3, 7, 7), 2, 3, 1, 1, False, False),       # the stem
+    ((2, 32, 9, 9), (64, 32, 1, 1), 1, 0, 1, 1, False, True),        # 1 x 1
+    ((2, 32, 9, 9), (12, 32, 1, 1), 1, 0, 1, 1, False, False),       # 1 x 1, 12 outputs (pointwise in float32)
+    ((2, 32, 10, 10), (64, 8, 3, 3), 1, 1, 1, 4, False, False),      # grouped
+    ((2, 16, 10, 10), (16, 1, 3, 3), 1, 1, 1, 16, False, True),      # depthwise
+    ((2, 24, 11, 9), (48, 24, 3, 3), 2, 1, 2, 1, False, False),      # dilated
+    ((2, 32, 7, 7), (32, 16, 4, 4), 2, 1, 1, 1, True, True),         # transposed
+    ((2, 16, 50), (24, 16, 5), 1, 2, 1, 1, False, True),             # 1-D
+    ((1, 8, 6, 7, 5), (16, 8, 3, 3, 3), 1, 1, 1, 1, False, False),   # 3-D
+    ((1, 64, 16, 16), (64, 64, 3, 3), 1, 1, 1, 1, False, False),     # one sample
+    # 1 x 1 on the pointwise routes (M192): 8 and 16 outputs forward, and
+    # weight gradients summed over the batch (whole, split along k, and with
+    # 8 inputs, which the float32 product runs as vectors)
+    ((2, 32, 9, 9), (8, 32, 1, 1), 1, 0, 1, 1, False, True),
+    ((2, 48, 9, 9), (16, 48, 1, 1), 1, 0, 1, 1, False, True),
+    ((4, 16, 28, 28), (96, 16, 1, 1), 1, 0, 1, 1, False, False),
+    ((4, 128, 14, 14), (256, 128, 1, 1), 1, 0, 1, 1, False, True),
+    ((2, 32, 64, 64), (64, 32, 1, 1), 1, 0, 1, 1, False, False),
+    ((4, 8, 28, 28), (64, 8, 1, 1), 1, 0, 1, 1, False, False),
+]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("case", range(len(_CONV16_CASES)))
+def test_conv16_bits_of_the_float32_route(dtype, case):
+    # (M190: where 16-bit products run on gemmsg's 16-bit instances, a 16-bit
+    # convolution and its gradients keep their columns and products 16-bit,
+    # with the bits of the float32 route of widened copies they replace,
+    # rounded once; that is the route everywhere else too, but for
+    # cooperative matrices and Arm's gemm4s, whose 16-bit products sum
+    # differently)
+    if tv._native.capabilities() & (16 | 32) or "Mali" in tv._native.device_name():
+        pytest.skip("16-bit products on cooperative matrices or gemm4s")
+    xs, ws, stride, pad, dil, groups, transposed, use_bias = _CONV16_CASES[case]
+    gen = torch.Generator().manual_seed(case)
+    x = torch.randn(xs, generator=gen).to(dtype).to("vk")
+    w = (torch.randn(ws, generator=gen) / 4).to(dtype).to("vk")
+    co = ws[1] * groups if transposed else ws[0]
+    b = torch.randn(co, generator=gen).to(dtype).to("vk") if use_bias else None
+    k = len(xs) - 2
+    conv = torch.ops.aten.convolution
+    args = ([stride] * k, [pad] * k, [dil] * k, transposed, [0] * k, groups)
+    y = conv(x, w, b, *args)
+    y32 = conv(x.float(), w.float(), None if b is None else b.float(), *args).to(dtype)
+    assert torch.equal(y.cpu(), y32.cpu())
+    g = torch.randn(y.shape, generator=gen).to(dtype).to("vk")
+    mask = [True, True, use_bias]
+    got = torch.ops.aten.convolution_backward(g, x, w, [co] if use_bias else None, *args, mask)
+    want = torch.ops.aten.convolution_backward(g.float(), x.float(), w.float(), [co] if use_bias else None, *args,
+                                               mask)
+    for a, e, m in zip(got, want, mask):
+        if m:
+            assert a.dtype == dtype and torch.equal(a.cpu(), e.to(dtype).cpu())
+
+
+def test_conv16_gemmsg_switched_on():
+    # TORCH_VK_CONV16=gemmsg: the route above where it is not the default
+    # (off but on AMD, M190), the same bits, in a subprocess
+    if tv._native.capabilities() & (16 | 32) or "Mali" in tv._native.device_name():
+        pytest.skip("16-bit products on cooperative matrices or gemm4s")
+    if any(s in tv._native.device_name() for s in ("AMD", "Radeon")):
+        pytest.skip("the default on AMD")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv16_bits_of_the_float32_route"],
+                         env=dict(os.environ, TORCH_VK_CONV16="gemmsg"), capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 DIRECT_CONV_SCRIPT = r"""
 import os, torch, torch.nn.functional as F, torch_vulkan as tv
 if os.environ["TORCH_VK_CONV"] == "direct" and tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
@@ -1573,3 +1914,40 @@ def test_direct_conv(route):
     if last == "skip":
         pytest.skip("no 16-lane subgroups with shuffles")
     assert float(last) <= 1.0
+
+
+TILE_BITS_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+if tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
+    print("skip")
+    raise SystemExit
+torch.manual_seed(0)
+h = hashlib.sha256()
+for dtype in (torch.float32, torch.float16, torch.bfloat16):
+    # (each over 2048 output positions, the direct kernel's minimum)
+    for n, cin, cout, k, pad, dil, spatial in [(2, 7, 13, 3, 1, 1, (40, 64)), (1, 5, 9, 5, 2, 2, (40, 64)),
+                                               (2, 3, 21, 7, 3, 1, (1500,)), (1, 2, 5, 3, 1, 1, (6, 10, 40))]:
+        conv = [F.conv1d, F.conv2d, F.conv3d][len(spatial) - 1]
+        x = torch.randn((n, cin) + spatial).to(dtype).to("vk")
+        w = torch.randn((cout, cin) + (k,) * len(spatial)).to(dtype).to("vk")
+        b = torch.randn(cout).to(dtype).to("vk")
+        h.update(conv(x, w, b, 1, pad, dil).cpu().view(torch.uint8).numpy().tobytes())
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(h.hexdigest())
+"""
+
+
+def test_direct_conv_tiles_same_bits():
+    # conv4s.slang's tiles (TORCH_VK_CONV4S_TILE; r4n1 for 16-bit storage on
+    # Intel, M193) sum each output in the same order: the same bits from each
+    digests = set()
+    for tile in ("r8n1", "r4n1", "r4n2"):
+        out = subprocess.run([sys.executable, "-c", TILE_BITS_SCRIPT],
+                             env=dict(os.environ, TORCH_VK_CONV="direct", TORCH_VK_CONV4S_TILE=tile),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        last = last_line(out.stdout)
+        if last == "skip":
+            pytest.skip("no 16-lane subgroups with shuffles")
+        digests.add(last)
+    assert len(digests) == 1, digests

@@ -59,9 +59,9 @@ in chunks.
 
 | Route | Kernels | Selected when | Force with | Tuned on |
 |---|---|---|---|---|
-| Direct | `conv4s` (`conv4s_f16h` with float16 arithmetic); tile `r4n2` on Mali, else `r8n2` with float16 arithmetic, `r8n1` without | GPUs with 16-lane subgroups; on Mali only for float16 arithmetic, or float16/bfloat16 with 5 or more inner taps. Stride 1, inner dilation 1, 2, 3 or 5, at least 3 inner taps, not depthwise, 2-D/3-D outputs at least 8 wide, at least 2048 output positions over the batch, sizes within 32-bit offsets and 65535 workgroups | `TORCH_VK_CONV=direct` / `im2col`, `TORCH_VK_FP16_ARITHMETIC` | HD 530, Mali-G57 (M47; the 2048 and width rules on both) |
+| Direct | `conv4s` (`conv4s_f16h` with float16 arithmetic); tile `r4n2` on Mali, else `r8n2` with float16 arithmetic, `r4n1` for float16/bfloat16 storage on Intel, `r8n1` otherwise | GPUs with 16-lane subgroups; on Mali only for float16 arithmetic, or float16/bfloat16 with 5 or more inner taps. Stride 1, inner dilation 1, 2, 3 or 5, at least 3 inner taps, not depthwise, 2-D/3-D outputs at least 8 wide, at least 2048 output positions over the batch, sizes within 32-bit offsets and 65535 workgroups | `TORCH_VK_CONV=direct` / `im2col`, `TORCH_VK_FP16_ARITHMETIC`, `TORCH_VK_CONV4S_TILE` | HD 530, Mali-G57 (M47; the 2048 and width rules on both; M193 the 16-bit tile on Intel) |
 | Implicit (cooperative matrices) | `convcm` (tiles `l`, `m`, `s` as `gemmcm`'s) | float16/bfloat16 where 16-bit products run on cooperative matrices: 2-D, one group or groups of a multiple of 8 channels (each group's product in its own workgroups, M113), more than one tap, element offsets within 32 bits; where the matrix products would split k for want of tiles (e.g. 512 channels at 7 x 7 on the L40S), the small tile with k split too, the pieces added up by `splitk` (M112). The input read in place: channels last with 16-byte loads (a copy for outputs narrower than 16), channels first with one load per value, or channels first with each value's own tap where C is not a multiple of 8 | `TORCH_VK_CONV=im2col` (off); `TORCH_VK_CONVCM=last` (always the channels-last copy), `TORCH_VK_CONVCM=nosplit` (no split: the columns) | L40S (M110, M112, M113) |
-| float16/bfloat16 in float32 | the float32 routes below | 16-bit inputs `conv4s` did not take: computed in float32, rounded once; except where 16-bit products run on cooperative matrices (`gemmcm`, the matrix products' route) and the rows layout applies: its columns in 16 bits (positions padded to a multiple of 8) and the product on `gemmcm`, accumulated in float32 with the bias, rounded once (M62) | shape; `TORCH_VK_GEMM` (any value turns `gemmcm` off) | L40S (M62) |
+| float16/bfloat16 in float32 | the float32 routes below | 16-bit inputs `conv4s` did not take: computed in float32, rounded once; except where 16-bit products run on cooperative matrices (`gemmcm`, the matrix products' route) and the rows layout applies: its columns in 16 bits (positions padded to a multiple of 8) and the product on `gemmcm`, accumulated in float32 with the bias, rounded once (M62); and where they run on `gemmsg`'s 16-bit instances (by default AMD only), wherever float32 would take the columns (not `conv4s`), its columns, gradients and products in 16 bits, with the bits of the float32 route (M190), and so the 1 x 1 pointwise products and their weight gradients, the latter as float32 sums of 16-bit products (`gemmsg_bmm_sum`, M192) | shape; `TORCH_VK_GEMM` (any value turns `gemmcm` off); `TORCH_VK_CONV16` (`widen` the gemmsg case off, `widen1x1` its pointwise part off, `gemmsg` on where it runs) | L40S (M62); AMD integrated GPU, HD 530 (M190, M192) |
 | Depthwise | `dwconv` | one input channel per group (any taps, stride, dilation, multiplier; float32, float64, int32, int64, and float16/bfloat16 storage), element offsets within 32 bits: one invocation per output | `TORCH_VK_DWCONV=0` (the products below) | HD 530, Mali-G57, lavapipe, L40S (M49) |
 | Rows layout | im2col columns and `bmm` | one group, or one sample: W [Cout, Cin K] @ columns, bias as the product's beta | shape | Mali-G57, HD 530, lavapipe (M39) |
 | Columns layout | im2col columns and `bmm` | groups > 1 and a batch: columns [G, N L, Cin K] @ W^T | shape | — |
@@ -72,13 +72,20 @@ stride exceeds 1 or a dilation of at least the stride leaves the phases as
 many taps as the kernel; then by zero insertion: the input with zeros
 inserted, convolved with the flipped weight. Either way the convolutions
 take the forward routes above. Phases were measured on the Mali-G57,
-HD 530, lavapipe and L40S (M46). The weight gradient is im2col columns
+HD 530, lavapipe and L40S (M46). Strided depthwise convolutions' input
+gradients are instead gathered in one `dwconv` launch: an invocation per
+input element (M96), or on AMD and Intel per block of stride-many elements
+(M191); so are grouped convolutions' with up to 16 input channels a group
+on AMD and 4 on Intel (M191). `TORCH_VK_DW_INPUT_GRAD` (`0` off, `elem`,
+`block`) and `TORCH_VK_GRP_INPUT_GRAD` (the grouped limit; 0 off) switch
+them. The weight gradient is im2col columns
 and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
 (`TORCH_VK_DWCONV=0`: the columns); in float16 and bfloat16 where `convcm`
 runs, `convcmw`: the same implicit product with the sum over positions in
 pieces, added up in float32 and rounded once, for OH OW a multiple of 8 or
 at least 64, or fewer with Co a multiple of 8 (g copied channels last, M113;
-`TORCH_VK_CONVCMW=noat`: not so), and either stride 1 with C a multiple of
+`TORCH_VK_CONVCMW=noat`: not so; `=glast`, off by default until measured on
+the L40S: also wherever g is channels last already, read in place), and either stride 1 with C a multiple of
 8 or C not one (each value read on its own, e.g. ResNet's stem) (M110,
 M112). Grouped, with groups of 8 channels or more, it runs at any stride
 and before `dwconv`'s grouped weight-gradient mode (M92), which keeps
@@ -112,12 +119,13 @@ as a reference for tests; it is not a route.
 
 | Op | Routes | Selected when | Force with | Tuned on |
 |---|---|---|---|---|
-| `eigh`, `eigvalsh` | Jacobi (`factor`); tridiagonal reduction (`latrd`) then implicit QL (`tridiag`) or divide and conquer (`stedc`, leaves of at most 32 by QL) | n < 4: Jacobi; 4 <= n < 64: reduction and QL; n >= 64: reduction and divide and conquer. Jacobi again if QL does not converge | `TORCH_VK_EIGH_QL=1`: QL from n = 4 up | n < 4 on the UHD 620 (M19); 64 and 32 not stated (M26 measured the H100 NVL, L40S and UHD 620 at larger sizes) |
-| `svd` | one-sided Jacobi (`factor`); bidiagonalisation, divide and conquer on the Golub-Kahan tridiagonal, then orthonormalisation (Newton-Schulz, or Householder QR when far from orthonormal) | the smaller dim < 32: Jacobi; else bidiagonalisation, Jacobi if it fails | `TORCH_VK_SVD_JACOBI=1` | 32 not stated (M28 measured the H100 NVL and L40S at n = 1024 and 4096) |
+| `eigh`, `eigvalsh` | Jacobi, its sweeps in one kernel (`factor` EIG_SMALL) or a dispatch per half round (`factor` EIG_COLS, EIG_ROWS); tridiagonal reduction (`latrd`) then implicit QL (`tridiag`) or divide and conquer (`stedc`, leaves of at most 32 by QL) | n < 4: Jacobi (in one kernel for n = 3); 4 <= n < 64: reduction and QL; n >= 64: reduction and divide and conquer. Jacobi again if QL does not converge (in one kernel up to n = 32) | `TORCH_VK_EIGH_QL=1`: QL from n = 4 up; `TORCH_VK_EIGH_SMALL=0`: Jacobi by half rounds | n < 4 on the UHD 620 (M19); EIG_SMALL on the HD 530 and AMD iGPU (M183); 64 and 32 not stated (M26 measured the H100 NVL, L40S and UHD 620 at larger sizes) |
+| `svd` | one-sided Jacobi, its sweeps in one kernel (`factor` SVD_SMALL) or a dispatch per round (`factor` SVD_ROUND); bidiagonalisation, divide and conquer on the Golub-Kahan tridiagonal, then orthonormalisation (Newton-Schulz, or Householder QR when far from orthonormal) | the smaller dim 3 to 64 and at most 2^15 entries: Jacobi in one kernel; else the smaller dim < 32: Jacobi by rounds; else bidiagonalisation, Jacobi if it fails | `TORCH_VK_SVD_JACOBI=1`, `TORCH_VK_SVD_SMALL=0` | HD 530 and AMD iGPU (M182); 32 not stated (M28 measured the H100 NVL and L40S at n = 1024 and 4096) |
+| Triangular solves (`solve_triangular`, `lu_solve`, `solve`, `cholesky_solve`, ...) | one dispatch per 64 x 64 diagonal block (`trsv`); block inverses (`trsv`'s, all in one launch; for one block `trinv`, or `factor` TRI_INV) and products | n > 64 and at most 64 right-hand sides (128 on AMD): `trsv`; else inverses and products. One block's inverse (also those of blocked LU and Cholesky) by `trinv`, columns in shared memory, for blocks of at most 32 rows, and on AMD GPUs of at most 64, where it fits: 16 KiB, or 32 KiB for 64 x 64 float64 and complex64 and complex128 above 44 rows (not complex128 64 x 64); else TRI_INV | `TORCH_VK_TRSV_COLS=n` (`0`: inverses and products always), `TORCH_VK_TRSM_FUSED=0` (an inverse and a copy per block, as before M188), `TORCH_VK_TRI_INV_SHARED=0` (TRI_INV always) | L40S, HD 530 (M131); AMD, HD 530 (M188); AMD iGPU, HD 530 (M195) |
+| `lu_factor` (and `solve`, `inv`, `det`, ...) panels | the whole factorisation in one dispatch, several matrices to a workgroup (`getrf` SMALL); a dispatch per column over many workgroups (`getrf` STEP); the whole panel on one workgroup per matrix (`getrf` PANEL); a taller panel on one workgroup per matrix, a strip of columns at a time in registers (`getrf_tall`) | at most 16 rows and columns, or 64 with fewer than 4 matrices or on AMD GPUs: SMALL; else panels of at most 128 rows, or 256 with 4 or more matrices: PANEL; else on AMD GPUs (with subgroup size control) panels of at most 1024 rows: `getrf_tall`; else STEP, on at most the GPU's compute units (at least 16) workgroups per matrix for fewer than 4 matrices, or 8 shared by the batch where the count is unknown | `TORCH_VK_LU_SMALL=0`, `TORCH_VK_LU_PANEL_ROWS=n` (`0`: STEP always), `TORCH_VK_LU_GROUPS=n`, `TORCH_VK_LU_TALL=0` / `=1` | HD 530 (M133); HD 530 and AMD iGPU (M137, M185, M187); AMD iGPU (M196) |
+| `geqrf` (and `qr`, `lstsq`, ...) panels | a dispatch per column (`geqrf` START, then STEP); two (DOT, UPD) | STEP always, on at most as many workgroups per matrix as LU's STEP, each taking several chunks of 256 rows | `TORCH_VK_QR_STEP=0` (DOT and UPD), `TORCH_VK_QR_GROUPS=n` | HD 530 and AMD iGPU (M180, M181) |
 
-| Triangular solves (`solve_triangular`, `lu_solve`, `solve`, `cholesky_solve`, ...) | one dispatch per 64 x 64 diagonal block (`trsv`); block inverses (`factor`) and products | n > 64 and at most 64 right-hand sides: `trsv`; else inverses and products | `TORCH_VK_TRSV_COLS=n` (`0`: inverses and products always) | L40S, HD 530 (M131) |
-
-LU, QR, Cholesky and `eig` have one route each.
+Cholesky and `eig` have one route each.
 
 ## Attention
 
@@ -139,6 +147,31 @@ PyTorch's `SDPBackend` values:
 | Radix | `sort_keys`, `radix` (8-bit digits; tiles of 2048 entries, 4096 on AMD) | rows of at least 65536 | `TORCH_VK_RADIX_MIN=n`, `TORCH_VK_RADIX_TILE=2048` / `4096` | L40S, an integrated AMD Radeon, HD 530 (M130) |
 | Bitonic | `sort_keys`, `sort` | shorter rows | `TORCH_VK_RADIX_MIN` larger than the rows | — |
 
+`topk`, `kthvalue`, `median` and `nanmedian` take their entries without
+sorting whole rows where that is faster:
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| Radix select | `sort_keys`, `select` (the k-th entry's key and index an 8-bit digit at a time; `topk` then sorts its k entries) | rows of at least 4096 and 2^14 entries in all, at most 65535 rows; `topk` of at most a quarter of the row | `TORCH_VK_SELECT_MIN=n` (`1`: every length) | an integrated AMD Radeon, HD 530 (M135) |
+| Sort | `sort_rows` as above | otherwise | `TORCH_VK_SELECT_MIN` larger than the rows | — |
+
+`cummax` and `cummin` (`sorting.cpp`):
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| Segmented scan | `cumbest` (all rows as one sequence, each row a segment, in tiles of 1024 and levels of tiles) | rows of 8 or more | `TORCH_VK_CUMBEST=0` turns it off | HD 530, an integrated AMD Radeon (M186) |
+| By rows | `rowscan` (a thread per row) | shorter rows | `TORCH_VK_CUMBEST=0` | — |
+
+## Sparse @ dense
+
+`addmm` and `mm` of a sparse matrix (COO or CSR) and a dense one
+(`sparse.cpp`), and dense @ sparse computed transposed:
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| By rows | `spmm`: a thread per output element over its row's entries (CSR: its row pointers; COO: a stable sort of the rows first when uncoalesced) | float32, float64 | `TORCH_VK_SPMM=0` turns it off | HD 530, an integrated AMD Radeon (M134) |
+| Gathered rows | each entry's scaled row of the dense matrix, the rows summed per output row in entry order (`segreduce`) | other dtypes | `TORCH_VK_SPMM=0` | — |
+
 ## Other ops
 
 These choose by shape or layout only, with no switch; the project's tests
@@ -148,7 +181,8 @@ cover each route by shape.
 |---|---|
 | Reductions (`reduce.cpp`) | one thread per output where there are at least 256 outputs and the reduced dim is strided with contiguous outputs, or at most 32 long (lavapipe); else workgroups per output, with the reduced dim split in chunks of at least 2048 elements over up to 1024 workgroups and further passes; 1-D `max`/`min` of 2^31 or more elements in rows of 65536 |
 | `index_add`, `scatter_reduce`, `index_put` with accumulation (`indexing.cpp`) | whole rows by `segreduce` when dim 0 is contiguous and the index expanded; for `scatter_add`/`scatter_reduce` with an index expanded along other dims than the scattered one, its distinct rows sorted once and the expanded dims as the rows' width (out copied with them last, and back); else per element; indices beyond 2^26 elements in slices |
-| Sparse products (`sparse.cpp`) | sparse @ sparse by `spgemm` without dense dims, else densified; dense @ sparse computed transposed; compressed layouts through COO |
+| `bincount`, `histc` (`indexing.cpp`) | counted in shared memory by `bincount` (unweighted counts of up to 4096 bins; `histc` where its counts are exact in its dtype: up to 2^24 float32 values, 2^53 float64); else accumulated by `segreduce` (M132) |
+| Sparse @ sparse (`sparse.cpp`) | `spgemm` without dense dims, else densified; compressed layouts through COO |
 | Copies (`launch.cpp`), and `flip` as a copy that reads the flipped dims backwards (a bit per dim) | `copy8` for 5 to 8 dims after merging, else the strided kernels with a dispatch per outer index |
 | Interpolation, grid sampling (`python/torch_vulkan/_kernels.py`) | uint8 bilinear/bicubic/antialiased resizes in fixed point; float resizes by `resample` or by products, bicubic ones by `gridsample` (its upsample mode, as the backward's per-dim matrices); `grid_sample` by `gridsample` (bicubic: the composite of gathers for an input extent of 2^31 or more, which only an expanded view has) |
 | Every kernel (`crates/vkcore/src/lib.rs`, `wide_address.rs`) | with its addresses computed in 64-bit integers where an address in its push constants has more than 4 GiB of its tensor's allocation after it (NVIDIA wraps 32-bit offsets there; refused without `shaderInt64`), else as compiled (M56). Forced by `TORCH_VK_WIDE_ADDRESSES=1` (`test_addressing.py`) |
@@ -162,10 +196,10 @@ cover each route by shape.
 `TORCH_VK_GEMM_TILE`, `TORCH_VK_GEMM_GROUP`, `TORCH_VK_COMPUTE_UNITS`,
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
-`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_EIGH_QL`,
-`TORCH_VK_SVD_JACOBI`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_addressing.py`
+`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_SMALL`, `TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_LU_TALL`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
+`TORCH_VK_SVD_JACOBI`, `TORCH_VK_SVD_SMALL`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`, `TORCH_VK_TRSM_FUSED`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
-(`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`). A forced route still
+(`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`, `TORCH_VK_CUMBEST`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
 cooperative matrices), and the tests skip elsewhere. The routes chosen by
 shape alone are covered by the shapes in the tests: the gemv grid limit,

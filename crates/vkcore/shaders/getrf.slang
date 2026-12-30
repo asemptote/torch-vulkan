@@ -20,7 +20,9 @@
 // at [i * ld + j]); pivots (1-based, absolute) at piv + z * spiv, the first
 // zero pivot (1-based) into info[z]. With UNIT, no pivoting (pivots j + 1).
 //
-// OP (GETRF_*), grid (groups, batch) with RW rows per workgroup:
+// OP (GETRF_*), grid (groups, batch) with `chunks` chunks of RW rows per
+// workgroup (M137: few workgroups for tall panels, as each STEP's every
+// workgroup reduces every workgroup's candidate):
 //   START  positions = rows, and per workgroup the best candidate of column k
 //          over its rows (pval, pidx: value, then position and row)
 //   STEP   step j: every workgroup reduces the candidates (the same order in
@@ -30,6 +32,20 @@
 //          positions; candidates for column j + 1.
 //   SWAP   the interchanges of piv[k:k + b] in order on every column, a
 //          thread per column; grid (columns / WG, batch).
+//   PANEL  the whole panel on one workgroup per matrix (grid (1, batch)),
+//          for panels of at most PANEL_ROWS rows (#52, docs/log/M133): the
+//          STEPs in a loop, with workgroup barriers in place of dispatches,
+//          RW rows at a time; positions in shared memory. Same pivots and
+//          arithmetic as START and the STEPs.
+//   SMALL  the whole factorisation of matrices of at most 64 rows and
+//          columns (docs/log/M185): a few threads per row, holding the
+//          row's entries in registers (COLS each), and as many matrices
+//          per workgroup as fit; grid (ceil(batch / that), 1), the batch
+//          in `chunks`. Rows stay put
+//          with their positions in registers, as in PANEL, and go to their
+//          final rows when written back, so no SWAP; the pivot row goes
+//          through shared memory. Every step eliminates the whole width,
+//          as getf2: same pivots as PANEL.
 
 #include "opcodes.slang"
 
@@ -71,7 +87,7 @@ struct Params
     uint j;
     uint spiv;
     uint groups;
-    uint pad;
+    uint chunks;  // START and STEP: RW-row chunks per workgroup
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -80,6 +96,8 @@ struct Params
 const int OP = GETRF_STEP;
 [vk::constant_id(1)]
 const int UNIT = 0;
+[vk::constant_id(2)]
+const int COLS = 16;  // SMALL: columns per thread (1, 2, 4, 8 or 16)
 
 #define WG 256
 #define LANES 8           // threads per row in STEP
@@ -91,6 +109,13 @@ const int UNIT = 0;
 groupshared R sv[WG];
 groupshared int sp[WG];
 groupshared int sr[WG];
+
+#define PANEL_ROWS 256u   // (kGetrfPanelRows in csrc/dense.cpp)
+#define CHUNKS (PANEL_ROWS / RW)
+groupshared int spos[PANEL_ROWS];  // PANEL: positions of rows k ..
+
+groupshared T scol[WG];   // SMALL: column j of each row
+groupshared T sprow[WG];  // SMALL: the pivot rows (per x cols <= 256 / L x L C)
 
 // (shared memory only: no thread reads another's global writes within a dispatch)
 void barrier()
@@ -148,24 +173,26 @@ uint pow2_at_least(uint x)
 void start(uint t, uint gx, uint z)
 {
     T* a = p.a + z * p.sa;
-    uint m = p.rows, k = p.k;
-    uint r = k + gx * RW + t;
-    uint rr = min(r, m - 1);
-    if (t < RW)
+    uint m = p.rows, k = p.k, n = RW * p.chunks;
+    uint base = k + gx * n;
+    R bv = R(-1);
+    int bpos = NONE, brow = 0;
+    for (uint i = t; i < n && base + i < m; i += WG)
     {
-        R v = R(-1);
-        int pos = NONE;
-        if (r < m)
+        uint r = base + i;
+        p.pos[(z * 2) * m + r] = int(r);
+        R v = mag1(a[r * p.ld + k]);
+        if (better(v, int(r), bv, bpos))
         {
-            p.pos[(z * 2) * m + r] = int(r);
-            v = mag1(a[rr * p.ld + k]);
-            pos = int(r);
+            bv = v;
+            bpos = int(r);
+            brow = int(r);
         }
-        sv[t] = v;
-        sp[t] = pos;
-        sr[t] = int(rr);
     }
-    reduce_best(t, RW);
+    sv[t] = bv;
+    sp[t] = bpos;
+    sr[t] = brow;
+    reduce_best(t, WG);
     put_candidate(t, gx, z, 0);
 }
 
@@ -176,26 +203,17 @@ void step(uint t, uint gx, uint z)
     uint par = (j - k) & 1u;
     int* cur = p.pos + (z * 2 + par) * m;
     int* nxt = p.pos + (z * 2 + 1 - par) * m;
-    // this thread's part of its row, loaded first (it does not depend on
-    // the pivot): lane `lane` has columns j + 1 + lane + LANES i
+    // lane `lane` of rows base + rl + RW q, q < chunks: columns j + 1 + lane + LANES i
     uint rl = t / LANES, lane = t % LANES;
-    uint r = k + gx * RW + rl;
-    bool valid = r < m;
-    uint rr = min(r, m - 1);
-    int pc = cur[rr];
-    T aj = a[rr * ld + j];
-    T x[MAXC];
-    [ForceUnroll]
-    for (uint i = 0; i < MAXC; i++)
-        x[i] = a[rr * ld + min(j + 1 + lane + LANES * i, cend - 1)];
+    uint n = RW * p.chunks, base = k + gx * n;
     // the pivot: the best of the workgroups' candidates
-    uint groups = (m - k + RW - 1) / RW;
+    uint groups = (m - k + n - 1) / n;
     {
         R bv = R(-1);
         int bpos = NONE, brow = 0;
         for (uint g = t; g < groups; g += WG)
         {
-            uint at = (z * 2 + par) * p.groups + min(g, groups - 1);
+            uint at = (z * 2 + par) * p.groups + g;
             R v = p.pval[at];
             int pos = p.pidx[2 * at];
             if (better(v, pos, bv, bpos))
@@ -225,39 +243,253 @@ void step(uint t, uint gx, uint z)
             p.info[z] = int(j) + 1;
     }
     // rows at positions >= j other than the pivot's (the row at j moves to
-    // q): l = a[r, j] / pivot (every lane of the row alike), then the update
-    bool active = valid && pc >= int(j) && rr != prow && !zero;
-    T l = active ? dv(aj, pivot) : ZERO;
-    int np = rr == prow ? int(j) : (pc == int(j) ? int(q) : pc);
-    if (lane == 0 && valid)
+    // q): l = a[r, j] / pivot (every lane of the row alike), then the update;
+    // lane 0 keeps the best candidate for column j + 1 (rows at positions > j)
+    R bv = R(-1);
+    int bpos = NONE, brow = 0;
+    for (uint c0 = 0; c0 < p.chunks; c0++)
     {
-        if (active)
-            a[rr * ld + j] = l;
-        nxt[rr] = np;
-    }
-    [ForceUnroll]
-    for (uint i = 0; i < MAXC; i++)
-    {
-        uint c = j + 1 + lane + LANES * i;
-        if (c < cend && active)
+        uint r = base + rl + RW * c0;
+        if (r >= m)
+            break;
+        int pc = cur[r];
+        int np = r == prow ? int(j) : (pc == int(j) ? int(q) : pc);
+        if (lane == 0)
+            nxt[r] = np;
+        if (pc < int(j))
+            continue;
+        bool active = r != prow && !zero;
+        T l = active ? dv(a[r * ld + j], pivot) : ZERO;
+        if (lane == 0 && active)
+            a[r * ld + j] = l;
+        T x0 = ZERO;
+        [ForceUnroll]
+        for (uint i = 0; i < MAXC; i++)
         {
-            x[i] = x[i] - mul(l, a[prow * ld + c]);
-            a[rr * ld + c] = x[i];
+            uint c = j + 1 + lane + LANES * i;
+            if (c < cend)
+            {
+                T x = a[r * ld + c];
+                if (active)
+                {
+                    x = x - mul(l, a[prow * ld + c]);
+                    a[r * ld + c] = x;
+                }
+                if (i == 0)
+                    x0 = x;
+            }
+        }
+        if (lane == 0 && np > int(j) && j + 1 < cend)
+        {
+            R v = mag1(x0);
+            if (better(v, np, bv, bpos))
+            {
+                bv = v;
+                bpos = np;
+                brow = int(r);
+            }
         }
     }
-    // candidates for column j + 1 (lane 0 holds it): rows at positions > j
+    // candidates for column j + 1
     if (j + 1 < cend)
     {
         barrier();  // (sv: everyone has read the pivot)
         if (lane == 0)
         {
-            bool cand = valid && np > int(j);
-            sv[rl] = cand ? mag1(x[0]) : R(-1);
-            sp[rl] = cand ? np : NONE;
-            sr[rl] = int(rr);
+            sv[rl] = bv;
+            sp[rl] = bpos;
+            sr[rl] = brow;
         }
         reduce_best(t, RW);
         put_candidate(t, gx, z, 1 - par);
+    }
+}
+
+// The panel's STEPs in one workgroup (PANEL): thread t has lane t % LANES
+// of rows k + t / LANES + RW q, q < CHUNKS.
+void panel(uint t, uint z)
+{
+    T* a = p.a + z * p.sa;
+    uint m = p.rows, ld = p.ld, k = p.k, cend = k + p.b;
+    uint rl = t / LANES, lane = t % LANES;
+    uint nq = (m - k + RW - 1) / RW;  // chunks of RW rows in use
+    for (uint q = 0; q < nq; q++)
+        if (lane == 0)
+            spos[rl + RW * q] = int(k + rl + RW * q);
+    for (uint j = k; j < cend; j++)
+    {
+        // (a's and spos's writes of the previous step visible to all)
+        AllMemoryBarrierWithGroupSync();
+        // this thread's best candidate for column j over its rows; every
+        // lane reads its rows' a[r, j] now, before lane 0 overwrites it
+        R bv = R(-1);
+        int bpos = NONE, brow = 0;
+        T aj[CHUNKS];
+        for (uint q = 0; q < nq; q++)
+        {
+            uint r = k + rl + RW * q;
+            aj[q] = a[min(r, m - 1) * ld + j];
+            if (lane == 0 && r < m && spos[r - k] >= int(j))
+            {
+                R v = mag1(a[r * ld + j]);
+                if (better(v, spos[r - k], bv, bpos))
+                {
+                    bv = v;
+                    bpos = spos[r - k];
+                    brow = int(r);
+                }
+            }
+        }
+        if (lane == 0)
+        {
+            sv[rl] = bv;
+            sp[rl] = bpos;
+            sr[rl] = brow;
+        }
+        reduce_best(t, RW);
+        uint prow = uint(sr[0]), qpos = uint(sp[0]);
+        if (UNIT != 0)
+        {
+            prow = j;
+            qpos = j;
+        }
+        T pivot = a[prow * ld + j];
+        bool zero = mag1(pivot) == R(0);
+        if (t == 0)
+        {
+            p.piv[z * p.spiv + j] = int(qpos) + 1;
+            if (zero && p.info[z] == 0)
+                p.info[z] = int(j) + 1;
+        }
+        int npos[CHUNKS];
+        for (uint q = 0; q < nq; q++)
+        {
+            uint r = k + rl + RW * q;
+            npos[q] = 0;
+            if (r >= m)
+                continue;
+            int pc = spos[r - k];
+            bool active = pc >= int(j) && r != prow && !zero;
+            npos[q] = r == prow ? int(j) : (pc == int(j) ? int(qpos) : pc);
+            if (!active)
+                continue;
+            T l = dv(aj[q], pivot);
+            for (uint c = j + 1 + lane; c < cend; c += LANES)
+                a[r * ld + c] = a[r * ld + c] - mul(l, a[prow * ld + c]);
+            if (lane == 0)
+                a[r * ld + j] = l;
+        }
+        barrier();  // (every thread has read spos for this step)
+        for (uint q = 0; q < nq; q++)
+            if (lane == 0 && k + rl + RW * q < m)
+                spos[rl + RW * q] = npos[q];
+    }
+}
+
+// SMALL: C columns per thread (a specialisation constant: the registers
+// for exactly that many), L = cols' next power of two / C threads per row,
+// np L threads per matrix and 256 / (np L) matrices per workgroup. Thread t
+// has lane t % L of row (t / L) % np of matrix slot t / (np L); its columns
+// lane + L i, i < C.
+void small<let C : int>(uint t, uint gx)
+{
+    uint m = p.rows, n = p.cols, kmax = min(m, n);
+    uint np = pow2_at_least(m), L = max(pow2_at_least(n) / uint(C), 1u), per = WG / (np * L);
+    uint s = t / (np * L), r = (t / L) % np, lane = t % L;
+    uint z = gx * per + s, row = s * np + r;  // row: this row's slot in sv, sp, sr, scol
+    bool live = s < per && z < p.chunks && r < m;
+    T* a = p.a + min(z, p.chunks - 1) * p.sa;
+    T v[C];
+    [ForceUnroll]
+    for (uint i = 0; i < C; i++)
+    {
+        uint c = lane + L * i;
+        v[i] = live && c < n ? a[r * p.ld + c] : ZERO;
+    }
+    int pos = live ? int(r) : NONE;
+    for (uint j = 0; j < kmax; j++)
+    {
+        // this row's a[r, j] and its candidate, from the lane holding column j
+        if (s < per && lane == j % L)
+        {
+            T x = ZERO;
+            [ForceUnroll]
+            for (uint i = 0; i < C; i++)
+                if (i == j / L)
+                    x = v[i];
+            scol[row] = x;
+            bool cand = live && pos >= int(j);
+            sv[row] = cand ? mag1(x) : R(-1);
+            sp[row] = cand ? pos : NONE;
+            sr[row] = int(r);
+        }
+        // the best of each matrix's np rows into its slot s * np
+        barrier();
+        for (uint w = np / 2; w > 0; w >>= 1)
+        {
+            if (s < per && lane == 0 && r < w && better(sv[row + w], sp[row + w], sv[row], sp[row]))
+            {
+                sv[row] = sv[row + w];
+                sp[row] = sp[row + w];
+                sr[row] = sr[row + w];
+            }
+            barrier();
+        }
+        uint s0 = min(s, per - 1) * np;
+        uint prow = uint(sr[s0]), qpos = uint(sp[s0]);
+        if (UNIT != 0)
+        {
+            // no pivoting: the row at position j (rows keep their positions)
+            prow = j;
+            qpos = j;
+        }
+        T pivot = scol[s0 + prow];
+        bool zero = mag1(pivot) == R(0);
+        if (live && r == prow)
+        {
+            [ForceUnroll]
+            for (uint i = 0; i < C; i++)
+            {
+                uint c = lane + L * i;
+                if (c < n)
+                    sprow[s * n + c] = v[i];
+            }
+        }
+        if (live && r == 0 && lane == 0)
+        {
+            p.piv[z * p.spiv + j] = int(qpos) + 1;
+            if (zero && p.info[z] == 0)
+                p.info[z] = int(j) + 1;
+        }
+        barrier();
+        if (live && pos >= int(j) && r != prow && !zero)
+        {
+            T l = dv(scol[row], pivot);
+            [ForceUnroll]
+            for (uint i = 0; i < C; i++)
+            {
+                uint c = lane + L * i;
+                if (c == j)
+                    v[i] = l;
+                else if (c > j && c < n)
+                    v[i] = v[i] - mul(l, sprow[s * n + c]);
+            }
+        }
+        if (live)
+            pos = r == prow ? int(j) : (pos == int(j) ? int(qpos) : pos);
+        barrier();  // (scol and sprow read before the next step writes them)
+    }
+    // each row to the row of its final position: where getf2's interchanges put it
+    // (all of a's reads were before the barriers above)
+    if (live)
+    {
+        [ForceUnroll]
+        for (uint i = 0; i < C; i++)
+        {
+            uint c = lane + L * i;
+            if (c < n)
+                a[uint(pos) * p.ld + c] = v[i];
+        }
     }
 }
 
@@ -289,5 +521,13 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case GETRF_START: start(t, gid.x, gid.y); break;
     case GETRF_STEP: step(t, gid.x, gid.y); break;
     case GETRF_SWAP: swap_rows(t, gid.x, gid.y); break;
+    case GETRF_PANEL: panel(t, gid.y); break;
+    case GETRF_SMALL:
+        if (COLS == 1) small<1>(t, gid.x);
+        else if (COLS == 2) small<2>(t, gid.x);
+        else if (COLS == 4) small<4>(t, gid.x);
+        else if (COLS == 8) small<8>(t, gid.x);
+        else small<16>(t, gid.x);
+        break;
     }
 }

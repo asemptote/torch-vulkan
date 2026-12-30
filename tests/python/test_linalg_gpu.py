@@ -49,11 +49,15 @@ def test_lu_family(dtype, shape):
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
 @pytest.mark.parametrize("case", ["random", "ties", "zero column", "zeros", "no pivoting"])
-@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200)])
+@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200), (4, 256, 256), (6, 100, 48),
+                                   (2, 520, 70)])
 def test_lu_panel_pivots(dtype, case, shape):
     # the panel over many workgroups (shaders/getrf.slang; 32 rows each, rows
-    # kept in place and swapped after the panel): LAPACK's pivots (the lowest
-    # position on ties), info and factors
+    # kept in place and swapped after the panel), short panels on one
+    # workgroup (PANEL: up to 128 rows, 256 for 4 or more matrices; M133),
+    # and on AMD taller ones on one workgroup a strip at a time
+    # (shaders/getrf_tall.slang, 1, 2 or 4 rows a thread; M187): LAPACK's
+    # pivots (the lowest position on ties), info and factors
     a = make_complex(shape, dtype, 5) if dtype.is_complex else make(shape, dtype, 5)
     if case == "ties":
         a = torch.randint(-2, 3, shape).to(dtype)
@@ -73,6 +77,72 @@ def test_lu_panel_pivots(dtype, case, shape):
         wlu, wpiv, winfo = torch.linalg.lu_factor_ex(a)
         assert torch.equal(info, winfo)
         if case != "ties":  # (integer entries: later pivots can tie within rounding)
+            assert torch.equal(piv, wpiv)
+            check(vlu, wlu, **tol(real, 100))
+    else:
+        assert torch.equal(piv, torch.arange(1, piv.shape[-1] + 1, dtype=piv.dtype).expand_as(piv))
+    P, L, U = torch.lu_unpack(lu, piv)
+    size = max(float(a.abs().max()), 1.0)
+    torch.testing.assert_close((P @ L @ U) / size, a / size, **tol(real, 100))
+
+
+def sylvester_hadamard(n):
+    h = torch.ones(1, 1)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("n", [16, 64, 256, 512, 1024])
+@pytest.mark.parametrize("permuted", [False, True])
+def test_lu_exact_ties(dtype, n, permuted):
+    # Hadamard matrices (entries +-1): every step's pivot column has exact
+    # ties, and the eliminations stay exact (multipliers 0 or +-1, entries
+    # powers of two), so every route must give LAPACK's pivots (the lowest
+    # position among the largest), info and factors exactly, whatever the
+    # GPU's rounding or its subgroups. (Random matrices' near-ties can go
+    # either way: CPU LAPACK's own pivots differ between CPUs, M187.)
+    a = sylvester_hadamard(n)
+    if permuted:
+        a = a[torch.randperm(n, generator=torch.Generator().manual_seed(n))]
+    a = a.to(dtype)
+    with on_gpu():
+        vlu, vpiv, vinfo = torch.linalg.lu_factor_ex(a.to("vk"))
+    wlu, wpiv, winfo = torch.linalg.lu_factor_ex(a)
+    assert torch.equal(vpiv.cpu(), wpiv)
+    assert torch.equal(vinfo.cpu(), winfo)
+    assert torch.equal(vlu.cpu(), wlu)
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("case", ["random", "ties", "zero column", "zeros", "no pivoting"])
+@pytest.mark.parametrize("shape", [(1, 1), (5, 2, 2), (300, 8, 8), (7, 16, 16), (5, 3, 16), (3, 33, 33), (3, 64, 64),
+                                   (64, 10), (10, 64), (2, 5, 7), (2, 7, 5), (2, 65, 64), (5, 17, 17)])
+def test_lu_small_pivots(dtype, case, shape):
+    # matrices of at most 16 rows and columns, or of 64 when fewer than 4, in
+    # one dispatch, several to a workgroup (getrf.slang's SMALL, M185;
+    # (2, 65, 64) and (5, 17, 17) take the panels): LAPACK's pivots, info
+    # and factors, as test_lu_panel_pivots
+    a = make_complex(shape, dtype, 6) if dtype.is_complex else make(shape, dtype, 6)
+    n = min(shape[-2:])
+    if case == "ties":
+        a = torch.randint(-2, 3, shape, generator=torch.Generator().manual_seed(7)).to(dtype)
+    elif case == "zero column":
+        a[..., n // 2] = 0
+    elif case == "zeros":
+        a = torch.zeros(shape, dtype=dtype)
+    elif case == "no pivoting":
+        a[..., :n, :n] += n * torch.eye(n, dtype=dtype)
+    pivot = case != "no pivoting"
+    with on_gpu():
+        vlu, vpiv, vinfo = torch.linalg.lu_factor_ex(a.to("vk"), pivot=pivot)
+    lu, piv, info = vlu.cpu(), vpiv.cpu(), vinfo.cpu()
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    if pivot:
+        wlu, wpiv, winfo = torch.linalg.lu_factor_ex(a)
+        if case != "ties":  # (small integer matrices, some singular: a zero pivot or a rounding error)
+            assert torch.equal(info, winfo)
             assert torch.equal(piv, wpiv)
             check(vlu, wlu, **tol(real, 100))
     else:
@@ -127,7 +197,7 @@ def test_cholesky_family_and_triangular(dtype, shape):
 
 
 @pytest.mark.parametrize("dtype", FLOATS)
-@pytest.mark.parametrize("shape", [(6, 4), (4, 6), (3, 5, 5), (90, 70), (70, 130)])
+@pytest.mark.parametrize("shape", [(6, 4), (4, 6), (3, 5, 5), (90, 70), (70, 130), (600, 70)])
 def test_qr_family(dtype, shape):
     a = make(shape, dtype)
     va = a.to("vk")
@@ -150,6 +220,24 @@ def test_qr_family(dtype, shape):
     check(om[1], torch.ormqr(wqr, wtau, wc, transpose=True), **tol(dtype, 10))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("shape", [(64, 64), (600, 70)])
+def test_qr_subnormal_columns(dtype, shape):
+    # Below the diagonal only subnormals (flushed to zero by some GPUs): each
+    # workgroup's part of a column's norm has a subnormal largest entry, which
+    # once made a reflector NaN (M181). R is the upper triangle, Q the identity.
+    torch.manual_seed(0)
+    a = torch.randn(shape, dtype=dtype)
+    a = a.triu() + 1e-41 * torch.randn(shape, dtype=dtype).tril(-1)
+    with on_gpu():
+        q, r = torch.linalg.qr(a.to("vk"))
+    q, r = q.cpu(), r.cpu()
+    assert torch.isfinite(torch.view_as_real(q) if q.is_complex() else q).all()
+    assert torch.isfinite(torch.view_as_real(r) if r.is_complex() else r).all()
+    torch.testing.assert_close(r.abs(), a.triu()[: r.shape[0]].abs(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(q.abs(), torch.eye(*q.shape, dtype=torch.float32), rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("dtype", FLOATS)
 @pytest.mark.parametrize("shape", [(5, 5), (2, 9, 9), (64, 64), (1, 1)])
 def test_eigh(dtype, shape):
@@ -167,6 +255,40 @@ def test_eigh(dtype, shape):
     eye = torch.eye(shape[-1], dtype=dtype).expand_as(a)
     check_close(v.transpose(-2, -1) @ v, eye, dtype)
     check_close(a @ v, v * w.unsqueeze(-2), dtype)
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(300, 3, 3), (7, 2, 2), (65535, 3, 3)])
+def test_eigh_small_batches(dtype, shape):
+    # 3 x 3: Jacobi with the sweeps in the kernel (EIG_SMALL, M183), up to
+    # the most matrices one dispatch takes; 2 x 2: a dispatch per half round
+    if shape[0] > 300 and dtype != torch.float32:
+        pytest.skip("one dtype is enough for the largest batch")
+    gen = make_complex if dtype.is_complex else make
+    a = hermitian(gen(shape, dtype, 3), False)
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    with on_gpu():
+        w, v = torch.linalg.eigh(a.to("vk"))
+    w, v = w.cpu(), v.cpu()
+    check_close(w, torch.linalg.eigvalsh(a), real, 100)
+    eye = torch.eye(shape[-1], dtype=dtype).expand_as(a)
+    check_close(v.mH @ v, eye, real, 100)
+    check_close(a @ v, v * w.unsqueeze(-2).to(dtype), real, 100)
+
+
+def test_eigh_small_route():
+    # (developer switch: Jacobi with a dispatch per half round, M183; the
+    # tests above in a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if os.environ.get("TORCH_VK_EIGH_SMALL"):
+        pytest.skip("TORCH_VK_EIGH_SMALL is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_eigh and not test_eigh_small_route"],
+                         env=dict(os.environ, TORCH_VK_EIGH_SMALL="0"), capture_output=True, text=True, timeout=1200)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
 def hermitian(a, upper):
@@ -304,11 +426,13 @@ def test_svd_empty_batch(shape):
 
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
-@pytest.mark.parametrize("shape,full", [((70, 40), False), ((40, 70), True), ((2, 64, 64), False), ((90, 50), True)])
+@pytest.mark.parametrize("shape,full", [((70, 40), False), ((40, 70), True), ((2, 64, 64), False), ((90, 50), True),
+                                        ((600, 60), False), ((70, 600), True)])
 def test_svd_bidiagonal(dtype, shape, full):
-    # from 32 columns up: bidiagonal reduction, the Golub-Kahan tridiagonal's
-    # divide and conquer, back-transforms; random, rank-deficient and zero
-    # matrices
+    # from 32 columns up: one-sided Jacobi with the sweeps in the kernel up to
+    # 64 columns and 2^15 entries (M182), else bidiagonal reduction, the
+    # Golub-Kahan tridiagonal's divide and conquer, back-transforms; random,
+    # rank-deficient and zero matrices
     m, n = shape[-2:]
     r = min(m, n) // 4
     lead = shape[:-2]
@@ -329,6 +453,24 @@ def test_svd_bidiagonal(dtype, shape, full):
         eye_v = torch.eye(Vh.shape[-2], dtype=dtype).expand(Vh.shape[:-2] + (Vh.shape[-2],) * 2)
         check_close(U.mH @ U, eye_u, real)
         check_close(Vh @ Vh.mH, eye_v, real)
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(70, 64, 64), (300, 10, 6), (5, 3, 1)])
+def test_svd_small_batches(dtype, shape):
+    # (one-sided Jacobi with the sweeps in the kernel, M182: 70 matrices of
+    # 64 x 64 take three dispatches of up to 8 sweeps each)
+    gen = make_complex if dtype.is_complex else make
+    a = gen(shape, dtype, 7)
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    with on_gpu():
+        U, S, Vh = torch.linalg.svd(a.to("vk"), full_matrices=False)
+    U, S, Vh = U.cpu(), S.cpu(), Vh.cpu()
+    check_close(S, torch.linalg.svdvals(a), real, 100)
+    check_close(U @ torch.diag_embed(S).to(dtype) @ Vh, a, real, 100)
+    eye = torch.eye(S.shape[-1], dtype=dtype).expand(S.shape[:-1] + (S.shape[-1],) * 2)
+    check_close(U.mH @ U, eye, real)
+    check_close(Vh @ Vh.mH, eye, real)
 
 
 @pytest.mark.parametrize("dtype", FLOATS)
@@ -356,17 +498,19 @@ def test_matrix_exp(dtype):
     check(got, torch.linalg.matrix_exp(a), **tol(dtype, 100))
 
 
-@pytest.mark.parametrize("switch,sel", [
+@pytest.mark.parametrize("switch,value,sel", [
     # (test_eigh_tridiagonal_large: QL in passes of bounded work, since one
     # dispatch of n ~ 1000 lost the device on the HD 530, #118)
-    ("TORCH_VK_EIGH_QL", "test_eigh_tridiagonal or test_eigh_blocked_scaled"),
-    ("TORCH_VK_SVD_JACOBI", "test_svd_bidiagonal"),
-], ids=["eigh_ql", "svd_jacobi"])
-def test_forced_routes(switch, sel):
+    ("TORCH_VK_EIGH_QL", "1", "test_eigh_tridiagonal or test_eigh_blocked_scaled"),
+    ("TORCH_VK_SVD_JACOBI", "1", "test_svd_bidiagonal"),
+    ("TORCH_VK_SVD_SMALL", "0", "test_svd or test_lstsq"),
+], ids=["eigh_ql", "svd_jacobi", "svd_rounds"])
+def test_forced_routes(switch, value, sel):
     # (the developer switches that force the other route for every size: QL
-    # instead of divide and conquer, Jacobi instead of bidiagonalisation,
-    # through the tests above that otherwise take the defaults; in a fresh
-    # process, as they are read once)
+    # instead of divide and conquer, Jacobi instead of bidiagonalisation, and
+    # Jacobi a dispatch per round, with bidiagonalisation from 32 columns
+    # (M182), through the tests above that otherwise take the defaults; in a
+    # fresh process, as they are read once)
     import os
     import subprocess
     import sys
@@ -375,5 +519,53 @@ def test_forced_routes(switch, sel):
         pytest.skip(f"{switch} is set: the tests above take the route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           f"({sel}) and not test_forced_routes"],
-                         env=dict(os.environ, **{switch: "1"}), capture_output=True, text=True, timeout=1200)
+                         env=dict(os.environ, **{switch: value}), capture_output=True, text=True, timeout=1200)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+@pytest.mark.parametrize("switches", [{"TORCH_VK_QR_GROUPS": "1"},
+                                      {"TORCH_VK_QR_STEP": "0"},
+                                      {"TORCH_VK_QR_STEP": "0", "TORCH_VK_QR_GROUPS": "1"}],
+                         ids=["one_group", "two_dispatches", "two_dispatches_one_group"])
+def test_qr_panel_routes(switches):
+    # (developer switches: the QR panel on one workgroup per matrix, taking
+    # every chunk of 256 rows (M180), and with two dispatches per column, DOT
+    # and UPD, rather than one (M181); the QR tests above in a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if any(k in os.environ for k in ("TORCH_VK_QR_GROUPS", "TORCH_VK_QR_STEP")):
+        pytest.skip("a QR switch is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_qr_family or test_qr_subnormal or test_lstsq"],
+                         env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+@pytest.mark.parametrize("switches", [{"TORCH_VK_LU_PANEL_ROWS": "0"},
+                                      {"TORCH_VK_LU_PANEL_ROWS": "0", "TORCH_VK_LU_GROUPS": "3"},
+                                      {"TORCH_VK_LU_GROUPS": "1"},
+                                      {"TORCH_VK_LU_SMALL": "0", "TORCH_VK_LU_PANEL_ROWS": "0"},
+                                      {"TORCH_VK_LU_SMALL": "0"},
+                                      {"TORCH_VK_LU_TALL": "0"},
+                                      {"TORCH_VK_LU_TALL": "1"}],
+                         ids=["columns", "three_groups", "one_group", "small_by_columns", "small_by_panel", "no_tall",
+                              "tall_everywhere"])
+def test_lu_panel_routes(switches):
+    # (developer switches: a dispatch per column for every panel, and START
+    # and STEP on three workgroups or one, each taking several chunks of 32
+    # rows (M137); small matrices by the panels instead of SMALL (M185),
+    # by PANEL or a dispatch per column; tall panels by START and the STEPs,
+    # or on one workgroup on every GPU that can (M187); the LU tests above in
+    # a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if any(k in os.environ for k in switches):
+        pytest.skip("a switch is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_lu_panel_pivots or test_lu_small_pivots or test_rectangular_lu or test_lu_exact_ties"],
+                         env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]

@@ -394,6 +394,220 @@ def test_16bit_elementwise_one_launch(dtype, name):
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
 
 
+_SELECT16_OPS = {
+    "where": lambda c, x, y: torch.where(c, x, y),
+    "where broadcast": lambda c, x, y: torch.where(c[:, :1], x, y[:1]),
+    "where scalar a": lambda c, x, y: torch.where(c, 2.5, y),
+    "where scalar b": lambda c, x, y: torch.where(c, x, -float("inf")),
+    "masked_fill": lambda c, x, y: x.clone().masked_fill_(c, -float("inf")),
+    "masked_fill rounded": lambda c, x, y: x.clone().masked_fill_(c, 1000.3),
+    "masked_fill broadcast": lambda c, x, y: x.clone().masked_fill_(c[:1], 0.1),
+    "clamp": lambda c, x, y: x.clamp(-1, 2),
+    "clamp_min": lambda c, x, y: x.clamp_min(0.1),
+    "clamp_max": lambda c, x, y: x.clamp_max(-0.0),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_SELECT16_OPS))
+def test_16bit_where_and_clamp_one_launch(dtype, name):
+    # float16/bfloat16 where and masked_fill select the 16-bit values
+    # themselves (where_b2), and clamp with scalar bounds runs the 16-bit
+    # unary kernel: one launch each, not widening copies of every operand
+    # (M123). where and masked_fill keep every bit, NaN payloads included;
+    # clamp gives the CPU's bits, NaN aside.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(123)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40, 0.1, -1.0])
+    x, y = (torch.cat([special, torch.randn(990, generator=g) * 3]).to(dtype).view(10, 100) for _ in range(2))
+    c = torch.rand(10, 100, generator=g) < 0.5
+    f = _SELECT16_OPS[name]
+    xv, yv, cv = x.to("vk"), y.to("vk"), c.to("vk")
+    with on_gpu():
+        f(cv, xv, yv)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(cv, xv, yv)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+    want = f(c, x, y)
+    assert got.dtype == want.dtype == dtype
+    # (masked_fill's clone is a launch of its own, and so is the 0-dim vk
+    # tensor PyTorch's where.ScalarSelf / ScalarOther make of the scalar)
+    assert launches == (2 if name.startswith(("masked_fill", "where scalar")) else 1), name
+    bits, wbits = got.cpu().view(torch.int16), want.view(torch.int16)
+    if name.startswith("clamp"):
+        nan = want.isnan()
+        assert torch.equal(bits[~nan], wbits[~nan]), name
+        assert got.cpu()[nan].isnan().all(), name
+    else:
+        assert torch.equal(bits, wbits), name
+
+
+_COMPARE16_OPS = {
+    "eq": torch.eq, "ne": torch.ne, "lt": torch.lt, "le": torch.le, "gt": torch.gt, "ge": torch.ge,
+    "gt broadcast": lambda x, y: x > y[:1],
+    # (scalars the dtype cannot hold: the CPU rounds them to it first)
+    "ge 0.1": lambda x, y: x >= 0.1,
+    "eq 1e-8": lambda x, y: x == 1e-8,
+    "lt -0.0": lambda x, y: x < -0.0,
+    "eq 70000": lambda x, y: x == 70000.0,
+    "ne 2049": lambda x, y: x != 2049,
+    "le inf": lambda x, y: x <= float("inf"),
+    "eq nan": lambda x, y: x == float("nan"),
+    "gt 0-dim cpu": lambda x, y: x > torch.tensor(0.1),
+    "isnan": lambda x, y: x.isnan(), "isinf": lambda x, y: x.isinf(), "isfinite": lambda x, y: x.isfinite(),
+    "isposinf": lambda x, y: x.isposinf(), "isneginf": lambda x, y: x.isneginf(),
+    "signbit": lambda x, y: x.signbit(), "logical_not": lambda x, y: x.logical_not(),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_COMPARE16_OPS))
+def test_16bit_comparisons_one_launch(dtype, name):
+    # float16/bfloat16 comparisons and predicates read the 16-bit values
+    # (compare_f16/bf16), with a scalar rounded to the dtype as the CPU
+    # rounds it: one launch, not a widening copy of each operand first, and
+    # the CPU's answers (M124).
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(7)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 70000.0, 6e-8, 1e-8,
+                            1e-40, 0.1, -0.1, 2048.0, 2049.0, 2050.0])
+    x = torch.cat([special, torch.randn(985, generator=g) * 3]).to(dtype).view(10, 100)
+    y = torch.cat([special.flip(0), torch.randn(985, generator=g) * 3]).to(dtype).view(10, 100)
+    y[3] = x[3]  # (some equal pairs)
+    f = _COMPARE16_OPS[name]
+    xv, yv = x.to("vk"), y.to("vk")
+    with on_gpu():
+        f(xv, yv)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(xv, yv)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+    want = f(x, y)
+    assert launches == 1, name
+    assert got.dtype == want.dtype == torch.bool
+    assert torch.equal(got.cpu(), want), name
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.int32, torch.bool, torch.complex64], ids=str)
+def test_isinf_isfinite_one_launch(dtype):
+    # isinf and isfinite are one predicate launch for every dtype, not
+    # PyTorch's compositions of abs and comparisons (M124).
+    x = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 1.5, -3.0, 1e38])
+    x = x.to(dtype) if dtype != torch.complex64 else torch.complex(x, x.flip(0))
+    xv = x.to("vk")
+    for f in (torch.isinf, torch.isfinite, torch.isnan):
+        with on_gpu():
+            f(xv)
+            tv.synchronize()
+            before = tv._native.dispatch_count()
+            got = f(xv)
+            tv.synchronize()
+            launches = tv._native.dispatch_count() - before
+        assert launches == 1, f
+        assert torch.equal(got.cpu(), f(x)), f
+
+
+_MASK16_OPS = {
+    "x * bool": lambda x, m, i, u: x * m, "bool * x": lambda x, m, i, u: m * x, "x + bool": lambda x, m, i, u: x + m,
+    "x + bool alpha": lambda x, m, i, u: torch.add(x, m, alpha=0.5), "x * int8": lambda x, m, i, u: x * i,
+    "uint8 / x": lambda x, m, i, u: u / x, "maximum int8": lambda x, m, i, u: torch.maximum(x, i),
+}
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("name", list(_MASK16_OPS))
+def test_16bit_with_bool_or_8bit_operand(dtype, name):
+    # A float16/bfloat16 tensor with a bool or 8-bit integer one (a mask):
+    # the latter cast to the dtype, which is exact, then the 16-bit kernel,
+    # 2 launches where widening both and narrowing back took 4 (M127). The
+    # CPU's bits, NaN aside.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    if "int8" in name and not tv._native.capabilities() & 8:
+        pytest.skip("no 8-bit integer kernels on this device")
+    g = torch.Generator().manual_seed(11)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40, 0.1, -3.0])
+    x = torch.cat([special, torch.randn(990, generator=g) * 3]).to(dtype).view(10, 100)
+    m = torch.rand(10, 100, generator=g) < 0.5
+    i = torch.randint(-128, 128, (10, 100), generator=g, dtype=torch.int8)
+    u = torch.randint(0, 256, (10, 100), generator=g, dtype=torch.uint8)
+    f = _MASK16_OPS[name]
+    args = [t.to("vk") for t in (x, m, i, u)]
+    with on_gpu():
+        f(*args)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = f(*args)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+    want = f(x, m, i, u)
+    assert got.dtype == want.dtype == dtype
+    assert launches == 2, name
+    nan = want.isnan()
+    assert torch.equal(got.cpu().isnan(), nan), name
+    assert torch.equal(got.cpu()[~nan].view(torch.int16), want[~nan].view(torch.int16)), name
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, *_HALF16], ids=str)
+def test_dropout_launches_and_values(dtype):
+    # 16-bit dropout takes float32's launches (its mask product above), and
+    # its values are the CPU's x * mask * scale for the mask it drew (M127).
+    if dtype in _HALF16 and not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(2)
+    x = (torch.randn(64, 256, generator=g) * 3).to(dtype)
+    xv = x.to("vk")
+    counts = {}
+    for d, t in ((torch.float32, x.float().to("vk")), (dtype, xv)):
+        with on_gpu():
+            torch.native_dropout(t, 0.3, True)
+            tv.synchronize()
+            before = tv._native.dispatch_count()
+            out, mask = torch.native_dropout(t, 0.3, True)
+            tv.synchronize()
+            counts[d] = tv._native.dispatch_count() - before
+            back = torch.ops.aten.native_dropout_backward(t, mask, 1 / 0.7)
+    assert counts[dtype] == counts[torch.float32]
+    m = mask.cpu()
+    assert 0.6 < m.float().mean() < 0.8
+    assert torch.equal(out.cpu(), x * m * (1 / 0.7))
+    assert torch.equal(back.cpu(), x * m * (1 / 0.7))
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("kw", [{}, {"nan": 0.1}, {"posinf": 1e10, "neginf": -70000.0}, {"posinf": 65520.0},
+                                {"nan": 1e-8, "neginf": -0.0}], ids=str)
+def test_16bit_nan_to_num_one_launch(dtype, kw):
+    # float16/bfloat16 nan_to_num runs the 16-bit unary kernel: one launch,
+    # the replacements (by default the dtype's extremes) rounded to the
+    # dtype as the CPU rounds them, so the CPU's bits (M126).
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    g = torch.Generator().manual_seed(3)
+    special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40, 0.1])
+    x = torch.cat([special, torch.randn(991, generator=g) * 3]).to(dtype)
+    x[torch.rand(1000, generator=g) < 0.1] = float("nan")
+    x[torch.rand(1000, generator=g) < 0.05] = float("inf")
+    xv = x.to("vk")
+    with on_gpu():
+        torch.nan_to_num(xv, **kw)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = torch.nan_to_num(xv, **kw)
+        tv.synchronize()
+        launches = tv._native.dispatch_count() - before
+        inplace = xv.clone().nan_to_num_(**kw)
+    want = torch.nan_to_num(x, **kw)
+    assert launches == 1
+    assert torch.equal(got.cpu().view(torch.int16), want.view(torch.int16))
+    assert torch.equal(inplace.cpu().view(torch.int16), want.view(torch.int16))
+
+
 _MIXED_OPS = {
     "add": lambda a, b: a + b,
     "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),
@@ -468,3 +682,35 @@ def test_activation_backward_kernels(dtype, op):
         assert torch.equal(got.cpu().view(torch.int16 if dtype != torch.float32 else torch.int32),
                            want.view(torch.int16 if dtype != torch.float32 else torch.int32))
         assert launches == 1
+
+
+@pytest.mark.parametrize("layout", ["channels_last", "channels_last_3d", "permuted", "mixed", "broadcast"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
+def test_dims_in_memory_order(layout, dtype):
+    # The launchers take dims in the output's memory order (M114): operands
+    # laid out as the output merge into one dim whatever PyTorch's dim order
+    # (channels last: one launch over one dim, not three strided ones), and
+    # mixed layouts and broadcasts keep each operand's own strides. Values
+    # as on the CPU, and the output's layout too where the operands agree.
+    shape = (3, 8, 5, 7, 2) if layout == "channels_last_3d" else (3, 8, 5, 7)
+    x, y = make(shape, torch.float32, 1).to(dtype), make(shape, torch.float32, 2).to(dtype)
+    def lay(t, which):
+        if layout == "channels_last" or (layout == "mixed" and which == 0):
+            return t.to(memory_format=torch.channels_last)
+        if layout == "channels_last_3d":
+            return t.to(memory_format=torch.channels_last_3d)
+        if layout == "permuted":
+            return t.permute(2, 0, 3, 1).contiguous().permute(1, 3, 0, 2)
+        if layout == "broadcast" and which == 1:
+            return t[:, :, :1, :]
+        return t
+    xc, yc = lay(x, 0), lay(y, 1)
+    xv, yv = lay(x.to("vk"), 0), lay(y.to("vk"), 1)
+    with on_gpu():
+        for f in (torch.add, torch.mul, lambda a, b: torch.ops.aten.threshold_backward(a, b, 0.0),
+                  lambda a, b: torch.relu(a), lambda a, b: a.clone().add_(b)):
+            want, got = f(xc, yc), f(xv, yv)
+            # (mixed: the output's layout is the allocators' choice, not the
+            # launchers'; vk's differs from the CPU's there)
+            assert layout == "mixed" or got.stride() == want.stride(), (got.stride(), want.stride())
+            torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)

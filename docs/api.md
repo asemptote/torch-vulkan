@@ -168,6 +168,25 @@ Design and limitations: docs/log/M80.
 - Per-tensor affine quantised tensors (`quantize_per_tensor`, `dequantize`,
   `int_repr` and views) are supported; per-channel quantisation is not.
 
+## Correctly rounded functions
+
+These return the correctly rounded result (to nearest, ties to even) for
+every input, so they agree with any correctly rounded CPU library and are
+within half an ulp of the exact value; the other transcendental functions
+are about 1 ulp, like the CPU's own:
+
+- float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
+  `cosh`, `tanh`, and division, `sqrt` and `rsqrt`. (float16 and bfloat16
+  evaluate these in float32 and round that result once more.)
+- float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, and
+  division.
+
+Functions built from these are the CPU's formulas over vk's own ops, so
+they give the same bits as composing the ops by hand: `silu`, `softplus`,
+`elu`, `mish`, `gelu(approximate="tanh")`, the LSTM and GRU cells and
+float32 `sigmoid` use the correctly rounded `exp`, `log1p`, `expm1` and
+`tanh` (docs/log/M69, M147).
+
 ## The CPU fallback
 
 Every op exercised by PyTorch's own test suites runs on the GPU. An op that
@@ -313,14 +332,28 @@ in [kernel-routes.md](kernel-routes.md).
 |---|---|---|
 | `TORCH_VK_GEMM=tiled`, `float4` or `subgroup` | kernel | The matrix-multiply kernel: `float4` is the default on Arm GPUs, `subgroup` on other GPUs with subgroup size control, `tiled` elsewhere. `float4` shares operands across subgroups where the GPU runs 16-lane subgroups (Mali's Valhall GPUs; `TORCH_VK_DISABLE=subgroups` turns that off), and there also runs float16 and bfloat16 products, computed in float32. By default float16 and bfloat16 products use cooperative matrices (tensor cores) where available; setting this variable runs them in float32 instead. |
 | `TORCH_VK_CONV=im2col` or `direct` | kernel | Stride-1 convolutions: `im2col` runs them as im2col columns and a matrix product, `direct` with the direct convolution kernel (`conv4s.slang`) wherever the GPU can run it (16-lane subgroups: Intel, Mali). By default, direct wherever it runs except on Mali, where only float16 arithmetic and float16 and bfloat16 with 5 or more inner taps take it; im2col elsewhere and where the direct kernel does not apply. `im2col` also turns off the implicit 16-bit convolutions on cooperative matrices (`convcm.slang`, `convcmw.slang`). |
+| `TORCH_VK_CONV4S_TILE=r8n1`, `r4n2` or `r4n1` | kernel | The direct convolution's tile: 8 rows × 4 columns per lane, 4 × 8, or 4 × 4 (float16 and bfloat16 storage only). The bits don't depend on the tile. By default `r4n2` on Mali, `r4n1` for float16 and bfloat16 storage on Intel, otherwise `r8n1` (8 × 8 for float16 arithmetic, which ignores this). For comparisons (docs/log/M193). |
 | `TORCH_VK_DWCONV=0` | kernel | Depthwise convolutions (one input channel per group) without the depthwise kernel (`dwconv.slang`): as grouped products of im2col columns. |
 | `TORCH_VK_SDPA=math` or `flash` | kernel | `scaled_dot_product_attention`: `math` prefers the math path (the full attention matrix, as before 0.3), `flash` the fused kernel (`attention.slang`) wherever it applies, when `torch.nn.attention.sdpa_kernel` leaves both enabled. By default the fused kernel wherever it applies: float32, float16 and bfloat16, head dims up to 256, no mask gradient (see [kernel-routes.md](kernel-routes.md#attention)). `sdpa_kernel([SDPBackend.MATH])` or `([SDPBackend.OVERRIDEABLE])` chooses per call. |
 | `TORCH_VK_GEMV=vector` or `scalar` | kernel | Matrix products with one to eight vectors (decoding steps: `x @ W.t()` for a few rows of `x`, `W @ v`, `addmv`, `_weight_int8pack_mm` with up to 8 rows): `vector` reads the weights in 16-byte loads and keeps float32 sums (`gemv4.slang`), `scalar` uses `gemv.slang` and the GEMM kernels for float weights and `qmm8.slang` for int8 ones. By default `vector`, except for float32 weights on NVIDIA and AMD GPUs. `_weight_int4pack_mm` always reads its 4-bit weights in 16-byte loads. |
 | `TORCH_VK_EIGH_QL=1` | kernel | `eigh`: tridiagonal QL instead of divide and conquer for every size from 4 (Jacobi below). |
+| `TORCH_VK_EIGH_SMALL=0` | kernel | `eigh`: Jacobi for 3 x 3 matrices, and as the fallback should QL not converge, with a dispatch per half round and a check by the host after every sweep, instead of the sweeps in one kernel (`factor.slang`'s EIG_SMALL). |
 | `TORCH_VK_SVD_JACOBI=1` | kernel | `svd`: one-sided Jacobi instead of bidiagonalisation for every size. |
-| `TORCH_VK_TRSV_COLS=n` | kernel | Triangular solves of matrices larger than 64 x 64 with at most `n` right-hand sides use one dispatch per diagonal block (`trsv.slang`), others block inverses and products (default 64; `0`: always the latter). |
+| `TORCH_VK_SVD_SMALL=0` | kernel | `svd`: one-sided Jacobi with a dispatch per round of rotations and a check by the host after every sweep, and bidiagonalisation from 32 columns, instead of the sweeps in one kernel (`factor.slang`'s SVD_SMALL) for matrices of 3 to 64 columns and at most 2^15 entries. |
+| `TORCH_VK_LU_PANEL_ROWS=n` | kernel | LU panels of at most `n` rows (up to 256; default 128, 256 with 4 or more matrices) run on one workgroup per matrix (`getrf.slang`'s PANEL), taller ones with a dispatch per column (`0`: always the latter). |
+| `TORCH_VK_LU_GROUPS=n` | kernel | LU panels' column-per-dispatch STEPs on at most `n` workgroups per matrix, each taking as many 32-row chunks as that needs (default: the GPU's compute units, at least 16, for fewer than 4 matrices and no limit for more; 8 shared by the batch where the count is unknown). |
+| `TORCH_VK_LU_SMALL=0` | kernel | LU factorisations of matrices of at most 16 rows and columns, and of at most 64 when there are fewer than 4 or on AMD GPUs, take the panels (`getrf.slang`'s PANEL or STEP) instead of one dispatch with several matrices to a workgroup (`getrf.slang`'s SMALL). |
+| `TORCH_VK_LU_TALL=0` / `=1` | kernel | LU panels taller than PANEL's, of at most 1024 rows, run on one workgroup per matrix a strip of columns at a time (`getrf_tall.slang`; default on AMD GPUs with subgroup size control): `0` takes `getrf.slang`'s START and a STEP per column instead, `1` the former on any GPU that can run it. |
+| `TORCH_VK_QR_GROUPS=n` | kernel | QR panels on at most `n` workgroups per matrix, each taking as many 256-row chunks as that needs (default: as `TORCH_VK_LU_GROUPS`). |
+| `TORCH_VK_QR_STEP=0` | kernel | QR panels with two dispatches per column (`geqrf.slang`'s DOT and UPD) instead of one (START, then a STEP per column). |
+| `TORCH_VK_SPMM=0` | kernel | Sparse @ dense products in float32 and float64 by gathered rows and sums, as other dtypes, instead of `spmm.slang`'s thread per output element. |
+| `TORCH_VK_TRSV_COLS=n` | kernel | Triangular solves of matrices larger than 64 x 64 with at most `n` right-hand sides use one dispatch per diagonal block (`trsv.slang`), others block inverses and products (default 128 on AMD, 64 elsewhere; `0`: always the latter). |
+| `TORCH_VK_TRSM_FUSED=0` | kernel | Triangular solves by block inverses and products form each block's inverse in its own launch and copy each block's solution back, as before M188 (by default every inverse is formed in one launch and the solutions are copied once; the results are the same). |
+| `TORCH_VK_TRI_INV_SHARED=0` | kernel | Inverses of single triangular blocks (in triangular solves of one block, `inv`, blocked LU and Cholesky) by `factor.slang`'s TRI_INV, through global memory, instead of `trinv.slang` with the columns in shared memory (the same results, bit for bit). |
+| `TORCH_VK_SELECT_MIN=n` | kernel | `topk` (of at most a quarter of the row), `kthvalue`, `median` and `nanmedian` along rows at least `n` long (and 2^14 entries in all) by radix select (`select.slang`), shorter rows by sorting them (default 4096; `1`: every length). |
 | `TORCH_VK_RADIX_MIN=n` | kernel | Sorts of rows at least `n` long use the radix sort, shorter ones the bitonic sort (default 65536). |
 | `TORCH_VK_RADIX_TILE=2048` or `4096` | kernel | The radix sort's tile (default 4096 on AMD GPUs, 2048 elsewhere; 4096 needs 32 KiB of shared memory). |
+| `TORCH_VK_CUMBEST=0` | kernel | `cummax` and `cummin` take one thread per row (`rowscan.slang`) instead of a segmented scan over tiles (`cumbest.slang`). |
 | `TORCH_VK_SUBGROUP=8`, `16` or `32` | tuning | Subgroup size for the `subgroup` kernels (default 16 for float32, 8 for float64), within the device's range. It applies to the cooperative-matrix kernel too, which needs 32: any other size the device runs turns cooperative matrices off. |
 | `TORCH_VK_COMPUTE_UNITS=n` | tuning | The GPU's SM or compute-unit count, which matrix products choose their tile shape and k split by (default: the driver's count where it reports one, or a table's for Intel's discrete GPUs; `0`, unknown, elsewhere: then products are never split). |
 | `TORCH_VK_SPLIT_K=n` | tuning | Split the k of every matrix product on the `subgroup` or cooperative-matrix kernels into `n` pieces where it can (`1`: never), instead of choosing by the GPU's size; the other kernels never split. The pieces' sums are added in a fixed order, so results are the same from run to run either way. |

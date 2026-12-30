@@ -13,8 +13,8 @@
 #if defined(T_f16) || defined(T_f16a) || defined(T_f16b)
 #include "_half.slang"
 typedef half S16;
-float load16(S16 x) { return f32_from_f16_bits(uint(bit_cast<uint16_t>(x))); }
-S16 store16(float f) { return to_half(f); }
+float load16(S16 x) { return widen_f16(x); }  // (the GPU's conversion where it keeps denormals, M173)
+S16 store16(float f) { return narrow_f16(f); }  // (the GPU's conversion where it rounds to nearest even, M174)
 #elif defined(T_bf16) || defined(T_bf16a) || defined(T_bf16b)
 typedef uint16_t S16;
 float load16(S16 x) { return bit_cast<float>(uint(x) << 16); }

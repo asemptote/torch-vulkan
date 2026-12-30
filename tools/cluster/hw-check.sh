@@ -293,7 +293,8 @@ for k in "${KINDS[@]}"; do
 done
 
 echo "logs: $LOGS"
-# The copies (sync.sh: the files git tracks or would track) and the builds,
+# The copies (sync.sh: the files git tracks or would track; files an earlier
+# sync copied that this one does not are removed) and the builds,
 # side by side; a failed build fails that machine's row.
 pids=()
 if want intel; then

@@ -333,6 +333,9 @@ bool use_gemv4(at::ScalarType t, int64_t ncol = 1);
 // device's cooperative matrices (shaders/gemmcm.slang), accumulating in
 // float32. linalg.cpp.
 bool coop_matmul16(at::ScalarType t);
+// Lanes of shaders/gemmsg.slang's float32 products, 0 where gemm() does not
+// use it (subgroup_lanes). linalg.cpp.
+uint32_t gemmsg_lanes();
 // gemmcm.slang's tile (its axis TILE label: l, m or s; BM and BN) for an
 // m x n product over k, as gemm() would choose it; where gemm() would split
 // k, the small tile if its tiles fill the GPU, else null (for kernels with
@@ -347,6 +350,9 @@ void split_k_finish(const at::Tensor& ws, int64_t splits, const at::Tensor& c, c
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k], b [B, k, n], summed in
 // float32 and rounded once; false where it does not run. linalg.cpp.
 bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c);
+// The same on gemmsg.slang's 16-bit instances, with the bits of the float32
+// route at::bmm(a, b).sum(0) on widened copies (linalg.cpp, M192).
+bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c);
 // Runs it; false if it cannot (the caller then takes another path).
 bool gemv4(const Gemv4& g);
 
@@ -366,6 +372,9 @@ void copy_reversed(const at::Tensor& dst, const at::Tensor& src, const std::vect
 // value's bytes).
 void launch_strided_bits(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
                          const at::Tensor* b, c10::ArrayRef<uint64_t> bits);
+// The same for launch_strided4.
+void launch_strided4_bits(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
+                          const at::Tensor* b, const at::Tensor* c, c10::ArrayRef<uint64_t> bits);
 
 // Runs binary op `code` (shaders/binary.slang) with PyTorch's type promotion;
 // false if it cannot run on the GPU. ops.cpp.
