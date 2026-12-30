@@ -16,6 +16,8 @@ from _util import on_gpu
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools", "dev"))
 cr64_check = pytest.importorskip("cr64_check")  # (needs mpmath)
 
+pytestmark = pytest.mark.float64  # skipped on GPUs without float64 arithmetic
+
 
 def f64(bits):
     return struct.unpack("<d", struct.pack("<Q", bits))[0]
