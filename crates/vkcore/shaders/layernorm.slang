@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double f16=float bf16=float
+// axis T: f32=float f64=double f16=float bf16=float f16w=float bf16w=float
 //
 // Layer norm over the last n elements of a contiguous tensor seen as [m, n]:
 // one workgroup per row. OP:
@@ -14,7 +14,17 @@
 //
 // f16 and bf16: x, g and out are 16-bit tensors, read as float32 and out
 // rounded once (_store16.slang); w, b, mean, rstd and the arithmetic are
-// the float32 kernel's (#134).
+// the float32 kernel's (#134). f16w and bf16w also read w and b as 16-bit
+// tensors of x's type (M129), where the host would otherwise copy them to
+// float32 on every call; the values, and so the results, are the same.
+
+#if defined(T_f16w)
+#define T_f16 1
+#define W16 1
+#elif defined(T_bf16w)
+#define T_bf16 1
+#define W16 1
+#endif
 
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
@@ -28,6 +38,14 @@ typedef T X;
 #define STORE(v) (v)
 #endif
 
+#if defined(W16)
+typedef S16 WT;  // w, b
+#define WLOAD(v) load16(v)
+#else
+typedef T WT;
+#define WLOAD(v) (v)
+#endif
+
 #include "_fmath.slang"
 #include "_slot.slang"
 #include "opcodes.slang"
@@ -36,8 +54,8 @@ struct Params
 {
     X* x;            // 0
     X* g;            // 8   grad_output (backward)
-    T* w;            // 16
-    T* b;            // 24
+    WT* w;           // 16
+    WT* b;           // 24
     X* out;          // 32  y (forward) or gx (backward)
     T* mean;         // 40  [m]: written (forward) or read (backward)
     T* rstd;         // 48
@@ -81,7 +99,7 @@ T reduce_sum(T v, uint tid)
     return r;
 }
 
-T weight(uint j) { return HAS_W != 0 ? p.w[j] : T(1); }
+T weight(uint j) { return HAS_W != 0 ? WLOAD(p.w[j]) : T(1); }
 
 [shader("compute")]
 [numthreads(G, 1, 1)]
@@ -138,7 +156,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             for (uint j = tid; j < p.n; j += G)
             {
                 T y = (LOAD(p.x[base + j]) - mean) * rstd * weight(j);
-                p.out[base + j] = STORE(HAS_B != 0 ? y + p.b[j] : y);
+                p.out[base + j] = STORE(HAS_B != 0 ? y + WLOAD(p.b[j]) : y);
             }
         }
         else

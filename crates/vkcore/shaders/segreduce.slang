@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float
 //
 // Accumulation into repeated destinations (index_add, scatter_add,
 // scatter_reduce, index_put_ with accumulate, bincount, ...) without atomics:
@@ -15,6 +15,21 @@
 // (dst[off + col]); a thread per (sorted position, col). scale_by_count (SUM)
 // multiplies each value by 1 / (its run's length) before adding it, as
 // embedding_dense_backward's scale_grad_by_freq does.
+// f16 and bf16: dst and vals are 16-bit tensors, read as float32
+// (_store16.slang); each run folds in float32 and is rounded once, the bits
+// of the float32 kernel on widened copies (M170).
+
+#if defined(T_f16) || defined(T_bf16)
+#define T_f32 1
+#include "_store16.slang"
+typedef S16 ST;
+#define LD(x) load16(x)
+#define STO(x) store16(x)
+#else
+typedef T ST;
+#define LD(x) (x)
+#define STO(x) (x)
+#endif
 
 #include "_int64.slang"  // (the i64 variant's T: _int64.slang)
 #include "opcodes.slang"
@@ -22,9 +37,9 @@
 
 struct Params
 {
-    T* dst;        // destination, offsets relative to this
+    ST* dst;       // destination, offsets relative to this
     i64w* offs;    // per source element (int64 as words: _wide.slang)
-    T* vals;       // per source element
+    ST* vals;      // per source element
     uint* order;   // source elements sorted by offset
     uint n;        // source elements (rows)
     uint stride;
@@ -86,11 +101,11 @@ void main(uint3 id: SV_DispatchThreadID)
         }
 #endif
         bool have = INCLUDE_SELF != 0;
-        T acc = have ? p.dst[off + col] : T(0);
+        T acc = have ? LD(p.dst[off + col]) : T(0);
         uint count = have ? 1u : 0u;
         for (uint j = s; j < p.n && all(p.offs[p.order[min(j, last)]] == offw); j++)
         {
-            T v = p.vals[p.order[min(j, last)] * width + col];
+            T v = LD(p.vals[p.order[min(j, last)] * width + col]);
             if (p.scale_by_count != 0)
                 v = v * scale;
             acc = have ? combine(acc, v) : v;
@@ -107,6 +122,6 @@ void main(uint3 id: SV_DispatchThreadID)
             acc = (acc - q * c != T(0) && acc < T(0)) ? q - T(1) : q;  // (not %: see binary.slang's irem)
 #endif
         }
-        p.dst[off + col] = acc;
+        p.dst[off + col] = STO(acc);
     }
 }

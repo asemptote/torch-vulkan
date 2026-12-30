@@ -136,6 +136,19 @@ T binary_op(int op, T a, T b)
         T norm = T(beta()), delta = T(alpha());
         return b <= -delta ? -norm * a * delta : (b >= delta ? norm * a * delta : norm * b * a);
     }
+    // Element-wise losses, the CPU's formulas (M119); a: input, b: target.
+    case BINARY_SMOOTH_L1: {  // alpha: beta
+        T z = abs(a - b), beta = T(alpha());
+        return z < beta ? T(0.5) * z * z / beta : z - T(0.5) * beta;
+    }
+    case BINARY_HUBER: {  // alpha: delta
+        T z = abs(a - b), delta = T(alpha());
+        return z < delta ? T(0.5) * z * z : delta * (z - T(0.5) * delta);
+    }
+    case BINARY_MSE: { T z = a - b; return z * z; }
+    case BINARY_MSE_BACKWARD: return T(beta()) * b * a;  // b: input - target; beta: norm (2 / n or 2), the CPU's order
+    case BINARY_BCE_WITH_LOGITS:  // (1 - target) input - log_sigmoid(input), log_sigmoid as UNARY_LOG_SIGMOID
+        return (T(1) - b) * a - (-m_softplus(-a));
     case BINARY_LEAKY_RELU_BACKWARD: return b > T(0) ? a : a * T(alpha());
     case BINARY_THRESHOLD_BACKWARD: return b <= T(alpha()) ? T(0) : a;  // (relu's backward: threshold 0)
     case BINARY_LOGIT_BACKWARD: {  // alpha: eps (< 0: none), beta: 1 - eps

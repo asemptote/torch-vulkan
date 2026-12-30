@@ -26,6 +26,11 @@
 //   NORMGRAD_STATS_MERGE: NORMGRAD_MOMENTS and NORMGRAD_STATS in P (parts)
 //                      parts of the batch per slice, then the parts
 //                      combined, where there are few long slices (M88)
+//   NORMGRAD_MOMENTS_COLS, NORMGRAD_STATS_COLS: the _PART launches for
+//                      L = 1 (batch norm channels last: [N H W, C, 1]),
+//                      a workgroup per 64 slices and part of the rows, so
+//                      that neighbouring threads read neighbouring
+//                      channels; the same _MERGE after them (M113)
 // The per-slice coefficients a, b, c come from the host.
 //
 // f16 and bf16: x, g and out are 16-bit tensors, read as float32 and out
@@ -222,6 +227,75 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             {
                 p.a[w] = mean;
                 p.b[w] = q;
+            }
+        }
+        return;
+    }
+    if (OP == NORMGRAD_MOMENTS_COLS || OP == NORMGRAD_STATS_COLS)
+    {
+        // Workgroup w = block P + part: slices block 64 + (tid % 64), rows
+        // [part kc, min(K, (part + 1) kc)), each thread every 4th row from
+        // tid / 64; the 4 threads of a slice combined in shared memory. Into
+        // a[o P + part] and b[o P + part] as NORMGRAD_MOMENTS_PART, or
+        // sum_g and sum_gx as NORMGRAD_STATS_PART.
+        uint P = p.parts, kc = (p.outer + P - 1) / P, blocks = (O + 63) / 64;
+        for (uint w = gid.x; w < blocks * P; w += p.ngroups)
+        {
+            uint blk = w / P, part = w - blk * P;
+            uint k0 = part * kc, k1 = min(p.outer, k0 + kc), cnt = k1 > k0 ? k1 - k0 : 0u;
+            uint o = blk * 64 + (tid & 63u), r = tid >> 6;
+            bool ok = o < O;
+            if (OP == NORMGRAD_MOMENTS_COLS)
+            {
+                T s = T(0);
+                if (ok)
+                    for (uint k = k0 + r; k < k1; k += 4)
+                        s += LOAD(p.x[k * O + o]);
+                shared_[tid] = s;
+                GroupMemoryBarrierWithGroupSync();
+                if (tid < 64)
+                    shared_[tid] = (((shared_[tid] + shared_[tid + 64]) + shared_[tid + 128]) + shared_[tid + 192]) /
+                                   T(max(cnt, 1u));
+                GroupMemoryBarrierWithGroupSync();
+                T mean = shared_[tid & 63u];
+                GroupMemoryBarrierWithGroupSync();
+                T q = T(0);
+                if (ok)
+                    for (uint k = k0 + r; k < k1; k += 4)
+                    {
+                        T d = LOAD(p.x[k * O + o]) - mean;
+                        q += d * d;
+                    }
+                shared_[tid] = q;
+                GroupMemoryBarrierWithGroupSync();
+                if (tid < 64 && ok)
+                {
+                    p.a[o * P + part] = mean;
+                    p.b[o * P + part] = ((shared_[tid] + shared_[tid + 64]) + shared_[tid + 128]) + shared_[tid + 192];
+                }
+                GroupMemoryBarrierWithGroupSync();
+            }
+            else
+            {
+                T ctr = HAS_CENTER != 0 && ok ? p.center[o] : T(0);
+                T sg = T(0), sgx = T(0);
+                if (ok)
+                    for (uint k = k0 + r; k < k1; k += 4)
+                    {
+                        T gv = LOAD(p.g[k * O + o]);
+                        sg += gv;
+                        sgx += gv * (LOAD(p.x[k * O + o]) - ctr);
+                    }
+                shared_[tid] = sg;
+                GroupMemoryBarrierWithGroupSync();
+                if (tid < 64 && ok)
+                    p.sum_g[o * P + part] = ((shared_[tid] + shared_[tid + 64]) + shared_[tid + 128]) + shared_[tid + 192];
+                GroupMemoryBarrierWithGroupSync();
+                shared_[tid] = sgx;
+                GroupMemoryBarrierWithGroupSync();
+                if (tid < 64 && ok)
+                    p.sum_gx[o * P + part] = ((shared_[tid] + shared_[tid + 64]) + shared_[tid + 128]) + shared_[tid + 192];
+                GroupMemoryBarrierWithGroupSync();
             }
         }
         return;
