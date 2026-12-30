@@ -162,12 +162,13 @@ typedef half4 W4;
 W4 ldw(S4* q) { return bit_cast<half4>(loadAligned<8>(q)); }
 V4 widen(W4 v) { return float4(v); }
 #elif defined(T_bf16)
-// (bfloat16: widened as loaded, M193: kept as 16-bit values, the HD 530's
-// compiler moved and masked each one per tap and spilled 14 of the
-// accumulators in the inner loop; packed in 32-bit words it did the same)
-typedef V4 W4;
-W4 ldw(S4* q) { return ld4(q); }
-V4 widen(W4 v) { return v; }
+typedef vector<uint16_t, 4> W4;
+W4 ldw(S4* q)
+{
+    uint2 v = loadAligned<8>(q);
+    return W4(uint16_t(v.x & 0xffffu), uint16_t(v.x >> 16), uint16_t(v.y & 0xffffu), uint16_t(v.y >> 16));
+}
+V4 widen(W4 v) { return asfloat(uint4(v) << 16); }
 #else
 typedef V4 W4;
 W4 ldw(S4* q) { return ld4(q); }
