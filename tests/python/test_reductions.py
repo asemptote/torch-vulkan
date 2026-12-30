@@ -278,8 +278,9 @@ def test_16bit_reductions_write_their_16bit_result(dtype, shape, dim):
     # A 16-bit reduction's 16-bit result is written by the reduction itself
     # (reduce.slang's OUT16), not as float32 then narrowed: one launch for
     # sum, mean, amax and vector norms, two for var and std (the mean first);
-    # a reduction in several passes narrows its last (M117). Values as the
-    # CPU's float32 reduction rounded once.
+    # a reduction in several passes writes its last as 16-bit too, reading
+    # the float32 partials (M117, M172). Values as the CPU's float32
+    # reduction rounded once.
     if not tv._native.capabilities() & _HALF16[dtype]:
         pytest.skip("no 16-bit storage")
     x = make(shape, torch.float32, 5).to(dtype)
@@ -295,8 +296,34 @@ def test_16bit_reductions_write_their_16bit_result(dtype, shape, dim):
         assert got.dtype == dtype
         want = fn(xf).to(dtype)
         torch.testing.assert_close(got.cpu(), want, rtol=8e-3 if dtype == torch.bfloat16 else 1e-3, atol=1e-3)
-        limit = base if passes == 1 else base * 2 + 1
+        limit = base * passes
         assert n <= limit, (name, n)
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_multipass_reductions_bits(dtype):
+    # The last pass of a 16-bit reduction in several passes runs the 16-bit
+    # kernel on the float32 partials and rounds once (M172): the bits of the
+    # float32 reduction of the widened tensor, rounded, without its narrowing
+    # copy. Column sums (a Linear's bias gradient), long rows, and a mean.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage")
+    g = torch.Generator().manual_seed(7)
+    for shape, fn in [((4096, 256), lambda t: t.sum(0)), ((3000, 300), lambda t: t.sum(0)),
+                      ((2, 70000), lambda t: t.sum(1)), ((2, 70000), lambda t: t.mean(1)),
+                      ((8192, 64), lambda t: t.amax(0)), ((2, 70000), lambda t: torch.linalg.vector_norm(t, dim=1))]:
+        x = (torch.randn(shape, generator=g) * 4).to(dtype).to("vk")
+        fn(x)
+        before = tv._native.dispatch_count()
+        got = fn(x)
+        n16 = tv._native.dispatch_count() - before
+        xf = x.float()
+        before = tv._native.dispatch_count()
+        want = fn(xf)
+        n32 = tv._native.dispatch_count() - before
+        assert got.dtype == dtype
+        assert torch.equal(got.cpu().view(torch.int16), want.to(dtype).cpu().view(torch.int16)), shape
+        assert n16 <= n32, (shape, n16, n32)
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])

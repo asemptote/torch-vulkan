@@ -113,7 +113,7 @@ as a reference for tests; it is not a route.
 
 | Op | Routes | Selected when | Force with | Tuned on |
 |---|---|---|---|---|
-| `eigh`, `eigvalsh` | Jacobi (`factor`); tridiagonal reduction (`latrd`) then implicit QL (`tridiag`) or divide and conquer (`stedc`, leaves of at most 32 by QL) | n < 4: Jacobi; 4 <= n < 64: reduction and QL; n >= 64: reduction and divide and conquer. Jacobi again if QL does not converge | `TORCH_VK_EIGH_QL=1`: QL from n = 4 up | n < 4 on the UHD 620 (M19); 64 and 32 not stated (M26 measured the H100 NVL, L40S and UHD 620 at larger sizes) |
+| `eigh`, `eigvalsh` | Jacobi, its sweeps in one kernel (`factor` EIG_SMALL) or a dispatch per half round (`factor` EIG_COLS, EIG_ROWS); tridiagonal reduction (`latrd`) then implicit QL (`tridiag`) or divide and conquer (`stedc`, leaves of at most 32 by QL) | n < 4: Jacobi (in one kernel for n = 3); 4 <= n < 64: reduction and QL; n >= 64: reduction and divide and conquer. Jacobi again if QL does not converge (in one kernel up to n = 32) | `TORCH_VK_EIGH_QL=1`: QL from n = 4 up; `TORCH_VK_EIGH_SMALL=0`: Jacobi by half rounds | n < 4 on the UHD 620 (M19); EIG_SMALL on the HD 530 and AMD iGPU (M183); 64 and 32 not stated (M26 measured the H100 NVL, L40S and UHD 620 at larger sizes) |
 | `svd` | one-sided Jacobi, its sweeps in one kernel (`factor` SVD_SMALL) or a dispatch per round (`factor` SVD_ROUND); bidiagonalisation, divide and conquer on the Golub-Kahan tridiagonal, then orthonormalisation (Newton-Schulz, or Householder QR when far from orthonormal) | the smaller dim 3 to 64 and at most 2^15 entries: Jacobi in one kernel; else the smaller dim < 32: Jacobi by rounds; else bidiagonalisation, Jacobi if it fails | `TORCH_VK_SVD_JACOBI=1`, `TORCH_VK_SVD_SMALL=0` | HD 530 and AMD iGPU (M182); 32 not stated (M28 measured the H100 NVL and L40S at n = 1024 and 4096) |
 | Triangular solves (`solve_triangular`, `lu_solve`, `solve`, `cholesky_solve`, ...) | one dispatch per 64 x 64 diagonal block (`trsv`); block inverses (`factor`) and products | n > 64 and at most 64 right-hand sides: `trsv`; else inverses and products | `TORCH_VK_TRSV_COLS=n` (`0`: inverses and products always) | L40S, HD 530 (M131) |
 | `lu_solve` (and `solve`, `inv`, ...) of at most 64 rows | interchanges and both substitutions in one dispatch (`factor` LU_SOLVE); the interchanges (`factor` LASWP), then block inverses and products per triangle | at most two workgroups of columns (256 / the rows' next power of two each; 8 right-hand sides for 64 rows): LU_SOLVE | `TORCH_VK_LU_SOLVE_SMALL=0` | HD 530 and AMD iGPU (M184) |
@@ -184,7 +184,7 @@ cover each route by shape.
 `TORCH_VK_GEMM_TILE`, `TORCH_VK_GEMM_GROUP`, `TORCH_VK_COMPUTE_UNITS`,
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
-`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`,
+`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
 `TORCH_VK_SVD_JACOBI`, `TORCH_VK_SVD_SMALL`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`, `TORCH_VK_LU_SOLVE_SMALL`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
 (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`). A forced route still
