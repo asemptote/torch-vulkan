@@ -98,12 +98,13 @@ def test_solve_triangular(upper, unit):
 
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
-@pytest.mark.parametrize("shape", [(1, 65, 1), (2, 130, 3), (1, 200, 8), (3, 129, 9), (1, 300, 64), (2, 100, 70)])
+@pytest.mark.parametrize("shape", [(1, 65, 1), (2, 130, 3), (1, 200, 8), (3, 129, 9), (1, 300, 64), (2, 100, 70),
+                                   (1, 300, 100), (2, 260, 130), (3, 200, 1)])
 def test_solve_triangular_shapes_and_layouts(dtype, shape):
-    # Right-hand sides up to 64 columns with matrices of more than one 64 x 64
-    # block take shaders/trsv.slang; others block inverses and products
-    # (M131). Row- and column-major matrices (lu_factor's are column-major),
-    # both sides, both triangles, unit diagonals.
+    # Right-hand sides up to 64 columns (128 on AMD) with matrices of more
+    # than one 64 x 64 block take shaders/trsv.slang; others block inverses
+    # and products (M131, M188). Row- and column-major matrices (lu_factor's
+    # are column-major), both sides, both triangles, unit diagonals.
     B, n, k = shape
     tol = dict(rtol=1e-9, atol=1e-9) if dtype in (torch.float64, torch.complex128) else dict(rtol=2e-4, atol=2e-4)
     mk = make_complex if dtype.is_complex else make
@@ -123,10 +124,14 @@ def test_solve_triangular_shapes_and_layouts(dtype, shape):
         check(x, torch.linalg.lu_solve(lu, piv, rhs, adjoint=adjoint), rtol=tol["rtol"] * 100, atol=tol["atol"] * 100)
 
 
-@pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}, {"TORCH_VK_TRI_INV_SHARED": "0"}], ids=["products", "tri_inv_global"])
+@pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}, {"TORCH_VK_TRSV_COLS": "0", "TORCH_VK_TRSM_FUSED": "0"},
+                                   {"TORCH_VK_TRSV_COLS": "100000"}, {"TORCH_VK_TRI_INV_SHARED": "0"}],
+                         ids=["products", "products_unfused", "substitution", "tri_inv_global"])
 def test_solve_triangular_routes(route):
-    # (developer switch: block inverses and products for every solve; the
-    # solve tests above in a fresh process)
+    # (developer switches: block inverses and products for every solve, with
+    # the inverses in one launch or (unfused) one per block; or substitution
+    # for every solve of more than one block; the solve tests above in a
+    # fresh process)
     import os
     import subprocess
     import sys

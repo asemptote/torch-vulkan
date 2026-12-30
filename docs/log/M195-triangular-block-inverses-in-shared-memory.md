@@ -46,10 +46,12 @@ It needs at most 16 KiB of shared memory, which every device has, except
 for 64 x 64 blocks in float64 and complex64 (17 KiB) and complex128 blocks
 of more than 44 rows; those need the 32 KiB feature, and complex128
 64 x 64 (34 KiB) takes TRI_INV. It is used wherever `block_inverse` is:
-triangular solves of one block with any number of right-hand sides, and of
-more blocks with more than 64 (larger matrices with fewer go through
-`trsv`, unchanged), and the diagonal blocks of the blocked LU and Cholesky
-factorisations. `TORCH_VK_TRI_INV_SHARED=0` takes TRI_INV always.
+triangular solves of one block with any number of right-hand sides, the
+diagonal blocks of the blocked LU and Cholesky factorisations, and the
+blocks of larger solves where M188's single launch for all of them does
+not apply (`TORCH_VK_TRSM_FUSED=0`, or float64 and complex dtypes without
+32 KiB of shared memory); M188's launch and `trsv` are unchanged.
+`TORCH_VK_TRI_INV_SHARED=0` takes TRI_INV always.
 
 ### Which sizes
 

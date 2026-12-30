@@ -287,14 +287,38 @@ static_assert(sizeof(TrsvParams) == 72, "must match shaders/trsv.slang");
 // Matrices of more than one block with right-hand sides up to this many go
 // through shaders/trsv.slang (a dispatch per diagonal block; M131), others
 // through block inverses and products (batched products are faster for one
-// block, and for many columns). TORCH_VK_TRSV_COLS=n sets it (0: products
-// always).
+// block, and for many columns): 128 on AMD, 64 elsewhere (M188: the HD 530's
+// products are as fast from 64 columns, the L40S's from 64, M131).
+// TORCH_VK_TRSV_COLS=n sets it (0: products always).
 int64_t trsv_max_cols() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_TRSV_COLS");
-    return env != nullptr ? std::atoll(env) : int64_t{64};
-  }();
+  static const char* env = std::getenv("TORCH_VK_TRSV_COLS");
+  if (env != nullptr) return std::atoll(env);
+  VK_PER_DEVICE(int64_t, n, vkt_vendor_id() == 0x1002 ? 128 : 64);
   return n;
+}
+
+// The inverses [B, nblocks, ib, ib] (ib = min(kBlock, n)) of every kBlock x
+// kBlock diagonal block of the triangular t3 [B, n, n] (row- or column-major),
+// in one dispatch of shaders/trsv.slang (its OP 0: factor.slang's TRI_INV
+// inverses). Needs float32 or 32 KiB of shared memory.
+at::Tensor all_block_inverses(const at::Tensor& t3, bool upper, bool unit) {
+  int64_t B = t3.size(0), n = t3.size(1);
+  int64_t nblocks = (n + kBlock - 1) / kBlock, ib = std::min(kBlock, n);
+  at::Tensor inv = at::empty({B, nblocks, ib, ib}, t3.options());
+  TrsvParams p{};
+  p.a = gpu_address(t3);
+  p.inv = gpu_address(inv);
+  p.n = static_cast<uint32_t>(n);
+  bool trans = t3.stride(2) != 1;
+  p.ld = static_cast<uint32_t>(trans ? t3.stride(2) : t3.stride(1));
+  p.sa = static_cast<uint32_t>(t3.stride(0));
+  p.nblocks = static_cast<uint32_t>(nblocks);
+  p.ib = static_cast<uint32_t>(ib);
+  p.rows = static_cast<uint32_t>(B);  // (OP 0: the matrices)
+  std::string kernel = std::string("trsv_") + dtype_label(t3.scalar_type());
+  dispatch(kernel, {0u, upper ? 1u : 0u, unit ? 1u : 0u, 1u, trans ? 1u : 0u}, p,
+           static_cast<uint32_t>((B * nblocks + 3) / 4));
+  return inv;
 }
 
 // Y <- T^{-1} Y as triangular_solve_inplace, in shaders/trsv.slang.
@@ -338,6 +362,16 @@ void trsv(const at::Tensor& t3, const at::Tensor& y, bool upper, bool unit) {
   y.copy_(x);
 }
 
+// TORCH_VK_TRSM_FUSED=0: the general route's inverse and copy per block,
+// as before M188.
+bool trsm_fused() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_TRSM_FUSED");
+    return env == nullptr || std::atoi(env) != 0;
+  }();
+  return on;
+}
+
 // Y <- T^{-1} Y for square triangular T [B, n, n] (row- or column-major
 // matrices) and Y [B, n, k] (contiguous).
 void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool upper, bool unit) {
@@ -351,20 +385,36 @@ void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool u
   }
   at::Tensor t3 = t3_.contiguous();
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
-  int64_t nblocks = (n + kBlock - 1) / kBlock;
+  // Every block's inverse in one dispatch where trsv.slang runs (the same
+  // inverses as block_inverse's), and each block's solution written to x
+  // (one product, not a product and a copy into y), copied to y at the end:
+  // two launches per block instead of four, and the same results (M188).
+  int64_t B = t3.size(0), nblocks = (n + kBlock - 1) / kBlock;
+  bool fused = trsm_fused() && nblocks > 1 && B * nblocks <= 4 * 65535 &&
+               (t3.scalar_type() == at::kFloat || has_feature(kFeatureShared32K));
+  at::Tensor invs = fused ? all_block_inverses(t3, upper, unit) : at::Tensor();
+  at::Tensor x = fused ? at::empty_like(y) : y;
   for (int64_t bi = 0; bi < nblocks; ++bi) {
     // Lower: top-down (forward substitution); upper: bottom-up.
     int64_t blk = upper ? nblocks - 1 - bi : bi;
     int64_t k = blk * kBlock, b = std::min(kBlock, n - k);
-    at::Tensor inv = block_inverse(t3, k, b, upper, unit);
-    at::Tensor yk = y.narrow(1, k, b);
-    yk.copy_(at::bmm(inv, yk));
+    at::Tensor xk = x.narrow(1, k, b);
+    if (fused) {
+      // (a short last block's inverse with its own rows: the products then
+      // take block_inverse's route, and give its results, for every shape)
+      at::Tensor inv = invs.select(1, blk);
+      if (b < inv.size(1)) inv = inv.narrow(1, 0, b).narrow(2, 0, b).contiguous();
+      at::bmm_out(xk, inv, y.narrow(1, k, b));
+    } else {
+      xk.copy_(at::bmm(block_inverse(t3, k, b, upper, unit), xk));
+    }
     if (upper && k > 0) {
-      y.narrow(1, 0, k).baddbmm_(t3.narrow(1, 0, k).narrow(2, k, b), yk, 1.0, -1.0);
+      y.narrow(1, 0, k).baddbmm_(t3.narrow(1, 0, k).narrow(2, k, b), xk, 1.0, -1.0);
     } else if (!upper && k + b < n) {
-      y.narrow(1, k + b, n - k - b).baddbmm_(t3.narrow(1, k + b, n - k - b).narrow(2, k, b), yk, 1.0, -1.0);
+      y.narrow(1, k + b, n - k - b).baddbmm_(t3.narrow(1, k + b, n - k - b).narrow(2, k, b), xk, 1.0, -1.0);
     }
   }
+  if (fused) y.copy_(x);
 }
 
 // Solves op(A) X = B (left) or X op(A) = B (right) for triangular A [B, n, n]
