@@ -1,5 +1,6 @@
-"""Checks torch.exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh and tanh on device "vk" (float64) against the
-correctly rounded result, on random samples (#54, shaders/_cr64.slang).
+"""Checks torch.exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh and tanh
+on device "vk" (float64) against the correctly rounded result, on random
+samples (#54, shaders/_cr64.slang).
 
     python tools/dev/cr64_check.py exp --n 1000000 --dump DIR
     python tools/dev/cr64_check.py exp --n 1000000 --compare DIR --jobs 4

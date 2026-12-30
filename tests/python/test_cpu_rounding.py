@@ -126,6 +126,24 @@ def test_gelu_tanh_as_the_cpus_formula():
     assert_bitwise(got, 0.5 * x * (1 + t))
 
 
+
+@pytest.mark.skipif(not HAS_FLOAT64, reason="no float64 on this GPU")
+def test_mish_and_gelu_tanh_float64_as_the_cpus_formulas():
+    # the same two formulas in float64, over vk's own correctly rounded exp,
+    # log1p and tanh (M148)
+    g = torch.Generator().manual_seed(6)
+    x = torch.cat([torch.empty(1 << 14, dtype=torch.float64).uniform_(-40, 40, generator=g),
+                   torch.randn(1 << 12, generator=g, dtype=torch.float64),
+                   torch.tensor([0.0, -0.0, 100.0, -100.0, 800.0, -800.0], dtype=torch.float64)])
+    vx = x.to("vk")
+    with on_gpu():
+        mish_t = torch.tanh(torch.log1p(torch.exp(vx))).cpu()
+        inner = 0.7978845608028654 * (vx + 0.044715 * (vx * vx * vx))
+        t = torch.tanh(inner).cpu()
+        got = [F.mish(vx), F.gelu(vx, approximate="tanh")]
+    for g_, w in zip(got, [x * mish_t, 0.5 * x * (1 + t)]):
+        assert_bitwise(g_, w)
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_scatter_reduce_mean_bitwise(dtype):
     if dtype == torch.float64 and not HAS_FLOAT64:

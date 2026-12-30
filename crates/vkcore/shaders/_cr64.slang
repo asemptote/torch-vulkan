@@ -589,69 +589,49 @@ double cr64_exp_half(double a, double sgn)
     return cr64_round(y, e - 1, 0.0l, ok);
 }
 
-// sinh x = (u + u / (1 + u)) / 2, u = e^|x| - 1, as _cr32.slang's (M147,
-// M148): |x| < 2^-27 gives x, |x| > 40 goes to cr64_exp_half
-double sinh_cr64(double x)
+// sinh (kind 0), cosh (1) and tanh (2) in one body, as _cr32.slang's three
+// (M147, M148), with u = e^b - 1, b = |x| (2|x| for tanh), w = 1 + u:
+//   sinh = (u + u / w) / 2, cosh = (w + 1 / w) / 2, tanh = u / (u + 2),
+// that is P + N / D, halved for sinh and cosh. One body, not three: every
+// call is inlined whole, and the AMD driver's compile time grows with the
+// whole module, whichever op a pipeline runs (M148). |x| < 2^-27 gives x
+// (sinh, tanh) or 1 (cosh); sinh and cosh beyond 40 go to cr64_exp_half;
+// tanh from 19.1 is 1 (1 - tanh x < 2^-54 from 19.06).
+double hyp_cr64(double x, int kind)
 {
     double a = abs(x);
     if (isnan(x)) return x + x;
-    if (a < 7.450580596923828125e-9l) return x;  // |x| < 2^-27: x^3/6 is under half an ulp
+    if (a < 7.450580596923828125e-9l) return kind == 1 ? 1.0l : x;  // x^3/6, x^3/3, x^2/2: under half an ulp
     double r;
-    if (a > 711.0l) r = f64_inf();
-    else if (a > 40.0l) r = cr64_exp_half(a, -1.0l);
+    if (kind == 2 && a >= 19.1l) r = 1.0l;
+    else if (kind != 2 && a > 711.0l) r = f64_inf();
+    else if (kind != 2 && a > 40.0l) r = cr64_exp_half(a, kind == 1 ? 1.0l : -1.0l);
     else
     {
-        double2 u = cr64_expm1_dd(a);
-        double2 s = dd_add(u, dd_div(u, dd_add(double2(1.0l, 0.0l), u)));
+        double b = kind == 2 ? a + a : a;
+        double h = kind == 2 ? 1.0l : 0.5l;
+        double2 u = cr64_expm1_dd(b);
+        double2 w = dd_add(double2(1.0l, 0.0l), u);
+        double2 n = kind == 1 ? double2(1.0l, 0.0l) : u;
+        double2 d = kind == 2 ? dd_add(double2(2.0l, 0.0l), u) : w;
+        double2 q = dd_div(n, d);
+        double2 s = kind == 2 ? q : dd_add(kind == 0 ? u : w, q);
         bool ok;
-        r = cr64_round_any(s * 0.5l, 5.29395592033937977e-23l, ok);  // 2^-74
+        r = cr64_round_any(s * h, 5.29395592033937977e-23l, ok);  // 2^-74
         if (!ok)
         {
-            double3 ut = cr64_expm1_td(a);
-            double3 st = td_add(ut, td_div(ut, td_add(double3(1.0l, 0.0l, 0.0l), ut))) * 0.5l;
+            double3 ut = cr64_expm1_td(b);
+            double3 wt = td_add(double3(1.0l, 0.0l, 0.0l), ut);
+            double3 nt = kind == 1 ? double3(1.0l, 0.0l, 0.0l) : ut;
+            double3 dt = kind == 2 ? td_add(double3(2.0l, 0.0l, 0.0l), ut) : wt;
+            double3 qt = td_div(nt, dt);
+            double3 st = (kind == 2 ? qt : td_add(kind == 0 ? ut : wt, qt)) * h;
             r = cr64_round3(st.x, st.y, st.z);
         }
     }
-    return x < 0.0l ? -r : r;
+    return kind == 1 || x >= 0.0l ? r : -r;
 }
 
-// cosh x = (w + 1/w) / 2, w = e^|x| = 1 + u; |x| < 2^-27 gives 1
-double cosh_cr64(double x)
-{
-    double a = abs(x);
-    if (isnan(x)) return x + x;
-    if (a < 7.450580596923828125e-9l) return 1.0l;  // x^2/2 is under half an ulp of 1
-    if (a > 711.0l) return f64_inf();
-    if (a > 40.0l) return cr64_exp_half(a, 1.0l);
-    double2 w = dd_add(double2(1.0l, 0.0l), cr64_expm1_dd(a));
-    double2 s = dd_add(w, dd_div(double2(1.0l, 0.0l), w));
-    bool ok;
-    double r = cr64_round_any(s * 0.5l, 5.29395592033937977e-23l, ok);  // 2^-74
-    if (ok) return r;
-    double3 wt = td_add(double3(1.0l, 0.0l, 0.0l), cr64_expm1_td(a));
-    double3 st = td_add(wt, td_div(double3(1.0l, 0.0l, 0.0l), wt)) * 0.5l;
-    return cr64_round3(st.x, st.y, st.z);
-}
-
-// tanh x = u / (u + 2), u = e^2|x| - 1; |x| < 2^-27 gives x, |x| >= 19.1
-// gives 1 (1 - tanh x < 2^-54 from 19.06)
-double tanh_cr64(double x)
-{
-    double a = abs(x);
-    if (isnan(x)) return x + x;
-    if (a < 7.450580596923828125e-9l) return x;  // x^3/3 is under half an ulp
-    double r = 1.0l;
-    if (a < 19.1l)
-    {
-        double2 u = cr64_expm1_dd(a + a);
-        bool ok;
-        r = cr64_round_any(dd_div(u, dd_add(double2(2.0l, 0.0l), u)), 5.29395592033937977e-23l, ok);  // 2^-74
-        if (!ok)
-        {
-            double3 ut = cr64_expm1_td(a + a);
-            double3 st = td_div(ut, td_add(double3(2.0l, 0.0l, 0.0l), ut));
-            r = cr64_round3(st.x, st.y, st.z);
-        }
-    }
-    return x < 0.0l ? -r : r;
-}
+double sinh_cr64(double x) { return hyp_cr64(x, 0); }
+double cosh_cr64(double x) { return hyp_cr64(x, 1); }
+double tanh_cr64(double x) { return hyp_cr64(x, 2); }
