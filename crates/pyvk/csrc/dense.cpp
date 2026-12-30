@@ -1160,6 +1160,19 @@ bool bidiag_svd(const at::Tensor& a3, bool full, at::Tensor& sigma, at::Tensor& 
   return true;
 }
 
+// One-sided Jacobi with the sweeps in the kernel (factor.slang's SVD_SMALL)
+// for m x n matrices (m >= n) of at most 64 columns and 2^15 entries, which
+// it takes from 32 columns up too, instead of bidiagonalisation (M182);
+// TORCH_VK_SVD_SMALL=0 takes a dispatch per round and a host read per sweep,
+// and bidiagonalisation from 32 columns, for every size.
+bool svd_small(int64_t m, int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_SVD_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n <= 64 && m * n <= (int64_t(1) << 15);
+}
+
 // One-sided Jacobi SVD of a3 [B, m, n], m >= n (overwritten):
 // (singular values descending [B, n], W = U S unnormalized [B, m, n], V [B, n, n]).
 std::tuple<at::Tensor, at::Tensor, at::Tensor> jacobi_svd(const at::Tensor& a3_in) {
@@ -1194,7 +1207,36 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> jacobi_svd(const at::Tensor& a3_i
     double frob2 = abs2(a3).sum({1, 2}).amin().item<double>();
     double eps = epsilon(a3.scalar_type());
     p.small = static_cast<float>(std::min(eps * eps * frob2, 1e38));
-    for (int sweep = 0; sweep < 40; ++sweep) {
+    if (svd_small(m, n)) {
+      // A workgroup per matrix takes every round of up to kSweeps sweeps in
+      // one dispatch (SVD_SMALL), then sets its status once a sweep rotates
+      // no pair (the same test as below, per matrix: the batch's other
+      // matrices, already converged, rotate no pair either). Dispatches of
+      // at most about kWork column-entry updates, a fraction of a second on
+      // Intel's HD 530, whose driver resets the GPU after a few seconds.
+      constexpr int64_t kSweeps = 8, kWork = int64_t(1) << 28;
+      at::Tensor status = at::zeros({B}, a3.options());
+      FactorParams q = p;
+      q.pairs = gpu_address(pairs);
+      q.k = static_cast<uint32_t>(rounds);
+      q.saux2 = 1;
+      int64_t per = std::max<int64_t>(1, kWork / (kSweeps * rounds * per_round * 2 * (m + n)));
+      int64_t esize = static_cast<int64_t>(a3.element_size());
+      for (int sweep = 0; sweep < 40; sweep += kSweeps) {
+        q.b = static_cast<uint32_t>(std::min<int64_t>(kSweeps, 40 - sweep));
+        for (int64_t z0 = 0; z0 < B; z0 += per) {
+          q.a = p.a + static_cast<uint64_t>(z0 * n * m * esize);
+          q.aux = p.aux + static_cast<uint64_t>(z0 * n * n * esize);
+          q.aux2 = gpu_address(status) + static_cast<uint64_t>(z0 * esize);
+          factor(op::FACTOR_SVD_SMALL, q, std::min(per, B - z0), a3.scalar_type());
+        }
+        if (at::ne(status, 0).all().item<bool>()) {
+          break;
+        }
+      }
+      rounds = 0;  // (done: no sweeps below)
+    }
+    for (int sweep = 0; sweep < 40 && rounds > 0; ++sweep) {
       at::Tensor worst = at::zeros({}, a3.options().dtype(c10::toRealValueType(a3.scalar_type())));
       for (int64_t r = 0; r < rounds; ++r) {
         p.pairs = gpu_address(pairs) + static_cast<uint64_t>(r * per_round * 2 * sizeof(int32_t));
@@ -1815,7 +1857,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> svd_out(const at::Tensor& a, b
     v = at::empty({0, tn, tn}, a3.options());
     done = true;
   }
-  if (!done && tn >= kSvdBidiagMin && !force_svd_jacobi()) {
+  if (!done && tn >= kSvdBidiagMin && !force_svd_jacobi() && !svd_small(tm, tn)) {
     // (a3 is a fresh copy: batched() of a view, or of adj(a), copies)
     at::Tensor work = a3.contiguous().clone();
     done = bidiag_svd(work, compute_uv && full_matrices, sigma, left, v);
