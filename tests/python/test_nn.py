@@ -235,7 +235,8 @@ def test_conv_depthwise_dtypes(dtype):
 def test_conv_depthwise_strided_input_grad(dims, c, m, size, k, stride, pad, dil):
     # the input's gradient of a strided depthwise convolution, gathered in
     # one launch (dwconv.slang MODE 4, a block of stride-many input elements
-    # an invocation, M191; M96's MODE 3 below), against the CPU
+    # an invocation, M191, on AMD and Intel; elsewhere M96's MODE 3, an
+    # invocation per element; both switched below), against the CPU
     conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
     x = make((3, c) + size, torch.float32)
     w = make((c * m, 1) + (k,) * dims, torch.float32, 1)
@@ -259,9 +260,10 @@ def test_conv_depthwise_strided_input_grad(dims, c, m, size, k, stride, pad, dil
     (3, 2, 2, 2, (7, 6, 9), 3, 2, 1, 1), (2, 32, 1, 4, (8, 8), 3, 2, 1, 1)])
 def test_conv_grouped_strided_input_grad(dims, cg, groups, m, size, k, stride, pad, dil):
     # the input's gradient of a strided grouped convolution (cg input and m
-    # output channels a group), gathered in one launch for up to 16 input
-    # channels a group (dwconv.slang MODE 4, M191; 32: the transposed
-    # convolution by phases), against the CPU
+    # output channels a group), gathered in one launch (dwconv.slang MODE 4,
+    # M191) for up to 16 input channels a group on AMD and 4 on Intel, else
+    # the transposed convolution by phases (and test_strided_input_grad_switched
+    # below: MODE 4 for all), against the CPU
     conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
     x = make((3, cg * groups) + size, torch.float32)
     w = make((m * groups, cg) + (k,) * dims, torch.float32, 1)
@@ -279,13 +281,16 @@ def test_conv_grouped_strided_input_grad(dims, cg, groups, m, size, k, stride, p
         check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=2e-2 * max(1, m * k ** dims // 9) ** 0.5)
 
 
-def test_dw_input_grad_per_element():
-    # TORCH_VK_DW_INPUT_GRAD=elem: the test above on MODE 3, an invocation
-    # per input element (M96), in a subprocess
+@pytest.mark.parametrize("env", [dict(TORCH_VK_DW_INPUT_GRAD="elem"),
+                                 dict(TORCH_VK_DW_INPUT_GRAD="block", TORCH_VK_GRP_INPUT_GRAD="32")], ids=str)
+def test_strided_input_grad_switched(env):
+    # the two tests above with dwconv.slang's MODE 3 (an invocation per
+    # element, M96), and with MODE 4 for depthwise and grouped convolutions
+    # of up to 32 input channels a group, whatever the GPU (M191), in a
+    # subprocess
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_conv_depthwise_strided_input_grad"],
-                         env=dict(os.environ, TORCH_VK_DW_INPUT_GRAD="elem"), capture_output=True, text=True,
-                         timeout=600)
+                          "test_conv_depthwise_strided_input_grad or test_conv_grouped_strided_input_grad"],
+                         env=dict(os.environ, **env), capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 

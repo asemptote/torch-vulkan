@@ -1253,18 +1253,27 @@ std::vector<std::pair<int64_t, int64_t>> symmetric(at::IntArrayRef padding);
 at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at::IntArrayRef xsize,
                                 at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
                                 int64_t groups) {
+  // Measured on AMD's and Intel's GPUs (M191); elsewhere (the L40S pending)
+  // M96's routes stay the default.
+  static const uint32_t vendor = vkt_vendor_id();
   // TORCH_VK_DW_INPUT_GRAD=0: off (the transposed convolution by phases);
-  // =elem: MODE 3, an invocation per element, not MODE 4's per block of
-  // stride-many elements (M191)
+  // =elem: MODE 3, an invocation per element (M96); =block: MODE 4, an
+  // invocation per block of stride-many elements (M191), the default on
+  // AMD and Intel.
   static const int mode = [] {
     const char* env = std::getenv("TORCH_VK_DW_INPUT_GRAD");
-    return env == nullptr ? 4 : std::strcmp(env, "0") == 0 ? 0 : std::strcmp(env, "elem") == 0 ? 3 : 4;
+    if (env != nullptr && std::strcmp(env, "0") == 0) return 0;
+    if (env != nullptr && std::strcmp(env, "elem") == 0) return 3;
+    if (env != nullptr && std::strcmp(env, "block") == 0) return 4;
+    return vendor == 0x1002 || vendor == 0x8086 ? 4 : 3;
   }();
   // Grouped (more than one input channel a group): MODE 4 for up to
-  // TORCH_VK_GRP_INPUT_GRAD input channels a group (0: none), M191
+  // TORCH_VK_GRP_INPUT_GRAD input channels a group, by default 16 on AMD,
+  // 4 on Intel (where 8 was slower than the phases), and none elsewhere.
   static const int64_t grouped_limit = [] {
     const char* env = std::getenv("TORCH_VK_GRP_INPUT_GRAD");
-    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(16);
+    if (env != nullptr) return int64_t(std::atoll(env));
+    return vendor == 0x1002 ? int64_t(16) : vendor == 0x8086 ? int64_t(4) : int64_t(0);
   }();
   int64_t CG = w.size(1);
   bool on = mode != 0 && (CG == 1 || (mode == 4 && CG <= grouped_limit));
