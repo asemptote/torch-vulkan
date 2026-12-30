@@ -124,21 +124,53 @@ def test_solve_triangular_shapes_and_layouts(dtype, shape):
         check(x, torch.linalg.lu_solve(lu, piv, rhs, adjoint=adjoint), rtol=tol["rtol"] * 100, atol=tol["atol"] * 100)
 
 
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(5, 1, 1), (40, 3, 2), (7, 16, 16), (9, 33, 5), (4, 64, 1), (3, 64, 8), (2, 64, 9),
+                                   (2, 20, 40)])
+def test_lu_solve_small(dtype, shape):
+    # (at most 64 rows and two workgroups' columns: interchanges and both
+    # substitutions in one dispatch, M184; (2, 64, 9) and (2, 20, 40) have too
+    # many columns and take the block inverses' products, as (5, 1, 1) does
+    # except on AMD GPUs)
+    B, n, k = shape
+    tol = dict(rtol=1e-9, atol=1e-9) if dtype in (torch.float64, torch.complex128) else dict(rtol=2e-4, atol=2e-4)
+    mk = make_complex if dtype.is_complex else make
+    a = mk((B, n, n), dtype, 11)
+    rhs = mk((B, n, k), dtype, 12)
+    lu, piv = torch.linalg.lu_factor(a)
+    with on_gpu():
+        x = torch.linalg.lu_solve(lu.to("vk"), piv.to("vk"), rhs.to("vk"))
+        s = torch.linalg.solve(a.to("vk"), rhs.to("vk"))
+    check(x, torch.linalg.lu_solve(lu, piv, rhs), rtol=tol["rtol"] * 100, atol=tol["atol"] * 100)
+    check(s, torch.linalg.solve(a, rhs), rtol=tol["rtol"] * 100, atol=tol["atol"] * 100)
+
+
+def test_lu_solve_small_broadcast_batch():
+    # (one matrix against more right-hand sides than a dispatch takes
+    # workgroups: the block inverses' products take it, M184)
+    a = make((1, 4, 4), torch.float32, 13) + 4 * torch.eye(4)
+    rhs = make((70000, 4, 1), torch.float32, 14)
+    with on_gpu():
+        s = torch.linalg.solve(a.to("vk"), rhs.to("vk"))
+    check(s, torch.linalg.solve(a, rhs), rtol=1e-4, atol=1e-4)
+
+
 @pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}, {"TORCH_VK_TRSV_COLS": "0", "TORCH_VK_TRSM_FUSED": "0"},
-                                   {"TORCH_VK_TRSV_COLS": "100000"}, {"TORCH_VK_TRI_INV_SHARED": "0"}],
-                         ids=["products", "products_unfused", "substitution", "tri_inv_global"])
+                                   {"TORCH_VK_TRSV_COLS": "100000"}, {"TORCH_VK_TRI_INV_SHARED": "0"},
+                                   {"TORCH_VK_LU_SOLVE_SMALL": "0"}],
+                         ids=["products", "products_unfused", "substitution", "tri_inv_global", "lu_solve_small"])
 def test_solve_triangular_routes(route):
     # (developer switches: block inverses and products for every solve, with
     # the inverses in one launch or (unfused) one per block; or substitution
-    # for every solve of more than one block; the solve tests above in a
-    # fresh process)
+    # for every solve of more than one block; or small LU solves by the
+    # triangles (M184); the solve tests above in a fresh process)
     import os
     import subprocess
     import sys
 
     if any(k in os.environ for k in route):
         pytest.skip("the switch is set: the tests above take that route already")
-    sel = "test_solve_triangular or test_lu_factor_solve_inv or test_cholesky"
+    sel = "test_solve_triangular or test_lu_factor_solve_inv or test_cholesky or test_lu_solve_small"
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
                          env=dict(os.environ, **route), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]

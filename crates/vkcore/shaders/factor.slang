@@ -38,6 +38,12 @@
 //               then 2 (done) into aux2 at z * saux2 (1 between dispatches
 //               for the last sweep still to come), which a later dispatch
 //               skips
+//   LU_SOLVE    X = U^{-1} L^{-1} P^T B in place, for LU factors at a of
+//               rows <= 64 rows (row stride ld; L unit lower) with pivots
+//               piv, and B at aux (rows x cols, row stride cols): a
+//               workgroup per matrix (gid.y) and 256 / b of B's columns
+//               (gid.x; b = rows' next power of two), a thread per (row,
+//               column), the columns in shared memory
 //   LDL         Bunch-Kaufman LDL^T (LDL^H with UPPER = hermitian) of the
 //               rows x rows matrix's lower triangle in place, as LAPACK's
 //               sytf2 / hetf2 (lower): 1-based pivots into piv, negative
@@ -683,6 +689,57 @@ void eig_rows(uint t, uint pair, uint z)
     }
 }
 
+// ---------------------------------------------------------------- small LU solves
+
+// LU_SOLVE (#52 item 3): the interchanges, the forward and the backward
+// substitution in one dispatch, where lu_solve took a dispatch for the
+// interchanges and, for each triangle, a block inverse and a product.
+void lu_solve_small(uint t, uint tile, uint z)
+{
+    uint n = p.rows, k = p.cols, np = p.b, cw = WG / np;
+    uint r = t % np, cl = t / np, c = tile * cw + cl, base = cl * np;
+    T* a = p.a + z * p.sa;
+    T* x = p.aux + z * p.saux;
+    bool live = r < n && c < k;
+    uint rr = min(r, n - 1), cc = min(c, k - 1);  // (lavapipe loads before testing)
+    sval[t] = live ? x[rr * k + cc] : ZERO;
+    barrier();
+    // P^T B: the interchanges in order, a thread per column
+    if (r == 0 && c < k)
+        for (uint i = 0; i < n; i++)
+        {
+            uint q = min(uint(p.piv[z * p.spiv + i] - 1), n - 1);
+            T tmp = sval[base + i];
+            sval[base + i] = sval[base + q];
+            sval[base + q] = tmp;
+        }
+    barrier();
+    // L Y = P^T B (L unit lower): row j final, the rows below it updated
+    for (uint j = 0; j + 1 < n; j++)
+    {
+        T yj = sval[base + j];
+        if (live && r > j)
+            sval[t] = sval[t] - mul(a[rr * p.ld + j], yj);
+        barrier();
+    }
+    // U X = Y: x_j by every thread of its column (per-lane float64 divisions
+    // came out infinite in partly active SIMD threads on the UHD 620), then
+    // the rows above it updated
+    for (uint jj = 0; jj < n; jj++)
+    {
+        uint j = n - 1 - jj;
+        T xj = dv(sval[base + j], a[j * p.ld + j]);
+        barrier();
+        if (live && r == j)
+            sval[t] = xj;
+        else if (live && r < j)
+            sval[t] = sval[t] - mul(a[rr * p.ld + j], xj);
+        barrier();
+    }
+    if (live)
+        x[rr * k + cc] = sval[t];
+}
+
 // ---------------------------------------------------------------- LDL (Bunch-Kaufman)
 
 groupshared int g_kp;
@@ -1001,6 +1058,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_EIG_COLS: eig_cols(t, gid.x, gid.y); break;
     case FACTOR_EIG_SMALL: eig_small(t, gid.x); break;
     case FACTOR_LDL: ldl(t, gid.x); break;
+    case FACTOR_LU_SOLVE: lu_solve_small(t, gid.x, gid.y); break;
     case FACTOR_LDL_SOLVE: ldl_solve(t, gid.x); break;
     default: eig_rows(t, gid.x, gid.y); break;  // FACTOR_EIG_ROWS
     }
