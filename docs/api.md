@@ -178,14 +178,14 @@ are about 1 ulp, like the CPU's own:
 - float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
   `cosh`, `tanh`, and division, `sqrt` and `rsqrt`. (float16 and bfloat16
   evaluate these in float32 and round that result once more.)
-- float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, and
-  division.
+- float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
+  `cosh`, `tanh`, and division.
 
 Functions built from these are the CPU's formulas over vk's own ops, so
 they give the same bits as composing the ops by hand: `silu`, `softplus`,
 `elu`, `mish`, `gelu(approximate="tanh")`, the LSTM and GRU cells and
 float32 `sigmoid` use the correctly rounded `exp`, `log1p`, `expm1` and
-`tanh` (docs/log/M69, M147).
+`tanh` (docs/log/M69, M147, M148).
 
 ## The CPU fallback
 
