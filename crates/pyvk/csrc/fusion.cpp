@@ -51,9 +51,25 @@ const at::Tensor& uploaded(at::IntArrayRef program, const c10::Device& device) {
   return it->second;
 }
 
+// The specialisation constants that leave only the program's own unary and
+// binary ops in the kernel (shaders/_fused.slang's U_OPS0..2, B_OPS0..2:
+// bit c of words 0..2 for unary code c, of words 3..5 for binary code c;
+// docs/log/M199). Op k's KIND and CODE are words 32 + 9 k and 33 + 9 k.
+std::vector<uint32_t> op_set(at::IntArrayRef program) {
+  std::vector<uint32_t> spec(6, 0);
+  for (int64_t k = 0; k < program[1]; ++k) {
+    int64_t kind = program[kOpWords + 9 * k], code = program[kOpWords + 9 * k + 1];
+    if (kind != 0 && kind != 1) continue;
+    TORCH_CHECK(code >= 0 && code < 96, "fused program: op code ", code, " out of range");
+    spec[3 * kind + code / 32] |= 1u << (code % 32);
+  }
+  return spec;
+}
+
 // The parts of a launch both ops share: checks, outputs (nout tensors of
 // `sizes`, dtype, plus `reduced` if defined), the inputs as the kernel reads
-// them, and the push constants; then `launch(kernel name, params)`.
+// them, and the push constants; then `launch(kernel name, specialisation
+// constants, params)`.
 template <typename F>
 std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::TensorList inputs, at::IntArrayRef program,
                                   at::IntArrayRef sizes, int64_t nout, at::ScalarType dtype,
@@ -103,7 +119,7 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
   const at::Tensor& words = uploaded(program, inputs[0].device());
   p.prog = gpu_address(words);
   p.n = static_cast<uint32_t>(n);
-  launch(std::string(kernel) + label, p);
+  launch(std::string(kernel) + label, op_set(program), p);
   if (kernel_dtype != dtype) {
     for (size_t k = 0; k < outs.size(); ++k) outs[k].copy_(kernel_outs[k]);
   }
@@ -115,10 +131,10 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
 std::vector<at::Tensor> fused_elementwise(at::TensorList inputs, at::IntArrayRef program, at::IntArrayRef sizes,
                                           int64_t nout, at::ScalarType dtype) {
   return run_fused("fused_elementwise", "fused_", inputs, program, sizes, nout, dtype, {}, false,
-                   [&](const std::string& kernel, FusedParams& p) {
+                   [&](const std::string& kernel, const std::vector<uint32_t>& spec, FusedParams& p) {
                      uint32_t groups = 0;
                      check(vkt_grid_1d(p.n, &groups, &p.stride));
-                     dispatch(kernel, {}, p, groups);
+                     dispatch(kernel, spec, p, groups);
                    });
 }
 
@@ -133,12 +149,12 @@ std::vector<at::Tensor> fused_reduce(at::TensorList inputs, at::IntArrayRef prog
               "fused_reduce: rows of ", len, " do not divide ", sizes, " into ", reduced_sizes);
   TORCH_CHECK(reg >= 0 && reg < kRegs && kind >= 0 && kind <= 2, "fused_reduce: register ", reg, ", kind ", kind);
   return run_fused("fused_reduce", "fused_reduce_", inputs, program, sizes, nout, dtype, reduced_sizes, true,
-                   [&](const std::string& kernel, FusedParams& p) {
+                   [&](const std::string& kernel, const std::vector<uint32_t>& spec, FusedParams& p) {
                      uint32_t groups = static_cast<uint32_t>(std::clamp<int64_t>(n / len, 1, kMaxGroups));
                      p.stride = groups;
                      p.len = static_cast<uint32_t>(len);
                      p.red_spec = static_cast<uint32_t>(reg | (kind << 8));
-                     dispatch(kernel, {}, p, groups);
+                     dispatch(kernel, spec, p, groups);
                    });
 }
 

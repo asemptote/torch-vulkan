@@ -1,4 +1,4 @@
-# M198: The LU family on more matrices than one launch takes
+# M200: The LU family on more matrices than one launch takes
 
 `lu_factor` and `solve` on 70000 matrices of 6 x 6 had no GPU route ("no
 Vulkan kernel"). A launch takes at most 65535

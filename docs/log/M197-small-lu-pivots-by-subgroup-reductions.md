@@ -1,4 +1,4 @@
-# M197: Small LU pivots by subgroup reductions on Intel GPUs
+# M197: Small LU pivots by subgroup reductions
 
 #52, item 3. Batches of LU factorisations of 17 to 32 rows were slow on the
 HD 530: `lu_factor` of 4096 matrices of 32 x 32 took 110 ms in float32 and
@@ -159,13 +159,61 @@ with the tree (`=tree`), are identical. The 306 cases:
 and 48 and 64 columns against SMALL, in every dtype the device has, for `0`,
 `1` and `tree`. `test_lu_panel_routes` runs the LU tests with each.
 
-On the AMD iGPU the default route is unchanged (the kernel is for Intel GPUs
-only). `lu_factor` of 4096 matrices of 17, 24 and 32 columns: 3.1, 6.0 and
-10.4 ms in float32 and 6.3, 9.8 and 15.8 in float64, the same with the
-switch off. Forced there (`=1`), it took 1.6, 5.7 and 4.5 ms and 4.8, 7.8
-and 12.0. AMD's routes are M196's business, so it is not a default there.
+## AMD GPUs
 
-## 33 to 64 rows: not yet
+On the AMD iGPU, SMALL takes every matrix of at most 64 rows and columns
+(M196). There, against SMALL with the kernel forced (`=1`): `lu_factor`,
+best of 10 after 3 warm-ups, the better of two alternated runs, ms.
+
+| dtype | B | n = 17 | 24 | 32 | 40 | 48 | 64 |
+|--|--:|--|--|--|--|--|--|
+| float32 | 4 | 0.193 → 0.165 | 0.302 → 0.291 | 0.269 → 0.241 | 0.248 → 0.218 | 0.378 → 0.353 | 0.42 → 0.338 |
+| float32 | 256 | 0.679 → 0.581 | 0.507 → 0.693 | 0.91 → 0.78 | 0.977 → 0.805 | 1.22 → 0.979 | 1.86 → 1.65 |
+| float32 | 4096 | 4.13 → 4.9 | 3.77 → 5.68 | 4.5 → 4.54 | 11.3 → 8.62 | 14.1 → 10.9 | 21 → 17 |
+| float64 | 4 | 0.201 → 0.166 | 0.33 → 0.256 | 0.364 → 0.286 | 0.386 → 0.359 | 0.411 → 0.297 | 0.504 → 0.436 |
+| float64 | 256 | 0.426 → 0.458 | 0.677 → 0.736 | 0.874 → 1.03 | 2.12 → 1.55 | 2.62 → 1.96 | 4.52 → 3.81 |
+| float64 | 4096 | 4.65 → 4.83 | 6.16 → 7.39 | 9.06 → 11.9 | 28.8 → 21.3 | 35.4 → 26.3 | 60.2 → 47.5 |
+| complex64 | 4 | 0.194 → 0.163 | 0.292 → 0.213 | 0.237 → 0.182 | 0.269 → 0.291 | 0.42 → 0.35 | 0.477 → 0.413 |
+| complex64 | 256 | 0.856 → 1.18 | 0.738 → 0.729 | 1.03 → 0.64 | 1.43 → 1.31 | 1.8 → 1.62 | 2.75 → 2.62 |
+| complex64 | 4096 | 4.86 → 6.01 | 4.52 → 5.91 | 5.59 → 6.3 | 18 → 16.6 | 23.4 → 21.3 | 38.3 → 39.2 |
+| complex128 | 4 | 0.226 → 0.192 | 0.278 → 0.317 | 0.427 → 0.361 | 0.453 → 0.411 | 0.55 → 0.474 | 0.659 → 1.11 |
+| complex128 | 256 | 6.44 → 7.53 | 1.12 → 1.3 | 1.6 → 2.11 | 3.44 → 3.19 | 5.03 → 4.2 | 7.72 → 7.48 |
+| complex128 | 4096 | 9.21 → 11 | 13.6 → 17.1 | 20.7 → 29.8 | 51.2 → 47.3 | 76.7 → 63.9 | 122 → 120 |
+
+Up to 32 rows the kernel is no faster with 4096 matrices: at 24 rows it
+is 20 to 50% slower, in every dtype. With 4 matrices it is faster, but those
+times are a fraction of a millisecond. Above 32 rows it is faster in all but
+three cases there, and in the medians below only two are slower, by 2%. So on AMD GPUs it takes every
+matrix with more than 32 rows or columns (at most 64), at any batch and any
+shape, since its results are SMALL's bit for bit (below). Up to 32, SMALL
+keeps them.
+
+The same comparison, three alternated runs each, the median: SMALL
+(`=0`) → the new default.
+
+| dtype | B | n = 40 | 48 | 64 |
+|--|--:|--|--|--|
+| float32 | 4 | 0.294 → 0.260 | 0.297 → 0.287 | 0.421 → 0.346 |
+| float32 | 256 | 1.07 → 1.09 | 1.21 → 0.984 | 2.06 → 2.04 |
+| float32 | 4096 | 11.3 → 8.70 | 14.5 → 10.9 | 21.2 → 17.8 |
+| float64 | 4 | 0.399 → 0.366 | 0.390 → 0.383 | 0.522 → 0.452 |
+| float64 | 256 | 2.12 → 1.58 | 2.63 → 2.46 | 4.70 → 3.24 |
+| float64 | 4096 | 28.9 → 19.6 | 35.3 → 26.8 | 60.4 → 46.1 |
+| complex64 | 4 | 0.341 → 0.242 | 0.379 → 0.367 | 0.448 → 0.414 |
+| complex64 | 256 | 1.91 → 1.49 | 1.94 → 1.66 | 2.76 → 2.63 |
+| complex64 | 4096 | 18.0 → 16.7 | 24.0 → 21.3 | 37.7 → 38.4 |
+| complex128 | 4 | 0.452 → 0.432 | 0.515 → 0.423 | 0.710 → 0.666 |
+| complex128 | 256 | 3.45 → 3.20 | 5.03 → 4.18 | 7.77 → 7.51 |
+| complex128 | 4096 | 51.1 → 47.1 | 75.4 → 63.1 | 123 → 118 |
+
+The two cases slower than SMALL are float32 at 40 x 40 with 256 matrices
+and complex64 at 64 x 64 with 4096, each by 2%. Times under a millisecond
+vary by more than that between runs.
+
+`test_lu_small_subgroups_match` compares the default with `=0` (SMALL on
+AMD) and `=tree`, at 48 and 64 rows and on wider matrices too.
+
+## 33 to 64 rows on the HD 530: not yet
 
 With 33 to 64 rows, four threads per row hold 16 columns each. ANV spills
 that at SIMD16, which the pipeline requires: 17 spills in float32, 45 in

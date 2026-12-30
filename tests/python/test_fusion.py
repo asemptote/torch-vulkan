@@ -16,6 +16,13 @@ from torch_vulkan import _fusion
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True)
+def fusing(monkeypatch):
+    """Fusion on every device, Intel's too (where backend "vk" would run the
+    ops eagerly by default: docs/log/M198)."""
+    monkeypatch.setenv("TORCH_VK_FUSION", "1")
+
+
 @pytest.fixture
 def made(monkeypatch):
     """The kernels each compiled graph got, in order."""
@@ -52,6 +59,18 @@ def reductions(monkeypatch):
 
 def new_gelu(x):  # (GPT-2's, as Hugging Face writes it: seven element-wise ops)
     return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+
+@pytest.mark.parametrize("vendor, env, fused", [(0x1002, "", True), (0x10DE, "", True), (0x8086, "", False),
+                                                (0x8086, "1", True), (0x1002, "0", False)])
+def test_eager_where_fusion_does_not_pay(made, monkeypatch, vendor, env, fused):
+    monkeypatch.setenv("TORCH_VK_FUSION", env)
+    monkeypatch.setattr(_fusion._native, "vendor_id", lambda: vendor)
+    x = torch.randn(4, 96, device="vk")
+    assert _fusion.fusion_pays([x]) == fused
+    y = torch.compile(new_gelu, backend="vk")(x)
+    assert made == ([1] if fused else [])  # (eagerly: fuse() never runs)
+    torch.testing.assert_close(y, new_gelu(x))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -183,7 +202,7 @@ def test_kernel_takes_every_op_the_pass_makes():
     import re
 
     source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
-    cases = set(re.findall(r"case ((?:UNARY|BINARY|COMPARE)_\w+):", source))
+    cases = set(re.findall(r"(?:case |_CASE\()((?:UNARY|BINARY|COMPARE)_\w+)[:)]", source))
     made = set()
     x = torch.fx.Node.__new__(torch.fx.Node)  # (a stand-in operand)
     for op, spec in _fusion._OPS.items():
@@ -195,6 +214,30 @@ def test_kernel_takes_every_op_the_pass_makes():
             if r is not None and r[1] is not None:
                 made.add(r[1])
     assert made and made <= cases, made - cases
+
+
+def _kernel_cases(prefix):
+    import re
+
+    source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
+    return sorted(set(re.findall(r"(?:case |_CASE\()(" + prefix + r"_\w+)[:)]", source)))
+
+
+@pytest.mark.parametrize("name", _kernel_cases("UNARY") + _kernel_cases("BINARY"))
+def test_each_op_alone(name):
+    # Each pipeline keeps only its program's ops (docs/log/M199): an op the
+    # host left out of the set would return its first operand unchanged.
+    codes = torch_vulkan._native.opcodes()
+    torch.manual_seed(0)
+    x = torch.randn(256, device="vk") * 4
+    y = torch.randn(256, device="vk") * 4
+    kind = 0 if name.startswith("UNARY") else 1
+    head = [2, 1, 1, 2, 0, 0, 0] + [0] * 8 + [1] * 8 + [1] * 8 + [0]
+    bits_half = 0x3F000000  # (0.5: alpha, beta for the ops that take them)
+    program = head + [kind, codes[name], 2, 0, 1, 0, bits_half, 0x3F800000, 0]
+    (out,) = torch.ops.torch_vulkan.fused_elementwise([x, y], program, [256], 1, torch.float32)
+    same = (out == x) | (out.isnan() & x.isnan())
+    assert not bool(same.all()), f"{name} returned its operand: left out of the pipeline's ops"
 
 
 def test_on_the_second_device():

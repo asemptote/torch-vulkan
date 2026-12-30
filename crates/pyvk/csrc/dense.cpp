@@ -531,12 +531,16 @@ static_assert(sizeof(GetrfSmallParams) == 48, "must match shaders/getrf_small.sl
 // SMALL's elimination of the whole width, getf2's): lu_factor of 4096 32 x 32
 // matrices on the HD 530 in 0.34 of PANEL's time in float32, 0.52 in
 // float64, 0.49 in complex64 and 0.47 in complex128 (SMALL as it is: 0.54
-// and 0.75 in float32 and float64). Elsewhere unmeasured as a default (AMD
-// takes SMALL, M196). It needs subgroups of a size the pipeline can require,
-// with votes and arithmetic (kernels.rs). TORCH_VK_LU_SMALL_SG=0 turns it
-// off; =1 takes it wherever it can run, for matrices of at most 64 rows and
-// columns (more than 32: 16 columns a thread, which spill on the HD 530);
-// =tree as =1 with each pivot from SMALL's tree (tests).
+// and 0.75 in float32 and float64). On AMD GPUs, where SMALL takes every
+// matrix of at most 64 rows and columns (M196), for those with more than 32
+// rows or columns (any batch, any shape: SMALL's results): 4096 of 48 x 48
+// on the AMD iGPU in 0.75 of SMALL's time in float32 and 0.76 in float64,
+// of 64 x 64 in 0.84 and 0.76 (no faster than SMALL at 32 and below).
+// Elsewhere unmeasured. It needs subgroups of a size the pipeline can
+// require, with votes and arithmetic (kernels.rs). TORCH_VK_LU_SMALL_SG=0
+// turns it off; =1 takes it wherever it can run, for matrices of at most 64
+// rows and columns (more than 32: 16 columns a thread, which spill on the
+// HD 530); =tree as =1 with each pivot from SMALL's tree (tests).
 int lu_small_sg_env() {
   static const int env = [] {
     const char* e = std::getenv("TORCH_VK_LU_SMALL_SG");
@@ -549,10 +553,11 @@ int lu_small_sg_env() {
 bool lu_small_sg(at::ScalarType t, int64_t batch, int64_t m, int64_t n) {
   int env = lu_small_sg_env();
   VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
-  if (env == 0 || (env < 0 && !intel) || m > kBlock || n > kBlock) {
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || m > kBlock || n > kBlock) {
     return false;
   }
-  if (env < 0 && (m > 32 || n > m || m <= 16 || batch < 4)) {
+  if (env < 0 && !(intel && m <= 32 && n <= m && m > 16 && batch >= 4) && !(amd && std::max(m, n) > 32)) {
     return false;
   }
   std::string name = std::string("getrf_small_") + dtype_label(t);
