@@ -1,6 +1,6 @@
-// Shared by shaders/fused.slang, fused_reduce.slang and fused_norm.slang:
-// element-wise ops run as a small program for each element (torch.compile's
-// backend "vk": python/torch_vulkan/_fusion.py; docs/log/M151-M153). The including
+// Shared by shaders/fused.slang and fused_reduce.slang: element-wise ops
+// run as a small program for each element (torch.compile's backend "vk":
+// python/torch_vulkan/_fusion.py; docs/log/M151, M152). The including
 // file has the T axis (f32, f16, bf16).
 //
 // The ops are unary.slang's and binary.slang's own (_unary_op.slang,
@@ -11,22 +11,17 @@
 //
 // The program, uint words in device memory (csrc/fusion.cpp uploads the
 // words the pass made; each workgroup copies them to shared memory), is
-// interpreted: one kernel for every program. Each op costs some decoding
+// interpreted: one kernel for every program (each pipeline specialised to
+// the program's set of ops: U_OPS, B_OPS below). Each op costs some decoding
 // and register traffic on top of its arithmetic (about a fifth of a pass
 // over memory: docs/log/M151), so a long chain no longer runs at memory
 // speed, but well under the ops' separate kernels.
 //   0  NIN, NOPS, NOUT         inputs (1..8), ops (0..32), outputs (1..4)
-//   3  OUTREG0..3              each output's register, | 256 if the
-//                              second phase stores it, | 512 if it is a
-//                              row's value (fused_norm.slang)
+//   3  OUTREG0..3              each output's register
 //   7  MODE0..7                per input: 0 element i; 1 element 0 (a
 //                              scalar); 2 element (i / INNER) % LEN (a
 //                              tensor broadcast along the other dims: a
-//                              bias, a per-channel scale, a row's mean);
-//                              | 256: not read in the first phase, | 512:
-//                              not in the second, | 2048: not by the ops
-//                              on a row's values (fused_norm.slang's two
-//                              passes over a row; the others have one)
+//                              bias, a per-channel scale, a row's mean)
 //   15 INNER0..7, 23 LEN0..7   (mode 2)
 //   31 NCONST                  ops 0..NCONST-1 are constants (KIND 4), set
 //                              once per thread: their registers are theirs
@@ -71,6 +66,32 @@ float gamma() { return s_gamma; }
 #include "_unary_op.slang"
 #include "_binary_op.slang"
 
+// The ops a pipeline runs (docs/log/M199): bit c of U_OPS0..2 for unary op
+// code c, of B_OPS0..2 for binary op code c, specialisation constants
+// csrc/fusion.cpp sets from the program. The driver removes every other
+// op's code, so a program of a few cheap ops gets a kernel with the
+// registers and the size those ops need, not those of every op (the
+// correctly rounded functions among them). Unset: every op.
+[vk::constant_id(0)] const uint U_OPS0 = 0xFFFFFFFFu;
+[vk::constant_id(1)] const uint U_OPS1 = 0xFFFFFFFFu;
+[vk::constant_id(2)] const uint U_OPS2 = 0xFFFFFFFFu;
+[vk::constant_id(3)] const uint B_OPS0 = 0xFFFFFFFFu;
+[vk::constant_id(4)] const uint B_OPS1 = 0xFFFFFFFFu;
+[vk::constant_id(5)] const uint B_OPS2 = 0xFFFFFFFFu;
+
+bool has_unary(uint c)
+{
+    return ((c < 32 ? U_OPS0 : (c < 64 ? U_OPS1 : U_OPS2)) >> (c & 31) & 1) != 0;
+}
+
+bool has_binary(uint c)
+{
+    return ((c < 32 ? B_OPS0 : (c < 64 ? B_OPS1 : B_OPS2)) >> (c & 31) & 1) != 0;
+}
+
+#define U_CASE(c) case c: if (has_unary(c)) return unary_op(c, x); break
+#define B_CASE(c) case c: if (has_binary(c)) return binary_op(c, a, b); break
+
 struct Params
 {
     ST* out0;
@@ -90,8 +111,7 @@ struct Params
     uint n;     // elements (fused_reduce.slang: rows x len)
     uint stride;  // grid stride: threads (fused_reduce.slang: workgroups)
     uint len;   // (fused_reduce.slang: elements reduced per row)
-    uint red_spec;  // (fused_reduce.slang: register | kind << 8;
-                    // fused_norm.slang: its own, there)
+    uint red_spec;  // (fused_reduce.slang: register | kind << 8)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -131,70 +151,73 @@ void store_output(uint k, uint i, float v)
 
 // The ops fusion takes (python/torch_vulkan/_fusion.py's table): each case
 // is unary_op's own with its code a constant, so only these ops are
-// compiled in (fewer registers than the whole switch: more threads in flight).
+// compiled in (fewer registers than the whole switch: more threads in flight),
+// and of those, only the program's in each pipeline (U_CASE, B_CASE).
 float fused_unary(uint code, float x)
 {
     switch (code)
     {
-    case UNARY_NEG: return unary_op(UNARY_NEG, x);
-    case UNARY_ABS: return unary_op(UNARY_ABS, x);
-    case UNARY_RELU: return unary_op(UNARY_RELU, x);
-    case UNARY_SQRT: return unary_op(UNARY_SQRT, x);
-    case UNARY_RSQRT: return unary_op(UNARY_RSQRT, x);
-    case UNARY_RECIPROCAL: return unary_op(UNARY_RECIPROCAL, x);
-    case UNARY_EXP: return unary_op(UNARY_EXP, x);
-    case UNARY_EXP2: return unary_op(UNARY_EXP2, x);
-    case UNARY_EXPM1: return unary_op(UNARY_EXPM1, x);
-    case UNARY_LOG: return unary_op(UNARY_LOG, x);
-    case UNARY_LOG2: return unary_op(UNARY_LOG2, x);
-    case UNARY_LOG1P: return unary_op(UNARY_LOG1P, x);
-    case UNARY_SIN: return unary_op(UNARY_SIN, x);
-    case UNARY_COS: return unary_op(UNARY_COS, x);
-    case UNARY_TANH: return unary_op(UNARY_TANH, x);
-    case UNARY_SIGMOID: return unary_op(UNARY_SIGMOID, x);
-    case UNARY_ERF: return unary_op(UNARY_ERF, x);
-    case UNARY_ERFC: return unary_op(UNARY_ERFC, x);
-    case UNARY_FLOOR: return unary_op(UNARY_FLOOR, x);
-    case UNARY_CEIL: return unary_op(UNARY_CEIL, x);
-    case UNARY_TRUNC: return unary_op(UNARY_TRUNC, x);
-    case UNARY_SILU: return unary_op(UNARY_SILU, x);
-    case UNARY_MISH: return unary_op(UNARY_MISH, x);
-    case UNARY_HARDSWISH: return unary_op(UNARY_HARDSWISH, x);
-    case UNARY_HARDSIGMOID: return unary_op(UNARY_HARDSIGMOID, x);
-    case UNARY_GELU: return unary_op(UNARY_GELU, x);
-    case UNARY_GELU_TANH: return unary_op(UNARY_GELU_TANH, x);
-    case UNARY_CLAMP: return unary_op(UNARY_CLAMP, x);
-    case UNARY_HARDTANH: return unary_op(UNARY_HARDTANH, x);
-    case UNARY_LEAKY_RELU: return unary_op(UNARY_LEAKY_RELU, x);
-    default: return x;
+    U_CASE(UNARY_NEG);
+    U_CASE(UNARY_ABS);
+    U_CASE(UNARY_RELU);
+    U_CASE(UNARY_SQRT);
+    U_CASE(UNARY_RSQRT);
+    U_CASE(UNARY_RECIPROCAL);
+    U_CASE(UNARY_EXP);
+    U_CASE(UNARY_EXP2);
+    U_CASE(UNARY_EXPM1);
+    U_CASE(UNARY_LOG);
+    U_CASE(UNARY_LOG2);
+    U_CASE(UNARY_LOG1P);
+    U_CASE(UNARY_SIN);
+    U_CASE(UNARY_COS);
+    U_CASE(UNARY_TANH);
+    U_CASE(UNARY_SIGMOID);
+    U_CASE(UNARY_ERF);
+    U_CASE(UNARY_ERFC);
+    U_CASE(UNARY_FLOOR);
+    U_CASE(UNARY_CEIL);
+    U_CASE(UNARY_TRUNC);
+    U_CASE(UNARY_SILU);
+    U_CASE(UNARY_MISH);
+    U_CASE(UNARY_HARDSWISH);
+    U_CASE(UNARY_HARDSIGMOID);
+    U_CASE(UNARY_GELU);
+    U_CASE(UNARY_GELU_TANH);
+    U_CASE(UNARY_CLAMP);
+    U_CASE(UNARY_HARDTANH);
+    U_CASE(UNARY_LEAKY_RELU);
+    default: break;
     }
+    return x;
 }
 
 float fused_binary(uint code, float a, float b)
 {
     switch (code)
     {
-    case BINARY_ADD: return binary_op(BINARY_ADD, a, b);
-    case BINARY_SUB: return binary_op(BINARY_SUB, a, b);
-    case BINARY_MUL: return binary_op(BINARY_MUL, a, b);
-    case BINARY_DIV: return binary_op(BINARY_DIV, a, b);
-    case BINARY_MAXIMUM: return binary_op(BINARY_MAXIMUM, a, b);
-    case BINARY_MINIMUM: return binary_op(BINARY_MINIMUM, a, b);
-    case BINARY_POW: return binary_op(BINARY_POW, a, b);
-    case BINARY_ATAN2: return binary_op(BINARY_ATAN2, a, b);
-    case BINARY_GELU_BACKWARD: return binary_op(BINARY_GELU_BACKWARD, a, b);
-    case BINARY_GELU_TANH_BACKWARD: return binary_op(BINARY_GELU_TANH_BACKWARD, a, b);
-    case BINARY_SILU_BACKWARD: return binary_op(BINARY_SILU_BACKWARD, a, b);
-    case BINARY_SIGMOID_BACKWARD: return binary_op(BINARY_SIGMOID_BACKWARD, a, b);
-    case BINARY_TANH_BACKWARD: return binary_op(BINARY_TANH_BACKWARD, a, b);
-    case BINARY_MISH_BACKWARD: return binary_op(BINARY_MISH_BACKWARD, a, b);
-    case BINARY_HARDSWISH_BACKWARD: return binary_op(BINARY_HARDSWISH_BACKWARD, a, b);
-    case BINARY_HARDSIGMOID_BACKWARD: return binary_op(BINARY_HARDSIGMOID_BACKWARD, a, b);
-    case BINARY_THRESHOLD_BACKWARD: return binary_op(BINARY_THRESHOLD_BACKWARD, a, b);
-    case BINARY_LEAKY_RELU_BACKWARD: return binary_op(BINARY_LEAKY_RELU_BACKWARD, a, b);
-    case BINARY_HARDTANH_BACKWARD: return binary_op(BINARY_HARDTANH_BACKWARD, a, b);
-    default: return a;
+    B_CASE(BINARY_ADD);
+    B_CASE(BINARY_SUB);
+    B_CASE(BINARY_MUL);
+    B_CASE(BINARY_DIV);
+    B_CASE(BINARY_MAXIMUM);
+    B_CASE(BINARY_MINIMUM);
+    B_CASE(BINARY_POW);
+    B_CASE(BINARY_ATAN2);
+    B_CASE(BINARY_GELU_BACKWARD);
+    B_CASE(BINARY_GELU_TANH_BACKWARD);
+    B_CASE(BINARY_SILU_BACKWARD);
+    B_CASE(BINARY_SIGMOID_BACKWARD);
+    B_CASE(BINARY_TANH_BACKWARD);
+    B_CASE(BINARY_MISH_BACKWARD);
+    B_CASE(BINARY_HARDSWISH_BACKWARD);
+    B_CASE(BINARY_HARDSIGMOID_BACKWARD);
+    B_CASE(BINARY_THRESHOLD_BACKWARD);
+    B_CASE(BINARY_LEAKY_RELU_BACKWARD);
+    B_CASE(BINARY_HARDTANH_BACKWARD);
+    default: break;
     }
+    return a;
 }
 
 float compare(uint code, float a, float b)
@@ -236,24 +259,18 @@ void fused_setup(uint lid, inout float r[REGS])
         r[prog[34 + 9 * o]] = asfloat(prog[38 + 9 * o]);
 }
 
-// Runs ops first..last-1 of the program on element i, in phase 0 or 1:
-// loads the inputs the phase reads, runs the ops, stores the phase's
-// outputs (phase 1 also its rows' values, at the row's first element); the
-// registers keep the values. Phase 3 (fused_norm.slang's ops on a row's
-// values, once per row) loads the inputs it reads and stores nothing.
+// Runs the program on element i: loads its inputs, runs the ops, stores its
+// outputs; the registers keep the values.
 [ForceInline]
-void fused_element(uint i, uint phase, uint first, uint last, inout float r[REGS])
+void fused_element(uint i, inout float r[REGS])
 {
-    uint nin = prog[0], nout = phase == 3 ? 0 : prog[2];
+    uint nin = prog[0], nops = prog[1], nout = prog[2];
     for (uint k = 0; k < nin; ++k)
     {
         uint mode = prog[7 + k], inner = prog[15 + k], len = prog[23 + k];
-        if ((mode & (256u << phase)) != 0)
-            continue;
-        mode &= 255u;
         r[k] = load_input(k, mode == 0 ? i : (mode == 1 ? 0 : (i / inner) % len));
     }
-    for (uint o = first; o < last; ++o)
+    for (uint o = prog[31]; o < nops; ++o)
     {
         uint at = 32 + 9 * o;
         uint kind = prog[at], code = prog[at + 1];
@@ -273,11 +290,5 @@ void fused_element(uint i, uint phase, uint first, uint last, inout float r[REGS
         r[prog[at + 2]] = v;
     }
     for (uint k = 0; k < nout; ++k)
-    {
-        uint w = prog[3 + k], at = w >> 8;
-        if (at == phase)
-            store_output(k, i, r[w & 255u]);
-        else if (at == 2 && phase == 1 && i % p.len == 0)
-            store_output(k, i / p.len, r[w & 255u]);
-    }
+        store_output(k, i, r[prog[3 + k]]);
 }

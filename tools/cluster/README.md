@@ -44,7 +44,13 @@ GATEWAY` copies the working tree (uncommitted changes included) to
 `~/torch-vulkan` there (or `TORCH_VULKAN_DIR`: a name under `~`, or an
 absolute path such as `$CLUSTER_TREES/NAME` for a second copy) and rebuilds
 it with `build.sh` (log in the copy's `build.log`, ending with
-`build exit N`).
+`build exit N`). The copy then matches the working tree: files an earlier
+sync copied that this one does not (deleted, or another branch's) are
+removed, while the venv, build outputs, logs, results and other files the
+sync never copied are kept (the list is in the copy's `.sync-files`).
+`build.sh` removes the old extension before building, and `sync.sh --build`
+exits with the build's status, so a failed build leaves nothing stale for
+tests to import.
 
 ## Running shards
 

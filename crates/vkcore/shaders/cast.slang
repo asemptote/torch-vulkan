@@ -50,7 +50,7 @@ SV load(SRC x) { return x; }
 #if defined(DST_f16)
 #include "_half.slang"  // (pragma once)
 typedef float DV;
-DST store(float f) { return to_half(f); }
+DST store(float f) { return narrow_f16(f); }
 #elif defined(DST_bf16)
 typedef float DV;
 DST store(float f)

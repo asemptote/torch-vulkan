@@ -319,6 +319,13 @@ fn device_name() -> PyResult<String> {
     Ok(py_runtime()?.ctx.device_name.clone())
 }
 
+/// The current device's PCI vendor ID (0x1002 AMD, 0x10DE NVIDIA, 0x8086
+/// Intel, ...).
+#[pyfunction]
+fn vendor_id() -> PyResult<u32> {
+    Ok(py_runtime()?.ctx.vendor_id)
+}
+
 /// Every Vulkan device the loader finds, as (name, kind) in its order,
 /// without starting torch-vulkan's device (`TORCH_VK_DEVICE` counts in it).
 #[pyfunction]
@@ -473,6 +480,7 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(barrier_mode, m)?)?;
     m.add_function(wrap_pyfunction!(set_barrier_mode, m)?)?;
     m.add_function(wrap_pyfunction!(device_name, m)?)?;
+    m.add_function(wrap_pyfunction!(vendor_id, m)?)?;
     m.add_function(wrap_pyfunction!(physical_devices, m)?)?;
     m.add_function(wrap_pyfunction!(dispatch_count, m)?)?;
     m.add_function(wrap_pyfunction!(record_fallback, m)?)?;

@@ -643,6 +643,14 @@ const char* accum_label(at::ScalarType t) {
   }
 }
 
+// segreduce's instance for dst and vals of type t: accum_label's, or for
+// float16 and bfloat16 the 16-bit instances, which fold in float32 and round
+// once, as the float32 kernel on widened copies did (M170).
+const char* seg_label(at::ScalarType t) {
+  if (t == at::kHalf || t == at::kBFloat16) return storage_label(t);
+  return accum_label(t);
+}
+
 // Also bool, the small types (through their widened type) and, for sums,
 // complex (through the real and imaginary parts).
 bool accum_supported(at::ScalarType t, bool sum_only) {
@@ -689,7 +697,7 @@ void accumulate(const at::Tensor& dst_view, const at::Tensor& offsets, const at:
     return;
   }
   at::ScalarType t = dst_view.scalar_type();
-  if (accum_label(t) == nullptr) {
+  if (seg_label(t) == nullptr) {
     // The whole storage as a flat tensor, so that dst_view's strides and
     // offset (and the offsets) carry over to a widened or real copy.
     int64_t itemsize = static_cast<int64_t>(dst_view.element_size());
@@ -729,18 +737,19 @@ void accumulate(const at::Tensor& dst_view, const at::Tensor& offsets, const at:
   p.n = static_cast<uint32_t>(n);
   uint32_t groups = 0;
   check(vkt_grid_1d(p.n, &groups, &p.stride));
-  dispatch(std::string("segreduce_") + accum_label(dst_view.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
+  dispatch(std::string("segreduce_") + seg_label(dst_view.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
 }
 
 // result[k] = sum of vals' rows i with keys[i] == k, in i order (as the
 // CPU's sequential loops): keys [T] int64 (outside [0, num_rows): skipped),
-// vals [T, W] float32/float64 contiguous; result [num_rows, W]. One sort of
-// the T keys, then segreduce over rows of W; scale_by_count scales each row
+// vals [T, W] float contiguous (16-bit: folded in float32, rounded once);
+// result [num_rows, W] of vals' dtype. One sort of the T keys, then
+// segreduce over rows of W; scale_by_count scales each row
 // by 1 / (its key's count). (embedding's backward; grid_sampler's backward
 // through the torch_vulkan::sum_rows_by_key op)
 at::Tensor sum_rows_by_key(const at::Tensor& keys, const at::Tensor& vals, int64_t num_rows, bool scale_by_count) {
   TORCH_CHECK(keys.dim() == 1 && vals.dim() == 2 && vals.size(0) == keys.size(0) && num_rows >= 0 &&
-                  (keys.scalar_type() == at::kLong) && accum_label(vals.scalar_type()) != nullptr &&
+                  (keys.scalar_type() == at::kLong) && seg_label(vals.scalar_type()) != nullptr &&
                   at::isFloatingType(vals.scalar_type()) && is_vk(keys) && is_vk(vals),
               "sum_rows_by_key: expected int64 keys [T] and float vals [T, W] on vk, got ", keys.sizes(), " ",
               keys.scalar_type(), " and ", vals.sizes(), " ", vals.scalar_type());
@@ -769,7 +778,7 @@ at::Tensor sum_rows_by_key(const at::Tensor& keys, const at::Tensor& vals, int64
     p.scale_by_count = scale_by_count ? 1u : 0u;
     uint32_t groups = 0;
     check(vkt_grid_1d(static_cast<uint64_t>(n * width), &groups, &p.stride));
-    dispatch(std::string("segreduce_") + accum_label(v.scalar_type()), {op::SEGREDUCE_SUM, 0u}, p, groups);
+    dispatch(std::string("segreduce_") + seg_label(v.scalar_type()), {op::SEGREDUCE_SUM, 0u}, p, groups);
   }
   return result.narrow(0, 0, num_rows);
 }
@@ -783,14 +792,17 @@ at::Tensor sum_rows_by_key_op(const at::Tensor& keys, const at::Tensor& vals, in
 // padding_idx (or indices out of range); scale_grad_by_freq scales each row
 // by 1 / (its index's count). One sort of the indices (not of every
 // element's offset, as index_put_ with accumulate would), then segreduce
-// over rows. PyTorch's decomposition took ~70 kernels.
+// over rows. PyTorch's decomposition took ~70 kernels. 16-bit grad_output:
+// read as it is and the result rounded once (M170), not widened copies.
 at::Tensor embedding_dense_backward(const at::Tensor& grad_output, const at::Tensor& indices, int64_t num_weights,
                                     int64_t padding_idx, bool scale_grad_by_freq) {
   at::TensorArg indices_arg(indices, "indices", 2);
   at::checkScalarTypes("embedding_backward", indices_arg, {at::kLong, at::kInt});
   at::ScalarType t = grad_output.scalar_type();
   int64_t n = indices.numel(), width = grad_output.dim() > 0 ? grad_output.size(-1) : 1;
-  bool kernel = is_vk(grad_output) && is_vk(indices) && (t == at::kFloat || (t == at::kDouble && vkt_has_float64())) &&
+  bool kernel = is_vk(grad_output) && is_vk(indices) &&
+                (t == at::kFloat || (t == at::kDouble && vkt_has_float64()) ||
+                 (at::isReducedFloatingType(t) && seg_label(t) != nullptr)) &&
                 grad_output.dim() > 0 && n * width < kKernelOffsets && num_weights >= 0 &&
                 (num_weights + 1024) * width < kKernelOffsets;  // (sum_rows_by_key's offsets)
   if (!kernel) {
@@ -813,7 +825,7 @@ bool accumulate_rows(const at::Tensor& dst, const at::Tensor& offsets, const at:
   at::ScalarType t = dst.scalar_type();
   int64_t n = offsets.numel();
   if (at::isComplexType(t) || n * width >= kKernelOffsets || !offsets_fit(dst)) return false;
-  if (accum_label(t) == nullptr) {
+  if (seg_label(t) == nullptr) {
     // (bool as int32, the small types widened, as accumulate)
     at::ScalarType wide = t == at::kBool ? at::kInt : widened(t);
     if (accum_label(wide) == nullptr) return false;
@@ -834,7 +846,7 @@ bool accumulate_rows(const at::Tensor& dst, const at::Tensor& offsets, const at:
   p.width = static_cast<uint32_t>(width);
   uint32_t groups = 0;
   check(vkt_grid_1d(static_cast<uint64_t>(n * width), &groups, &p.stride));
-  dispatch(std::string("segreduce_") + accum_label(t), {op, include_self ? 1u : 0u}, p, groups);
+  dispatch(std::string("segreduce_") + seg_label(t), {op, include_self ? 1u : 0u}, p, groups);
   return true;
 }
 
@@ -963,7 +975,7 @@ bool scatter_accumulate(const at::Tensor& self, int64_t dim, const at::Tensor& i
 // 100k x 64 index_add took 270 ms, nearly all of it that sort (#167).
 bool accumulate_rows(const at::Tensor& out, int64_t dim, const at::Tensor& index, const at::Tensor& source,
                      uint32_t op, bool include_self) {
-  if (out.dim() == 0 || !out.is_contiguous() || accum_label(out.scalar_type()) == nullptr ||
+  if (out.dim() == 0 || !out.is_contiguous() || seg_label(out.scalar_type()) == nullptr ||
       source.dim() != out.dim() || !storage_fits(out)) {
     return false;
   }
@@ -993,7 +1005,7 @@ bool accumulate_rows(const at::Tensor& out, int64_t dim, const at::Tensor& index
   p.width = static_cast<uint32_t>(width);
   uint32_t groups = 0;
   check(vkt_grid_1d(static_cast<uint64_t>(k * width), &groups, &p.stride));
-  dispatch(std::string("segreduce_") + accum_label(out.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
+  dispatch(std::string("segreduce_") + seg_label(out.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
   return true;
 }
 
@@ -1189,6 +1201,38 @@ at::Tensor& index_reduce_out(const at::Tensor& self, int64_t dim, const at::Tens
   return out;
 }
 
+struct BincountParams {
+  uint64_t x, partial, counts;
+  uint32_t n, bins, groups, pad;
+};
+static_assert(sizeof(BincountParams) == 40, "must match shaders/bincount.slang");
+constexpr int64_t kCountBinsMax = 4096;  // MAX_BINS in shaders/bincount.slang
+
+// The counts [bins] (int32) of the values of v (int32 or int64) in [0, bins),
+// bins <= kCountBinsMax, by shaders/bincount.slang (M132); values outside
+// are not counted.
+at::Tensor count_bins(const at::Tensor& v_in, int64_t bins) {
+  at::Tensor v = v_in.scalar_type() == at::kInt || v_in.scalar_type() == at::kLong ? v_in.reshape({-1}).contiguous()
+                                                                                   : v_in.reshape({-1}).to(at::kInt);
+  int64_t n = v.numel();
+  at::Tensor counts = at::empty({bins}, v.options().dtype(at::kInt));
+  // a workgroup per 16384 values, at most 256 (the second dispatch sums
+  // the workgroups' counts per bin)
+  uint32_t groups = static_cast<uint32_t>(std::clamp<int64_t>((n + 16383) / 16384, 1, 256));
+  at::Tensor partial = at::empty({groups, bins}, v.options().dtype(at::kInt));
+  BincountParams p{};
+  p.x = gpu_address(v);
+  p.partial = gpu_address(partial);
+  p.counts = gpu_address(counts);
+  p.n = static_cast<uint32_t>(n);
+  p.bins = static_cast<uint32_t>(bins);
+  p.groups = groups;
+  std::string kernel = v.scalar_type() == at::kLong ? "bincount_i64" : "bincount_i32";
+  dispatch(kernel, {0u}, p, groups);
+  dispatch(kernel, {1u}, p, static_cast<uint32_t>((bins + 255) / 256));
+  return counts;
+}
+
 at::Tensor bincount(const at::Tensor& self, const std::optional<at::Tensor>& weights, int64_t minlength) {
   TORCH_CHECK(minlength >= 0, "minlength should be >= 0");
   reject_dtype("bincount", self.scalar_type(), at::isFloatingType(self.scalar_type()) || self.scalar_type() == at::kBool);
@@ -1206,6 +1250,9 @@ at::Tensor bincount(const at::Tensor& self, const std::optional<at::Tensor>& wei
   at::Tensor bounds = at::stack({self.min(), self.max()}).to(at::kLong).cpu();
   TORCH_CHECK(bounds[0].item<int64_t>() >= 0, "bincount only supports 1-d non-negative integral inputs.");
   int64_t size = std::max(bounds[1].item<int64_t>() + 1, minlength);
+  if (!has_w && size <= kCountBinsMax && self.numel() < (int64_t(1) << 31)) {
+    return count_bins(self, size).to(at::kLong);
+  }
   at::Tensor out = at::zeros({size}, self.options().dtype(dtype));
   at::Tensor values = has_w ? *weights : at::ones({self.numel()}, self.options().dtype(dtype));
   at::Tensor dst_view = out.as_strided({self.numel()}, {0});
@@ -1248,13 +1295,22 @@ at::Tensor& histc_out(const at::Tensor& self, int64_t bins, const at::Scalar& mi
   if (self.numel() == 0) {
     return out;
   }
-  // Bin b holds edges[b] <= x < edges[b + 1]; x == max goes in the last bin.
-  at::Tensor edges = at::linspace(lo, hi, bins + 1, self.options());
+  // The CPU's bin (its histc kernel's linear interpolation): x in
+  // [lo, hi] goes in bin trunc((x - lo) * bins / (hi - lo)), in x's dtype
+  // and in that order (elementwise ops round as the CPU's: M132), and
+  // x == hi in the last.
   at::Tensor x = self.reshape({-1});
-  at::Tensor last = edges.narrow(0, bins, 1), first = edges.narrow(0, 0, 1);
-  at::Tensor bucket = at::searchsorted(edges, x, false, /*right=*/true) - 1;
-  bucket = at::where(at::eq(x, last), at::full_like(bucket, bins - 1), bucket);
+  at::Tensor first = at::scalar_tensor(lo, self.options()), last = at::scalar_tensor(hi, self.options());
+  at::Tensor bucket = at::div(at::mul(at::sub(x, first), static_cast<double>(bins)), at::sub(last, first)).to(at::kLong);
+  bucket = at::clamp_max(bucket, bins - 1);
   at::Tensor keep = at::logical_and(at::ge(x, first), at::le(x, last));
+  // counted without a sort where the counts are exact in out's dtype (the
+  // CPU adds ones in it)
+  int64_t exact = t == at::kDouble ? (int64_t(1) << 53) : t == at::kFloat ? (int64_t(1) << 24) : 0;
+  if (bins <= kCountBinsMax && x.numel() <= exact) {
+    out.copy_(count_bins(at::where(keep, bucket, at::full_like(bucket, -1)), bins));
+    return out;
+  }
   at::Tensor offsets = at::masked_select(bucket, keep) * out.stride(0);  // (elements apart in out)
   at::Tensor dst_view = out.as_strided({offsets.numel()}, {0});
   accumulate(dst_view, offsets, at::ones({offsets.numel()}, out.options()), op::SEGREDUCE_SUM, true);
@@ -1269,12 +1325,12 @@ at::Tensor histc(const at::Tensor& self, int64_t bins, const at::Scalar& min, co
 
 // ---------------------------------------------------------------- nonzero, masked_select, masked_scatter_
 
-struct NonzeroParams {
-  uint64_t mask, csum, out;
-  uint32_t n, ndim, stride, pad;
+struct CompactParams {
+  uint64_t mask, counts, out;
+  uint32_t n, ndim, tiles, groups;
   uint32_t size[8];
 };
-static_assert(sizeof(NonzeroParams) == 72, "must match shaders/nonzero.slang");
+static_assert(sizeof(CompactParams) == 72, "must match shaders/compact.slang");
 
 at::Tensor& nonzero_out(const at::Tensor& self, at::Tensor& out) {
   TORCH_CHECK(self.device() == out.device(), "Expected all tensors to be on the same device, but found at least two "
@@ -1301,32 +1357,38 @@ at::Tensor& nonzero_out(const at::Tensor& self, at::Tensor& out) {
   int64_t ndim = self.dim();
   // (a cast to bool is x != 0, for every dtype: uint8 masks too)
   at::Tensor mask = self.to(at::kBool).contiguous().reshape({-1});
-  int64_t count = 0;
-  at::Tensor csum;
-  if (mask.numel() > 0) {
-    csum = at::cumsum(mask, 0, at::kLong);
-    count = csum[-1].item<int64_t>();
+  TORCH_CHECK(mask.numel() < kKernelOffsets, "torch_vulkan: nonzero of more than 2^31 elements");
+  if (mask.numel() == 0) {
+    at::native::resize_output(out, {0, ndim});
+    return out;
   }
+  // Each tile's count, their prefix and total, then each tile writes its
+  // elements' coordinates in order (shaders/compact.slang, M136).
+  constexpr int64_t kTile = 4096;  // TILE in shaders/compact.slang
+  int64_t tiles = (mask.numel() + kTile - 1) / kTile;
+  at::Tensor counts = at::empty({tiles + 1}, mask.options().dtype(at::kInt));
+  CompactParams p{};
+  p.mask = gpu_address(mask);
+  p.counts = gpu_address(counts);
+  p.n = static_cast<uint32_t>(mask.numel());
+  p.ndim = static_cast<uint32_t>(ndim);
+  p.tiles = static_cast<uint32_t>(tiles);
+  p.groups = static_cast<uint32_t>(std::min<int64_t>(tiles, 65535));
+  for (int64_t d = 0; d < ndim; ++d) {
+    p.size[d] = static_cast<uint32_t>(self.size(d));
+  }
+  dispatch("compact", {0u}, p, p.groups);
+  dispatch("compact", {1u}, p, 1u);
+  int64_t count = static_cast<uint32_t>(counts[tiles].item<int32_t>());
   at::native::resize_output(out, {count, ndim});
   if (count == 0 || ndim == 0) {
     return out;
   }
+  TORCH_CHECK(count * ndim < kKernelOffsets, "torch_vulkan: nonzero of 2^31 coordinates or more");
   // The kernel writes rows contiguously; use a temporary if out is strided.
   at::Tensor target = out.is_contiguous() ? out : at::empty({count, ndim}, out.options());
-  NonzeroParams p{};
-  p.mask = gpu_address(mask);
-  p.csum = gpu_address(csum);
   p.out = gpu_address_out(target);
-  TORCH_CHECK(mask.numel() < kKernelOffsets && count * ndim < kKernelOffsets,
-              "torch_vulkan: nonzero of more than 2^31 elements, or coordinates");
-  p.n = static_cast<uint32_t>(mask.numel());
-  p.ndim = static_cast<uint32_t>(ndim);
-  for (int64_t d = 0; d < ndim; ++d) {
-    p.size[d] = static_cast<uint32_t>(self.size(d));
-  }
-  uint32_t groups = 0;
-  check(vkt_grid_1d(p.n, &groups, &p.stride));
-  dispatch("nonzero", {}, p, groups);
+  dispatch("compact", {2u}, p, p.groups);
   if (!target.is_same(out)) {
     out.copy_(target);
   }

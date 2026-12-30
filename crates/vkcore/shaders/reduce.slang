@@ -72,6 +72,16 @@ A param(slot64 bits)
 // dims are strided and outputs are adjacent in memory (e.g. summing columns):
 // neighbouring threads then read neighbouring addresses.
 [vk::constant_id(3)] const int PER_THREAD = 0;
+// L > 0 (a power of 2 below 256): L threads per output, 256 / L outputs per
+// workgroup, for many outputs of a few dozen to a few hundred elements each
+// (e.g. ResNet's global pool, a mean over 7 x 7): a workgroup per output
+// leaves most of its 256 lanes idle and pays 8 barrier steps for each (M117).
+[vk::constant_id(4)] const int ROW_LANES = 0;
+// 1 (f16 and bf16 variants): the result written as T into the 16-bit result
+// itself, not as float32 for a narrowing copy (M117). Also on the last pass
+// of a multi-pass reduction (LEVEL0 = 0), whose input is then the float32
+// partials (M172).
+[vk::constant_id(5)] const int OUT16 = 0;
 
 #define OP_SUM REDUCE_SUM
 #define OP_PROD REDUCE_PROD
@@ -164,6 +174,17 @@ A load(T x, uint o)
     }
 }
 
+// Element idx of in, transformed: in the f16 and bf16 variants a later
+// pass (LEVEL0 = 0) reads the float32 partials of the pass before (M172).
+A fetch(int idx, uint o)
+{
+#if defined(T_f16) || defined(T_bf16)
+    if (LEVEL0 == 0)
+        return ((A*)p.in)[idx];
+#endif
+    return load(p.in[idx], o);
+}
+
 int offset(uint index, uint nd, uint4 sz, int4 st)
 {
     if (nd == 1) return int(index) * st[0];  // common case: no integer division
@@ -177,6 +198,19 @@ int offset(uint index, uint nd, uint4 sz, int4 st)
         }
     }
     return off;
+}
+
+// The result (or partial) for slot i of out.
+void put(uint i, A v)
+{
+#if defined(T_f16) || defined(T_bf16)
+    if (OUT16 != 0)
+    {
+        ((T*)p.out)[i] = store16(v);
+        return;
+    }
+#endif
+    p.out[i] = v;
 }
 
 A finish(A r)
@@ -204,8 +238,36 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             uint end = min((c + 1) * p.chunk, p.n_red);
             A acc = identity(), comp = A(0);
             for (uint i = c * p.chunk; i < end; i++)
-                accumulate(acc, comp, load(p.in[base + offset(i, p.rnd, p.rsz, p.rst)], o));
-            p.out[o * p.nchunks + c] = p.nchunks == 1 ? finish(acc) : acc;
+                accumulate(acc, comp, fetch(base + offset(i, p.rnd, p.rsz, p.rst), o));
+            put(o * p.nchunks + c, p.nchunks == 1 ? finish(acc) : acc);
+        }
+        return;
+    }
+    if (ROW_LANES != 0)
+    {
+        uint L = uint(ROW_LANES), per = WG / L;
+        uint lane = tid.x % L;
+        for (uint o0 = gid.x * per; o0 < p.n_out; o0 += p.ngroups * per)  // uniform per workgroup
+        {
+            uint o = o0 + tid.x / L;
+            A acc = identity(), comp = A(0);
+            if (o < p.n_out)
+            {
+                int base = offset(o, p.ond, p.osz, p.ost);
+                for (uint i = lane; i < p.n_red; i += L)
+                    accumulate(acc, comp, fetch(base + offset(i, p.rnd, p.rsz, p.rst), o));
+            }
+            sdata[tid.x] = acc;
+            GroupMemoryBarrierWithGroupSync();
+            for (uint s = L / 2; s > 0; s >>= 1)
+            {
+                if (lane < s)
+                    sdata[tid.x] = combine(sdata[tid.x], sdata[tid.x + s]);
+                GroupMemoryBarrierWithGroupSync();
+            }
+            if (lane == 0 && o < p.n_out)
+                put(o, finish(sdata[tid.x]));
+            GroupMemoryBarrierWithGroupSync();  // sdata is reused by the next outputs
         }
         return;
     }
@@ -217,7 +279,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         uint end = min((c + 1) * p.chunk, p.n_red);
         A acc = identity(), comp = A(0);
         for (uint i = c * p.chunk + tid.x; i < end; i += WG)
-            accumulate(acc, comp, load(p.in[base + offset(i, p.rnd, p.rsz, p.rst)], o));
+            accumulate(acc, comp, fetch(base + offset(i, p.rnd, p.rsz, p.rst), o));
         sdata[tid.x] = acc;
         GroupMemoryBarrierWithGroupSync();
         for (uint s = WG / 2; s > 0; s >>= 1)
@@ -227,7 +289,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             GroupMemoryBarrierWithGroupSync();
         }
         if (tid.x == 0)
-            p.out[w] = p.nchunks == 1 ? finish(sdata[0]) : sdata[0];
+            put(w, p.nchunks == 1 ? finish(sdata[0]) : sdata[0]);
         GroupMemoryBarrierWithGroupSync();  // sdata is reused by the next work item
     }
 }

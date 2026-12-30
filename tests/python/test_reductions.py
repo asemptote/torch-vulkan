@@ -229,6 +229,103 @@ def test_column_reductions_per_thread_mode(dtype):
         check(got, x.var(0), **red_tol(dtype, 3000))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64, torch.bool])
+@pytest.mark.parametrize("n", [1, 5, 33, 49, 100, 196, 500, 1023])
+def test_short_rows_a_few_threads_each(dtype, n):
+    # Many outputs of up to ~1000 elements each: reduce.slang's ROW_LANES
+    # mode, about 4 elements a thread (M117). Outputs that end mid-workgroup,
+    # rows read in place, strided (a channels-last mean over H, W) and over
+    # two dims, and every op.
+    rows = 777
+    x = make((rows, n), dtype)
+    if dtype == torch.int64:
+        x = x % 5 - 2
+    v = x.to("vk")
+    floats = dtype.is_floating_point
+    with on_gpu():
+        got = [v.sum(1), v.amax(1), v.amin(1, keepdim=True), v.any(1), v.all(1), v[::2].sum(-1)]
+        if floats:
+            got += [v.mean(1), v.var(1), v.std(1), torch.linalg.vector_norm(v, dim=1), v.abs().amax(1)]
+        else:
+            got += [v.prod(1)]
+    want = [x.sum(1), x.amax(1), x.amin(1, keepdim=True), x.any(1), x.all(1), x[::2].sum(-1)]
+    if floats:
+        xf = x.float()
+        want += [xf.mean(1).to(dtype), xf.var(1).to(dtype), xf.std(1).to(dtype),
+                 torch.linalg.vector_norm(xf, dim=1).to(dtype), x.abs().amax(1)]
+    else:
+        want += [x.prod(1)]
+    tol = red_tol(dtype, n) if dtype != torch.bfloat16 else dict(rtol=1e-2, atol=1e-2)
+    for i, (g, w) in enumerate(zip(got, want)):
+        if dtype == torch.bfloat16 and i in (0, 5):  # (the CPU sums bfloat16 in bfloat16 steps)
+            w = x.float().sum(1).to(dtype) if i == 0 else x[::2].float().sum(-1).to(dtype)
+        if n == 1 and i in (7, 8):  # (var of one element: NaN either way)
+            assert g.isnan().all() and w.isnan().all()
+            continue
+        check(g, w, **tol)
+    if floats:
+        # a channels-last [N, C, H, W]'s mean over H and W, and a sum over two dims
+        y = make((8, 64, 7, 7), dtype).contiguous(memory_format=torch.channels_last)
+        with on_gpu():
+            got = [y.to("vk").mean((-2, -1)), y.to("vk").contiguous().sum((0, 2))]
+        check(got[0], y.float().mean((-2, -1)).to(dtype), **tol)
+        check(got[1], y.float().sum((0, 2)).to(dtype), **(tol if dtype != torch.bfloat16 else dict(rtol=2e-2, atol=5e-2)))
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+@pytest.mark.parametrize("shape,dim", [((777, 49), 1), ((5, 300, 4), 1), ((3000, 300), 0), ((2, 70000), 1)])
+def test_16bit_reductions_write_their_16bit_result(dtype, shape, dim):
+    # A 16-bit reduction's 16-bit result is written by the reduction itself
+    # (reduce.slang's OUT16), not as float32 then narrowed: one launch for
+    # sum, mean, amax and vector norms, two for var and std (the mean first);
+    # a reduction in several passes writes its last as 16-bit too, reading
+    # the float32 partials (M117, M172). Values as the CPU's float32
+    # reduction rounded once.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage")
+    x = make(shape, torch.float32, 5).to(dtype)
+    v = x.to("vk")
+    xf = x.float()
+    passes = 2 if shape in ((2, 70000), (3000, 300)) else 1  # (column sums of 3000 in chunks)
+    for name, fn, base in [("sum", lambda t: t.sum(dim), 1), ("mean", lambda t: t.mean(dim), 1),
+                           ("amax", lambda t: t.amax(dim), 1), ("norm", lambda t: torch.linalg.vector_norm(t, dim=dim), 1),
+                           ("var", lambda t: t.var(dim), 2), ("std", lambda t: t.std(dim), 2)]:
+        before = tv._native.dispatch_count()
+        got = fn(v)
+        n = tv._native.dispatch_count() - before
+        assert got.dtype == dtype
+        want = fn(xf).to(dtype)
+        torch.testing.assert_close(got.cpu(), want, rtol=8e-3 if dtype == torch.bfloat16 else 1e-3, atol=1e-3)
+        limit = base * passes
+        assert n <= limit, (name, n)
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_multipass_reductions_bits(dtype):
+    # The last pass of a 16-bit reduction in several passes runs the 16-bit
+    # kernel on the float32 partials and rounds once (M172): the bits of the
+    # float32 reduction of the widened tensor, rounded, without its narrowing
+    # copy. Column sums (a Linear's bias gradient), long rows, and a mean.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage")
+    g = torch.Generator().manual_seed(7)
+    for shape, fn in [((4096, 256), lambda t: t.sum(0)), ((3000, 300), lambda t: t.sum(0)),
+                      ((2, 70000), lambda t: t.sum(1)), ((2, 70000), lambda t: t.mean(1)),
+                      ((8192, 64), lambda t: t.amax(0)), ((2, 70000), lambda t: torch.linalg.vector_norm(t, dim=1))]:
+        x = (torch.randn(shape, generator=g) * 4).to(dtype).to("vk")
+        fn(x)
+        before = tv._native.dispatch_count()
+        got = fn(x)
+        n16 = tv._native.dispatch_count() - before
+        xf = x.float()
+        before = tv._native.dispatch_count()
+        want = fn(xf)
+        n32 = tv._native.dispatch_count() - before
+        assert got.dtype == dtype
+        assert torch.equal(got.cpu().view(torch.int16), want.to(dtype).cpu().view(torch.int16)), shape
+        assert n16 <= n32, (shape, n16, n32)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("shape,dim", [((5, 300, 4), 1), ((7, 1000), 1), ((1000, 7), 0), ((3, 4, 5), 2)])
 def test_16bit_max_and_argmax_read_their_input_as_it_is(dtype, shape, dim):

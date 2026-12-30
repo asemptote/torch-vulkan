@@ -1,8 +1,7 @@
 """torch.compile backend "vk": element-wise ops fused into one kernel
 (python/torch_vulkan/_fusion.py, shaders/fused.slang; docs/log/M151), with
 a reduction of their last value over the innermost dims when one follows
-(shaders/fused_reduce.slang; docs/log/M152), and with the ops that use the
-reduced value after it (shaders/fused_norm.slang; docs/log/M153, M154)."""
+(shaders/fused_reduce.slang; docs/log/M152)."""
 
 import math
 import pathlib
@@ -15,6 +14,13 @@ import torch_vulkan
 from torch_vulkan import _fusion
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(autouse=True)
+def fusing(monkeypatch):
+    """Fusion on every device, Intel's too (where backend "vk" would run the
+    ops eagerly by default: docs/log/M198)."""
+    monkeypatch.setenv("TORCH_VK_FUSION", "1")
 
 
 @pytest.fixture
@@ -35,35 +41,14 @@ def made(monkeypatch):
 
 
 @pytest.fixture
-def norms(monkeypatch):
-    """The graphs' kernels when each has a normalisation in one kernel
-    (fused_norm), in order; else 0."""
-    counts = []
-    fuse = _fusion.fuse
-
-    def counting(gm):
-        n = fuse(gm)
-        has = any(node.target is torch.ops.torch_vulkan.fused_norm.default for node in gm.graph.nodes)
-        counts.append(n if has else 0)
-        return n
-
-    monkeypatch.setattr(_fusion, "fuse", counting)
-    torch._dynamo.reset()
-    yield counts
-    torch._dynamo.reset()
-
-
-@pytest.fixture
 def reductions(monkeypatch):
-    """The fused reductions each compiled graph got, in order (with or
-    without the ops after them)."""
+    """The fused reductions each compiled graph got, in order."""
     counts = []
     fuse = _fusion.fuse
-    ops = {torch.ops.torch_vulkan.fused_reduce.default, torch.ops.torch_vulkan.fused_norm.default}
 
     def counting(gm):
         n = fuse(gm)
-        counts.append(sum(node.target in ops for node in gm.graph.nodes))
+        counts.append(sum(node.target is torch.ops.torch_vulkan.fused_reduce.default for node in gm.graph.nodes))
         return n
 
     monkeypatch.setattr(_fusion, "fuse", counting)
@@ -74,6 +59,18 @@ def reductions(monkeypatch):
 
 def new_gelu(x):  # (GPT-2's, as Hugging Face writes it: seven element-wise ops)
     return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+
+@pytest.mark.parametrize("vendor, env, fused", [(0x1002, "", True), (0x10DE, "", True), (0x8086, "", False),
+                                                (0x8086, "1", True), (0x1002, "0", False)])
+def test_eager_where_fusion_does_not_pay(made, monkeypatch, vendor, env, fused):
+    monkeypatch.setenv("TORCH_VK_FUSION", env)
+    monkeypatch.setattr(_fusion._native, "vendor_id", lambda: vendor)
+    x = torch.randn(4, 96, device="vk")
+    assert _fusion.fusion_pays([x]) == fused
+    y = torch.compile(new_gelu, backend="vk")(x)
+    assert made == ([1] if fused else [])  # (eagerly: fuse() never runs)
+    torch.testing.assert_close(y, new_gelu(x))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
@@ -205,7 +202,7 @@ def test_kernel_takes_every_op_the_pass_makes():
     import re
 
     source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
-    cases = set(re.findall(r"case ((?:UNARY|BINARY|COMPARE)_\w+):", source))
+    cases = set(re.findall(r"(?:case |_CASE\()((?:UNARY|BINARY|COMPARE)_\w+)[:)]", source))
     made = set()
     x = torch.fx.Node.__new__(torch.fx.Node)  # (a stand-in operand)
     for op, spec in _fusion._OPS.items():
@@ -217,6 +214,30 @@ def test_kernel_takes_every_op_the_pass_makes():
             if r is not None and r[1] is not None:
                 made.add(r[1])
     assert made and made <= cases, made - cases
+
+
+def _kernel_cases(prefix):
+    import re
+
+    source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
+    return sorted(set(re.findall(r"(?:case |_CASE\()(" + prefix + r"_\w+)[:)]", source)))
+
+
+@pytest.mark.parametrize("name", _kernel_cases("UNARY") + _kernel_cases("BINARY"))
+def test_each_op_alone(name):
+    # Each pipeline keeps only its program's ops (docs/log/M199): an op the
+    # host left out of the set would return its first operand unchanged.
+    codes = torch_vulkan._native.opcodes()
+    torch.manual_seed(0)
+    x = torch.randn(256, device="vk") * 4
+    y = torch.randn(256, device="vk") * 4
+    kind = 0 if name.startswith("UNARY") else 1
+    head = [2, 1, 1, 2, 0, 0, 0] + [0] * 8 + [1] * 8 + [1] * 8 + [0]
+    bits_half = 0x3F000000  # (0.5: alpha, beta for the ops that take them)
+    program = head + [kind, codes[name], 2, 0, 1, 0, bits_half, 0x3F800000, 0]
+    (out,) = torch.ops.torch_vulkan.fused_elementwise([x, y], program, [256], 1, torch.float32)
+    same = (out == x) | (out.isnan() & x.isnan())
+    assert not bool(same.all()), f"{name} returned its operand: left out of the pipeline's ops"
 
 
 def test_on_the_second_device():
@@ -249,7 +270,7 @@ def rms_norm(x, w, eps=1e-6):  # (LLaMA's, as Hugging Face writes it)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
-def test_rms_norm_forward_and_backward(reductions, norms, dtype):
+def test_rms_norm_forward_and_backward(reductions, dtype):
     if dtype != torch.float32 and not torch_vulkan._native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[dtype]:
         pytest.skip("no 16-bit storage on this device")
     torch.manual_seed(0)
@@ -260,8 +281,6 @@ def test_rms_norm_forward_and_backward(reductions, norms, dtype):
     y = torch.compile(rms_norm, backend="vk")(xc, wc)
     y.backward(g)
     assert reductions[0] == 1 and reductions[1] >= 1  # (the mean of squares; the backward's row sums)
-    assert norms[0] == 1  # (the forward: one kernel, saving rsqrt's rows for the backward)
-    assert norms[1] == 2  # (the backward: one more, for the products the weight's gradient sums)
     x32, w32 = x.float().requires_grad_(True), w.float().requires_grad_(True)
     y32 = rms_norm(x32, w32)
     y32.backward(g.float())
@@ -314,45 +333,10 @@ def test_reduce_op_directly():
     torch.testing.assert_close(total, (x * v).sum(-1))
 
 
-def test_rms_norm_inference_is_one_kernel(norms):
-    x = torch.randn(64, 300, device="vk")
-    w = torch.randn(300, device="vk")
-    with torch.no_grad():
-        torch.testing.assert_close(torch.compile(rms_norm, backend="vk")(x, w), rms_norm(x, w))
-    assert norms == [1]
-
-
-def test_softmax_numerator_and_row_outputs(norms):
-    # (no ops on the maximum alone: the second pass uses it directly; the
-    # maximum and a row's value are also outputs)
-    def f(x, y):
-        m = torch.amax(x * y, -1, keepdim=True)
-        e = torch.exp(x - m)
-        return e, m, -m
-
-    x = torch.randn(40, 3, 70, device="vk")
-    y = torch.randn(40, 3, 70, device="vk")
-    for a, b in zip(torch.compile(f, backend="vk")(x, y), f(x, y)):
-        torch.testing.assert_close(a, b)
-    assert norms == [1]
-
-
-def test_layer_norm_as_ops():
-    # (a mean, then the centred values' mean of squares: two reductions, so
-    # the first normalisation fuses and the second follows)
-    def f(x, w, b):
-        c = x - x.mean(-1, keepdim=True)
-        return c * torch.rsqrt((c * c).mean(-1, keepdim=True) + 1e-5) * w + b
-
-    x = torch.randn(4, 50, 128, device="vk") * 3 + 1
-    w = torch.randn(128, device="vk")
-    b = torch.randn(128, device="vk")
-    torch.testing.assert_close(torch.compile(f, backend="vk")(x, w, b), f(x, w, b), atol=1e-5, rtol=1e-5)
-
-
 def test_mean_backward_reads_the_rows(made):
     # (mean's backward expands the gradient's rows and divides: the expand is
-    # read as the rows, broadcast, and the division joins the run after it)
+    # read as the rows, broadcast, and the division joins the run after it:
+    # docs/log/M154)
     def f(x):
         return torch.tanh(x).mean(-1, keepdim=True)
 

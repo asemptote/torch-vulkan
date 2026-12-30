@@ -330,6 +330,10 @@ bool coop_matmul16(at::ScalarType t) {
   return use_coopmat(t);
 }
 
+uint32_t gemmsg_lanes() {
+  return subgroup_lanes(at::kFloat);
+}
+
 // Whether gemv4.slang takes every product with one to eight vectors: by
 // default everywhere but on NVIDIA and AMD GPUs (TORCH_VK_GEMV).
 bool gemv4_everywhere() {
@@ -907,6 +911,119 @@ bool gemm4s(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor& c_
   return true;
 }
 
+// gemm()'s float16 and bfloat16 products on shaders/gemmsg.slang's f16 and
+// bf16 instances, where the device runs gemmsg (subgroup_lanes) and has
+// 16-bit storage: the operands read as they are and the result written
+// rounded once, as the float32 product of widened copies that runs
+// otherwise, in one launch rather than four (M128). Products split along k
+// as the float32 one would be, into float32 partial sums that splitk's
+// 16-bit instance rounds once: two launches (M171).
+bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, const at::Tensor* cin, double alpha,
+              double beta) {
+  at::ScalarType t = c.scalar_type();
+  uint32_t lanes = subgroup_lanes(at::kFloat);
+  if (lanes == 0 || storage_label(t) == nullptr || a.scalar_type() != t || b.scalar_type() != t ||
+      (cin != nullptr && cin->scalar_type() != t) || c.size(0) > kMaxGroups) {
+    return false;
+  }
+  for (const at::Tensor* x : {&a, &b, &c, cin}) {
+    if (x != nullptr && (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31))) {
+      return false;
+    }
+  }
+  std::string kernel = std::string("gemmsg_") + storage_label(t);
+  if (vkt_kernel_subgroup_size(kernel.c_str()) != lanes) {
+    return false;
+  }
+  int64_t batch = c.size(0), m = c.size(1), n = c.size(2), k = a.size(2);
+  if (c.numel() == 0) {
+    return true;
+  }
+  int64_t tile_m = kSgThreads / lanes * kSgRows, tile_n = lanes * 4;
+  int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
+  if (sx > kMaxGroups || sy > kMaxGroups) {
+    return false;
+  }
+  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t splits = split_pieces(
+      long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
+                    long_k_pieces_sg(sg_groups)),
+      k, kc, kSgSplitAlign);
+  GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
+  p.alpha = pack_param(alpha, at::kFloat);  // (the kernel scales in float32)
+  p.beta = pack_param(beta, at::kFloat);
+  std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, 0u};
+  // (split as the float32 product would be: float32 partial sums, added up
+  // and rounded once by splitk's 16-bit instance, M171)
+  if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, at::kFloat)) {
+    return true;
+  }
+  dispatch(kernel, spec, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(batch));
+  return true;
+}
+
+int64_t gemm_piece();
+
+}  // namespace
+
+// c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k] and b [B, k, n] on
+// gemmsg.slang's 16-bit instances, with the bits of the float32 route on
+// widened copies, at::bmm(a, b).sum(0) rounded once: each product's float32
+// sums, split along k as the float32 product would be (M171) or whole (the
+// split mode's unscaled float32 sums, alpha being 1), into a float32 [B, m,
+// n] that sum(0) adds up in float32 and c's copy rounds once (the weight
+// gradients of pointwise convolutions, M192). False where the float32
+// product would take another route (gemm_vectors, gemv, pieces) or this
+// does not run; nothing is written then.
+bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c) {
+  at::ScalarType t = c.scalar_type();
+  uint32_t lanes = subgroup_lanes(at::kFloat);
+  if ((t != at::kHalf && t != at::kBFloat16) || lanes == 0 || storage_label(t) == nullptr || a.scalar_type() != t ||
+      b.scalar_type() != t || a.dim() != 3 || b.dim() != 3 || c.dim() != 2) {
+    return false;
+  }
+  int64_t batch = a.size(0), m = a.size(1), k = a.size(2), n = b.size(2), piece = gemm_piece();
+  if (batch == 0 || k == 0 || m <= 8 || n <= 8 || b.size(0) != batch || b.size(1) != k || c.size(0) != m ||
+      c.size(1) != n || batch > std::min(piece, kMaxGroups) || m > piece || n > piece) {
+    return false;
+  }
+  for (const at::Tensor* x : {&a, &b, &c}) {
+    if (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31)) {
+      return false;
+    }
+  }
+  std::string kernel = std::string("gemmsg_") + storage_label(t);
+  if (vkt_kernel_subgroup_size(kernel.c_str()) != lanes) {
+    return false;
+  }
+  int64_t tile_m = kSgThreads / lanes * kSgRows, tile_n = lanes * 4;
+  int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
+  if (sx > kMaxGroups || sy > kMaxGroups) {
+    return false;
+  }
+  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t splits = split_pieces(
+      long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
+                    long_k_pieces_sg(sg_groups)),
+      k, kc, kSgSplitAlign);
+  at::Tensor prod = at::empty({batch, m, n}, c.options().dtype(at::kFloat));
+  GemmParams p = gemm_params(a, b, prod, nullptr, 1.0, 0.0);
+  std::vector<uint32_t> spec = {0u, 0u};
+  if (splits > 1) {
+    if (!split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, prod, nullptr, 1.0, 0.0, at::kFloat)) {
+      return false;
+    }
+  } else {
+    p.kc = static_cast<uint32_t>(ceil_div(k, 32) * 32);  // (one piece: all of k)
+    spec[1] = 1;
+    dispatch(kernel, spec, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(batch));
+  }
+  c.copy_(prod.sum(0));
+  return true;
+}
+
+namespace {
+
 // gemm() for a product whose grid fits one dispatch (see gemm below).
 bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, const at::Tensor* cin, double alpha,
                 double beta) {
@@ -915,7 +1032,8 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
     return true;
   }
   if (c.scalar_type() == at::kHalf || c.scalar_type() == at::kBFloat16) {
-    return coop_gemm(a, b, c, cin, alpha, beta) || gemm4s(a, b, c, cin, alpha, beta);
+    return coop_gemm(a, b, c, cin, alpha, beta) || gemm4s(a, b, c, cin, alpha, beta) ||
+           gemmsg16(a, b, c, cin, alpha, beta);
   }
   if (c.scalar_type() == at::kFloat && coop_gemm(a, b, c, cin, alpha, beta)) {
     return true;  // (at torch.set_float32_matmul_precision's "high" or "medium")

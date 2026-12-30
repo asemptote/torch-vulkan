@@ -270,21 +270,23 @@ def _make_avg_pool(k):
         padding = [padding] if isinstance(padding, int) else padding
         _check_avg_pool(x, kernel_size, stride, padding, ceil_mode, divisor_override, k)
         ks, st, pd, out, _ = _avg_pool_setup(x, kernel_size, stride, padding, ceil_mode, k)
-        head = list(x.shape[:-k])
-        planes = x.reshape(math.prod(head), *_as_3d(list(x.shape[-k:]), 1)).to(_pool_dtype(x.dtype))
+        head, last = list(x.shape[:-k]), _pool_last(x, k)
+        planes = _pool_planes(x.to(_pool_kernel_dtype(x.dtype)), k, last)
         y = torch.ops.torch_vulkan.avg_pool_forward(
             planes, _as_3d(out, 1), _as_3d(ks, 1), _as_3d(st, 1), _as_3d(pd, 0), divisor_override or 0,
             count_include_pad, not x.is_floating_point())
-        return y.reshape(*head, *out).to(x.dtype).contiguous(memory_format=_pool_memory_format(x, k))
+        y = _pool_unplanes(y, head, k, last)
+        return y.to(x.dtype).contiguous(memory_format=_pool_memory_format(x, k))
 
     def backward(grad_output, x, kernel_size, stride, padding, ceil_mode, count_include_pad, divisor_override):
         ks, st, pd, out, _ = _avg_pool_setup(x, kernel_size, stride, padding, ceil_mode, k)
-        planes = math.prod(x.shape[:-k])
-        g = grad_output.reshape(planes, *_as_3d(list(grad_output.shape[-k:]), 1)).to(_pool_dtype(grad_output.dtype))
+        last = _pool_last(x, k)
+        g = _pool_planes(grad_output, k, last)
         gx = torch.ops.torch_vulkan.avg_pool_backward(
             g, _as_3d(list(x.shape[-k:]), 1), _as_3d(ks, 1), _as_3d(st, 1), _as_3d(pd, 0), divisor_override or 0,
             count_include_pad)
-        return gx.reshape(x.shape).to(grad_output.dtype).contiguous(memory_format=_pool_memory_format(x, k))
+        gx = _pool_unplanes(gx, list(x.shape[:-k]), k, last)
+        return gx.to(grad_output.dtype).contiguous(memory_format=_pool_memory_format(x, k))
 
     return forward, backward
 
@@ -358,19 +360,46 @@ def _pool_memory_format(x, k):
     return torch.contiguous_format
 
 
+def _pool_kernel_dtype(t):
+    """The dtype shaders/pool.slang takes `t` in: floats as they are (16-bit
+    ones computed in float32 inside, M116), integers in int64."""
+    return t if t.is_floating_point else torch.int64
+
+
+def _pool_last(x, k):
+    """Whether pool.slang reads batched x channels last, as it lies (M116)."""
+    return x.dim() == k + 2 and _pool_memory_format(x, k) != torch.contiguous_format
+
+
+def _pool_planes(t, k, last):
+    """t [..., *spatial] as pool.slang reads it: [planes, D, H, W], or for
+    `last` [N, D, H, W, C], a view of a channels-last t's memory."""
+    if last:
+        v = t.movedim(1, -1)
+        return v.unsqueeze(1) if k == 2 else v
+    return t.reshape(math.prod(t.shape[:-k]), *_as_3d(list(t.shape[-k:]), 1))
+
+
+def _pool_unplanes(y, head, k, last):
+    """pool.slang's result y back as [*head, *spatial]."""
+    if last:
+        return (y.squeeze(1) if k == 2 else y).movedim(-1, 1)
+    return y.reshape(*head, *y.shape[-k:])
+
+
 def _make_max_pool(k):
     """max_poolNd_with_indices: one thread per output (shaders/pool.slang)."""
     def forward(x, kernel_size, stride=(), padding=0, dilation=1, ceil_mode=False):
         ks, st, pd, dl = _pool_window(kernel_size, stride, padding, dilation, k)
         spatial = list(x.shape[-k:])
         out = [_checks._pooling_output_shape(spatial[d], ks[d], pd[d], st[d], dl[d], ceil_mode) for d in range(k)]
-        head = list(x.shape[:-k])
-        planes = x.reshape(math.prod(head), *_as_3d(spatial, 1)).to(_pool_dtype(x.dtype))
+        head, last = list(x.shape[:-k]), _pool_last(x, k)
+        planes = _pool_planes(x.to(_pool_kernel_dtype(x.dtype)), k, last)
         values, indices = torch.ops.torch_vulkan.max_pool_forward(
             planes, _as_3d(out, 1), _as_3d(ks, 1), _as_3d(st, 1), _as_3d(pd, 0), _as_3d(dl, 1))
         fmt = _pool_memory_format(x, k)
-        values = values.reshape(*head, *out).to(x.dtype).contiguous(memory_format=fmt)
-        return values, indices.reshape(*head, *out).contiguous(memory_format=fmt)
+        values = _pool_unplanes(values, head, k, last).to(x.dtype).contiguous(memory_format=fmt)
+        return values, _pool_unplanes(indices, head, k, last).contiguous(memory_format=fmt)
 
     return forward
 
@@ -380,13 +409,13 @@ def _make_max_pool_backward(k):
     outputs whose windows cover it (shaders/pool.slang), in output order."""
     def backward(grad_output, x, kernel_size, stride, padding, dilation, ceil_mode, indices):
         ks, st, pd, dl = _pool_window(kernel_size, stride, padding, dilation, k)
-        planes = math.prod(x.shape[:-k])
-        out = list(grad_output.shape[-k:])
-        g = grad_output.reshape(planes, *_as_3d(out, 1)).to(_pool_dtype(grad_output.dtype))
-        i = indices.reshape(planes, *_as_3d(out, 1))
+        last = _pool_last(x, k)
+        g = _pool_planes(grad_output, k, last)
+        i = _pool_planes(indices, k, last)
         gx = torch.ops.torch_vulkan.max_pool_backward(
             g, i, _as_3d(list(x.shape[-k:]), 1), _as_3d(ks, 1), _as_3d(st, 1), _as_3d(pd, 0), _as_3d(dl, 1))
-        return gx.reshape(x.shape).to(grad_output.dtype).contiguous(memory_format=_pool_memory_format(x, k))
+        gx = _pool_unplanes(gx, list(x.shape[:-k]), k, last)
+        return gx.to(grad_output.dtype).contiguous(memory_format=_pool_memory_format(x, k))
 
     return backward
 
