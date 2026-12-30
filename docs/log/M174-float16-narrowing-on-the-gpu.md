@@ -104,8 +104,25 @@ other agents' builds shared the machine (not its GPU).
 | gelu | 0.78 | 0.88 | 0.98 |
 | matmul 1024, sum, exp, where, clone | 0.96–1.04 | 0.96–1.12 | |
 
-HD 530: see the PR, retaken on an idle machine. A first run with other
-agents' jobs on the machine (load average 5–11) was too noisy to use.
+Intel HD 530, 5 alternating rounds on an idle machine (load average
+under 1), medians. A first run, while other agents' jobs had the
+machine's load average at 5–11, was too noisy and is not used.
+
+| op | sw | hw | hw / sw | f16 / bf16 before M173 → now |
+|---|--:|--:|--:|--:|
+| add | 3.01 | 2.55 | 0.85 | 1.43 → 1.11 |
+| softmax | 6.83 | 6.18 | 0.91 | 1.31 → 1.10 |
+| layer_norm | 5.11 | 4.71 | 0.92 | 1.52 → 1.21 |
+| exp | 6.08 | 5.65 | 0.93 | 1.14 → 1.04 |
+| matmul 1024 | 22.7 | 21.2 | 0.93 | 1.21 → 1.07 |
+| gelu | 8.21 | 7.76 | 0.94 | 1.10 → 1.02 |
+| sum(1) | 1.96 | 1.91 | 0.98 | 1.15 → 1.07 |
+| sum, where, mixed mul (f32 out), clone | | | 1.00 | |
+
+The last column covers M173 and this note together: "before" is
+software both ways. What remains on the HD 530 is mostly in ops that
+write float32 from float16 (`to float32` 1.16, through `cast.slang`'s
+bits widening, kept for its NaN payloads) and in reductions.
 
 ## Left
 
