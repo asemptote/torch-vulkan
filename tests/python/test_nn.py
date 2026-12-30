@@ -1716,6 +1716,57 @@ def test_elementwise_losses_in_one_kernel(name, dtype, reduction):
     torch.testing.assert_close(got.cpu(), fn(x, tb, reduction), **tol)
 
 
+_CONV16_CASES = [
+    # (input shape, weight shape, stride, padding, dilation, groups, transposed, bias)
+    ((2, 64, 14, 14), (64, 64, 3, 3), 1, 1, 1, 1, False, False),     # ResNet's 3 x 3 blocks
+    ((2, 64, 14, 14), (128, 64, 3, 3), 2, 1, 1, 1, False, True),     # stride 2, with a bias
+    ((2, 128, 4, 4), (128, 128, 3, 3), 1, 1, 1, 1, False, False),    # few positions, long k
+    ((2, 3, 32, 32), (16, 3, 7, 7), 2, 3, 1, 1, False, False),       # the stem
+    ((2, 32, 9, 9), (64, 32, 1, 1), 1, 0, 1, 1, False, True),        # 1 x 1
+    ((2, 32, 9, 9), (12, 32, 1, 1), 1, 0, 1, 1, False, False),       # 1 x 1, 12 outputs (pointwise in float32)
+    ((2, 32, 10, 10), (64, 8, 3, 3), 1, 1, 1, 4, False, False),      # grouped
+    ((2, 16, 10, 10), (16, 1, 3, 3), 1, 1, 1, 16, False, True),      # depthwise
+    ((2, 24, 11, 9), (48, 24, 3, 3), 2, 1, 2, 1, False, False),      # dilated
+    ((2, 32, 7, 7), (32, 16, 4, 4), 2, 1, 1, 1, True, True),         # transposed
+    ((2, 16, 50), (24, 16, 5), 1, 2, 1, 1, False, True),             # 1-D
+    ((1, 8, 6, 7, 5), (16, 8, 3, 3, 3), 1, 1, 1, 1, False, False),   # 3-D
+    ((1, 64, 16, 16), (64, 64, 3, 3), 1, 1, 1, 1, False, False),     # one sample
+]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("case", range(len(_CONV16_CASES)))
+def test_conv16_bits_of_the_float32_route(dtype, case):
+    # (M181: where 16-bit products run on gemmsg's 16-bit instances, a 16-bit
+    # convolution and its gradients keep their columns and products 16-bit,
+    # with the bits of the float32 route of widened copies they replace,
+    # rounded once; that is the route everywhere else too, but for
+    # cooperative matrices and Arm's gemm4s, whose 16-bit products sum
+    # differently)
+    if tv._native.capabilities() & (16 | 32) or "Mali" in tv._native.device_name():
+        pytest.skip("16-bit products on cooperative matrices or gemm4s")
+    xs, ws, stride, pad, dil, groups, transposed, use_bias = _CONV16_CASES[case]
+    gen = torch.Generator().manual_seed(case)
+    x = torch.randn(xs, generator=gen).to(dtype).to("vk")
+    w = (torch.randn(ws, generator=gen) / 4).to(dtype).to("vk")
+    co = ws[1] * groups if transposed else ws[0]
+    b = torch.randn(co, generator=gen).to(dtype).to("vk") if use_bias else None
+    k = len(xs) - 2
+    conv = torch.ops.aten.convolution
+    args = ([stride] * k, [pad] * k, [dil] * k, transposed, [0] * k, groups)
+    y = conv(x, w, b, *args)
+    y32 = conv(x.float(), w.float(), None if b is None else b.float(), *args).to(dtype)
+    assert torch.equal(y.cpu(), y32.cpu())
+    g = torch.randn(y.shape, generator=gen).to(dtype).to("vk")
+    mask = [True, True, use_bias]
+    got = torch.ops.aten.convolution_backward(g, x, w, [co] if use_bias else None, *args, mask)
+    want = torch.ops.aten.convolution_backward(g.float(), x.float(), w.float(), [co] if use_bias else None, *args,
+                                               mask)
+    for a, e, m in zip(got, want, mask):
+        if m:
+            assert a.dtype == dtype and torch.equal(a.cpu(), e.to(dtype).cpu())
+
+
 DIRECT_CONV_SCRIPT = r"""
 import os, torch, torch.nn.functional as F, torch_vulkan as tv
 if os.environ["TORCH_VK_CONV"] == "direct" and tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
