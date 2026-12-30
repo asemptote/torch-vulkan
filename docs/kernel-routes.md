@@ -198,7 +198,7 @@ cover each route by shape.
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
 `TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_SMALL`, `TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_LU_TALL`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
-`TORCH_VK_SVD_JACOBI`, `TORCH_VK_SVD_SMALL`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`, `TORCH_VK_TRSM_FUSED`, `TORCH_VK_LU_SOLVE_SMALL`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
+`TORCH_VK_SVD_JACOBI`, `TORCH_VK_SVD_SMALL`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`, `TORCH_VK_TRSM_FUSED`, `TORCH_VK_TRI_INV_SHARED`, `TORCH_VK_LU_SOLVE_SMALL`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
 (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`, `TORCH_VK_CUMBEST`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
