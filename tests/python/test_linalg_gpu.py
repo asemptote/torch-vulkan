@@ -357,11 +357,13 @@ def test_svd_empty_batch(shape):
 
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
-@pytest.mark.parametrize("shape,full", [((70, 40), False), ((40, 70), True), ((2, 64, 64), False), ((90, 50), True)])
+@pytest.mark.parametrize("shape,full", [((70, 40), False), ((40, 70), True), ((2, 64, 64), False), ((90, 50), True),
+                                        ((600, 60), False), ((70, 600), True)])
 def test_svd_bidiagonal(dtype, shape, full):
-    # from 32 columns up: bidiagonal reduction, the Golub-Kahan tridiagonal's
-    # divide and conquer, back-transforms; random, rank-deficient and zero
-    # matrices
+    # from 32 columns up: one-sided Jacobi with the sweeps in the kernel up to
+    # 64 columns and 2^15 entries (M182), else bidiagonal reduction, the
+    # Golub-Kahan tridiagonal's divide and conquer, back-transforms; random,
+    # rank-deficient and zero matrices
     m, n = shape[-2:]
     r = min(m, n) // 4
     lead = shape[:-2]
@@ -382,6 +384,24 @@ def test_svd_bidiagonal(dtype, shape, full):
         eye_v = torch.eye(Vh.shape[-2], dtype=dtype).expand(Vh.shape[:-2] + (Vh.shape[-2],) * 2)
         check_close(U.mH @ U, eye_u, real)
         check_close(Vh @ Vh.mH, eye_v, real)
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(70, 64, 64), (300, 10, 6), (5, 3, 1)])
+def test_svd_small_batches(dtype, shape):
+    # (one-sided Jacobi with the sweeps in the kernel, M182: 70 matrices of
+    # 64 x 64 take three dispatches of up to 8 sweeps each)
+    gen = make_complex if dtype.is_complex else make
+    a = gen(shape, dtype, 7)
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    with on_gpu():
+        U, S, Vh = torch.linalg.svd(a.to("vk"), full_matrices=False)
+    U, S, Vh = U.cpu(), S.cpu(), Vh.cpu()
+    check_close(S, torch.linalg.svdvals(a), real, 100)
+    check_close(U @ torch.diag_embed(S).to(dtype) @ Vh, a, real, 100)
+    eye = torch.eye(S.shape[-1], dtype=dtype).expand(S.shape[:-1] + (S.shape[-1],) * 2)
+    check_close(U.mH @ U, eye, real)
+    check_close(Vh @ Vh.mH, eye, real)
 
 
 @pytest.mark.parametrize("dtype", FLOATS)
@@ -409,17 +429,19 @@ def test_matrix_exp(dtype):
     check(got, torch.linalg.matrix_exp(a), **tol(dtype, 100))
 
 
-@pytest.mark.parametrize("switch,sel", [
+@pytest.mark.parametrize("switch,value,sel", [
     # (test_eigh_tridiagonal_large: QL in passes of bounded work, since one
     # dispatch of n ~ 1000 lost the device on the HD 530, #118)
-    ("TORCH_VK_EIGH_QL", "test_eigh_tridiagonal or test_eigh_blocked_scaled"),
-    ("TORCH_VK_SVD_JACOBI", "test_svd_bidiagonal"),
-], ids=["eigh_ql", "svd_jacobi"])
-def test_forced_routes(switch, sel):
+    ("TORCH_VK_EIGH_QL", "1", "test_eigh_tridiagonal or test_eigh_blocked_scaled"),
+    ("TORCH_VK_SVD_JACOBI", "1", "test_svd_bidiagonal"),
+    ("TORCH_VK_SVD_SMALL", "0", "test_svd or test_lstsq"),
+], ids=["eigh_ql", "svd_jacobi", "svd_rounds"])
+def test_forced_routes(switch, value, sel):
     # (the developer switches that force the other route for every size: QL
-    # instead of divide and conquer, Jacobi instead of bidiagonalisation,
-    # through the tests above that otherwise take the defaults; in a fresh
-    # process, as they are read once)
+    # instead of divide and conquer, Jacobi instead of bidiagonalisation, and
+    # Jacobi a dispatch per round, with bidiagonalisation from 32 columns
+    # (M182), through the tests above that otherwise take the defaults; in a
+    # fresh process, as they are read once)
     import os
     import subprocess
     import sys
@@ -428,7 +450,7 @@ def test_forced_routes(switch, sel):
         pytest.skip(f"{switch} is set: the tests above take the route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           f"({sel}) and not test_forced_routes"],
-                         env=dict(os.environ, **{switch: "1"}), capture_output=True, text=True, timeout=1200)
+                         env=dict(os.environ, **{switch: value}), capture_output=True, text=True, timeout=1200)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 

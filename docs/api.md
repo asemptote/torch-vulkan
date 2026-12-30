@@ -319,6 +319,7 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_EIGH_QL=1` | kernel | `eigh`: tridiagonal QL instead of divide and conquer for every size from 4 (Jacobi below). |
 | `TORCH_VK_EIGH_SMALL=0` | kernel | `eigh`: Jacobi for 3 x 3 matrices, and as the fallback should QL not converge, with a dispatch per half round and a check by the host after every sweep, instead of the sweeps in one kernel (`factor.slang`'s EIG_SMALL). |
 | `TORCH_VK_SVD_JACOBI=1` | kernel | `svd`: one-sided Jacobi instead of bidiagonalisation for every size. |
+| `TORCH_VK_SVD_SMALL=0` | kernel | `svd`: one-sided Jacobi with a dispatch per round of rotations and a check by the host after every sweep, and bidiagonalisation from 32 columns, instead of the sweeps in one kernel (`factor.slang`'s SVD_SMALL) for matrices of 3 to 64 columns and at most 2^15 entries. |
 | `TORCH_VK_LU_PANEL_ROWS=n` | kernel | LU panels of at most `n` rows (up to 256; default 128, 256 with 4 or more matrices) run on one workgroup per matrix (`getrf.slang`'s PANEL), taller ones with a dispatch per column (`0`: always the latter). |
 | `TORCH_VK_LU_GROUPS=n` | kernel | LU panels' column-per-dispatch STEPs on at most `n` workgroups per matrix, each taking as many 32-row chunks as that needs (default: the GPU's compute units, at least 16, for fewer than 4 matrices and no limit for more; 8 shared by the batch where the count is unknown). |
 | `TORCH_VK_QR_GROUPS=n` | kernel | QR panels on at most `n` workgroups per matrix, each taking as many 256-row chunks as that needs (default: as `TORCH_VK_LU_GROUPS`). |

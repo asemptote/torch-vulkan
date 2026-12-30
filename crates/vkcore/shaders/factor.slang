@@ -22,6 +22,11 @@
 //               column-major (column j at j * ld, V's at j * cols),
 //               rotate the two columns to make them orthogonal; the
 //               pair's |w_p^H w_q| / (|w_p| |w_q|) into aux2
+//   SVD_SMALL   one-sided Jacobi for small matrices, a workgroup per
+//               matrix: up to b sweeps of k rounds of SVD_ROUND's rotations
+//               (npairs pairs a round, from pairs), stopping once a sweep
+//               rotates no pair; then 1 (converged) into aux2 at z * saux2,
+//               which a later dispatch skips
 //   EIG_COLS    Jacobi eigenvalues, first half of a round: the rotation
 //               zeroing A[p, q] for each pair, applied to columns p, q of A
 //               and of V (at aux); the rotation into aux2
@@ -400,6 +405,101 @@ void svd_round(uint t, uint pair, uint z)
         T x = v[col_p * n + i], y = mul(ph, v[col_q * n + i]);
         v[col_p * n + i] = c * x - s * y;
         v[col_q * n + i] = s * x + c * y;
+    }
+}
+
+// SVD_SMALL: every round's pairs at once, L threads per pair, and the
+// sweeps in the kernel (#52 item 3): SVD_ROUND takes a dispatch per round
+// and a host read per sweep, most of the time for small matrices.
+void svd_small(uint t, uint z)
+{
+    T* w = p.a + z * p.sa;
+    T* v = p.aux + z * p.saux;
+    uint m = p.rows, n = p.cols, ld = p.ld, np = p.npairs;
+    if (re(p.aux2[z * p.saux2]) != R(0))
+        return;  // (uniform: converged in an earlier dispatch)
+    uint L = WG;
+    while (L > 1 && L * np > WG)
+        L >>= 1;
+    uint pi = t / L, lane = t % L;
+    for (uint sweep = 0; sweep < p.b; sweep++)
+    {
+        R worst = R(0);
+        for (uint r = 0; r < p.k; r++)
+        {
+            uint2 pq = pi < np ? p.pairs[r * np + pi] : uint2(n, n);
+            bool live = pq.x < n && pq.y < n;
+            uint col_p = live ? pq.x : 0, col_q = live ? pq.y : 0;
+            R alpha = R(0), beta = R(0);
+            T gamma = ZERO;
+            if (live)
+                for (uint i = lane; i < m; i += L)
+                {
+                    T x = w[col_p * ld + i], y = w[col_q * ld + i];
+                    alpha += norm2(x);
+                    beta += norm2(y);
+                    gamma += mul(cj(x), y);
+                }
+            rval[t] = alpha;
+            rval2[t] = beta;
+            sval[t] = gamma;
+            barrier();
+            for (uint st = L / 2; st > 0; st >>= 1)
+            {
+                if (lane < st)
+                {
+                    rval[t] += rval[t + st];
+                    rval2[t] += rval2[t + st];
+                    sval[t] += sval[t + st];
+                }
+                barrier();
+            }
+            alpha = rval[t - lane];
+            beta = rval2[t - lane];
+            gamma = sval[t - lane];
+            barrier();
+            // (every thread forms its pair's rotation, the idle ones from
+            // alpha = beta = 0: per-lane float64 divisions came out
+            // infinite in partly active SIMD threads on the UHD 620)
+            R g = mag(gamma);
+            bool negligible = alpha <= R(p.small) || beta <= R(p.small);
+            R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / sqrt(alpha * beta) : R(0);
+            worst = max(worst, off);
+            bool rotate = live && g != R(0) && off > R(p.tol);
+            R gs = g != R(0) ? g : R(1);
+#ifdef IS_COMPLEX
+            T ph = cj(gamma / gs);
+            R gr = gs;
+#else
+            T ph = T(1);
+            R gr = gamma != R(0) ? gamma : R(1);
+#endif
+            R zeta = (beta - alpha) / (R(2) * gr);
+            R tt = sign_of(zeta) / (abs(zeta) + sqrt(R(1) + zeta * zeta));
+            R c = R(1) / sqrt(R(1) + tt * tt), s = c * tt;
+            if (rotate)
+            {
+                for (uint i = lane; i < m; i += L)
+                {
+                    T x = w[col_p * ld + i], y = mul(ph, w[col_q * ld + i]);
+                    w[col_p * ld + i] = c * x - s * y;
+                    w[col_q * ld + i] = s * x + c * y;
+                }
+                for (uint i = lane; i < n; i += L)
+                {
+                    T x = v[col_p * n + i], y = mul(ph, v[col_q * n + i]);
+                    v[col_p * n + i] = c * x - s * y;
+                    v[col_q * n + i] = s * x + c * y;
+                }
+            }
+            AllMemoryBarrierWithGroupSync();  // (this round's columns before the next's)
+        }
+        if (reduce_max_real(t, worst) <= R(p.tol))
+        {
+            if (t == 0)
+                p.aux2[z * p.saux2] = ONE;
+            return;  // (uniform)
+        }
     }
 }
 
@@ -897,6 +997,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_CHOL_BLOCK: chol_block(t, gid.x); break;
     case FACTOR_LARFT: larft(t, gid.x); break;
     case FACTOR_SVD_ROUND: svd_round(t, gid.x, gid.y); break;
+    case FACTOR_SVD_SMALL: svd_small(t, gid.x); break;
     case FACTOR_EIG_COLS: eig_cols(t, gid.x, gid.y); break;
     case FACTOR_EIG_SMALL: eig_small(t, gid.x); break;
     case FACTOR_LDL: ldl(t, gid.x); break;

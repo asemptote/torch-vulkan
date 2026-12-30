@@ -333,6 +333,9 @@ bool use_gemv4(at::ScalarType t, int64_t ncol = 1);
 // device's cooperative matrices (shaders/gemmcm.slang), accumulating in
 // float32. linalg.cpp.
 bool coop_matmul16(at::ScalarType t);
+// Lanes of shaders/gemmsg.slang's float32 products, 0 where gemm() does not
+// use it (subgroup_lanes). linalg.cpp.
+uint32_t gemmsg_lanes();
 // gemmcm.slang's tile (its axis TILE label: l, m or s; BM and BN) for an
 // m x n product over k, as gemm() would choose it; where gemm() would split
 // k, the small tile if its tiles fill the GPU, else null (for kernels with
