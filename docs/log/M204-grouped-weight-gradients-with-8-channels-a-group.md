@@ -1,4 +1,4 @@
-# M195: grouped weight gradients with 8 channels a group
+# M204: grouped weight gradients with 8 channels a group
 
 Issue #161, after M194. ResNeXt-50 (32 × 4d)'s second stage has 256
 channels in 32 groups: 8 input and 8 output channels a group. Its weight

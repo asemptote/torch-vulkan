@@ -1,7 +1,7 @@
 // axis T: f32=float f16=float bf16=float
 //
 // gwgrp.slang's grouped weight gradient for groups of 8 input and 8 output
-// channels (ResNeXt-50's 256-channel layers), M195:
+// channels (ResNeXt-50's 256-channel layers), M204:
 //
 //   gw[g 8 + m, c, t] = sum_{n, o} gy[n, g 8 + m, o] x[n, g 8 + c, i(o, t)]
 //

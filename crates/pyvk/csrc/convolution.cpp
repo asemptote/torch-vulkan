@@ -971,7 +971,7 @@ at::Tensor conv_grouped_weight_grad_tiles(const at::Tensor& x_in, const at::Tens
   int64_t limit = grouped_weight_grad_limit();
   // Groups of 8 input and 8 output channels take gwgrp8.slang (8 rows, 72
   // columns a workgroup) before dwconv's MODE 2, by default on AMD and
-  // Intel, where it was measured faster (M195: MODE 2 rereads x and gy for
+  // Intel, where it was measured faster (M204: MODE 2 rereads x and gy for
   // every weight element; with 4 channels gwgrp8 was 2-3x slower than it);
   // TORCH_VK_GWG_SMALL=1 wherever this runs, =0 never.
   static const int small_env = [] {
