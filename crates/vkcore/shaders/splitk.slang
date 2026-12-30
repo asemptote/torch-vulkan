@@ -20,7 +20,7 @@ typealias P = float;
 #if defined(T_bf16)
 P widen(T x) { return to_f(x); }
 #else
-P widen(T x) { return f32_from_f16_bits(bits_of(x)); }
+P widen(T x) { return widen_f16(x); }
 #endif
 T narrow(P v) { return from_f(v); }
 P param(slot64 bits) { return slot_float(bits); }

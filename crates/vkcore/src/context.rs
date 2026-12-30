@@ -37,6 +37,12 @@ pub struct Capabilities {
     /// Shaders can ask for float64 NaN/inf/signed zero to be kept
     /// (SignedZeroInfNanPreserve): Mesa's ANV otherwise lowers 1.0 / NaN to 0.
     pub nan_preserve_f64: bool,
+    /// Float16 widened to float32 by the GPU's own conversion, with float16
+    /// denormals kept (DenormPreserve 16, allowed beside the 32- and 64-bit
+    /// modes the kernels declare); otherwise in software (docs/log/M173).
+    pub f16_widen_hw: bool,
+    /// Shaders can ask for float16 NaN/inf/signed zero to be kept.
+    pub nan_preserve_f16: bool,
     pub subgroup_size: u32,
     /// Subgroup operations available to compute shaders (none if compute is
     /// not among the device's subgroup stages).
@@ -615,6 +621,22 @@ fn disabled(what: &str) -> bool {
     std::env::var("TORCH_VK_DISABLE").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
 }
 
+/// Whether float16 can be widened by the GPU's conversion and still keep
+/// float16 denormals (docs/log/M173): float16 arithmetic and 16-bit storage,
+/// and a DenormPreserve 16 mode the device keeps beside the kernels' 32- and
+/// 64-bit DenormPreserve modes. Under 32_BIT_ONLY independence the 16- and
+/// 64-bit modes must be the same; under NONE all three must.
+fn f16_widen_hw(fc: &vk::PhysicalDeviceFloatControlsProperties, float_controls: bool, float16: bool, storage16: bool) -> bool {
+    let b = |v: vk::Bool32| v == vk::TRUE;
+    let (p16, p32, p64) = (b(fc.shader_denorm_preserve_float16), b(fc.shader_denorm_preserve_float32), b(fc.shader_denorm_preserve_float64));
+    let consistent = match fc.denorm_behavior_independence {
+        vk::ShaderFloatControlsIndependence::ALL => true,
+        vk::ShaderFloatControlsIndependence::TYPE_32_ONLY => p64,
+        _ => p32 && p64,
+    };
+    float_controls && float16 && storage16 && p16 && consistent && !disabled("denorm")
+}
+
 unsafe fn query_capabilities(
     entry: &ash::Entry,
     instance: &ash::Instance,
@@ -789,6 +811,9 @@ unsafe fn query_capabilities(
         denorm_preserve_f32: float_controls && b(fc.shader_denorm_preserve_float32) && !disabled("denorm"),
         denorm_preserve_f64: float_controls && b(fc.shader_denorm_preserve_float64) && !disabled("denorm"),
         nan_preserve_f64: float_controls && b(fc.shader_signed_zero_inf_nan_preserve_float64) && !disabled("nanpreserve"),
+        f16_widen_hw: f16_widen_hw(&fc, float_controls, b(f16i8.shader_float16) && !disabled("float16"), b(s16.storage_buffer16_bit_access))
+            && !disabled("f16hw"),
+        nan_preserve_f16: float_controls && b(fc.shader_signed_zero_inf_nan_preserve_float16) && !disabled("nanpreserve"),
         subgroup_size: sub.subgroup_size,
         subgroup_ops,
         subgroup_size_control,
