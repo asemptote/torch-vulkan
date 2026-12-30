@@ -126,7 +126,6 @@ def test_gelu_tanh_as_the_cpus_formula():
     assert_bitwise(got, 0.5 * x * (1 + t))
 
 
-
 @pytest.mark.skipif(not HAS_FLOAT64, reason="no float64 on this GPU")
 def test_mish_and_gelu_tanh_float64_as_the_cpus_formulas():
     # the same two formulas in float64, over vk's own correctly rounded exp,
@@ -143,6 +142,7 @@ def test_mish_and_gelu_tanh_float64_as_the_cpus_formulas():
         got = [F.mish(vx), F.gelu(vx, approximate="tanh")]
     for g_, w in zip(got, [x * mish_t, 0.5 * x * (1 + t)]):
         assert_bitwise(g_, w)
+
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
 def test_scatter_reduce_mean_bitwise(dtype):
