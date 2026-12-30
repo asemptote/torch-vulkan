@@ -19,6 +19,7 @@ as with inductor's fusion on CUDA.
 """
 
 import operator
+import os
 import struct
 
 import torch
@@ -27,7 +28,7 @@ from torch._functorch.aot_autograd import make_boxed_func
 
 from . import _native
 
-__all__ = ["vk", "fuse"]
+__all__ = ["vk", "fuse", "fusion_pays"]
 
 # (opcodes.txt: the codes shaders/fused.slang's ops take)
 _CODES = {}
@@ -521,8 +522,41 @@ def _compiler(gm, example_inputs):
     return make_boxed_func(gm.forward)
 
 
+# PCI vendor IDs of GPUs where fused kernels are slower than the ops they
+# replace, so backend "vk" runs the graph's ops as they are (docs/log/M198):
+# Intel's (the HD 530 ran GPT-2's GELU three to five times slower fused).
+_EAGER_VENDORS = {0x8086}
+
+
+def fusion_pays(example_inputs=()):
+    """Whether backend "vk" fuses on the device of the graph whose inputs are
+    `example_inputs` (the first "vk" tensor's device, else the current one):
+    not on Intel GPUs. ``TORCH_VK_FUSION=1`` fuses on every device,
+    ``TORCH_VK_FUSION=0`` on none."""
+    env = os.environ.get("TORCH_VK_FUSION", "")
+    if env in ("0", "1"):
+        return env == "1"
+    index = None
+    for t in example_inputs:
+        if isinstance(t, torch.Tensor) and t.device.type == "vk":
+            index = t.device.index
+            break
+    current = _native.current_device()
+    if index is None or index == current:
+        return _native.vendor_id() not in _EAGER_VENDORS
+    _native.set_device(index)
+    try:
+        return _native.vendor_id() not in _EAGER_VENDORS
+    finally:
+        _native.set_device(current)
+
+
 def vk(gm, example_inputs):
-    """The ``torch.compile`` backend (also registered as ``"vk"``)."""
+    """The ``torch.compile`` backend (also registered as ``"vk"``). Where
+    fused kernels do not pay (fusion_pays()), the graph's ops run as they
+    would eagerly, as with ``backend="eager"``."""
+    if not fusion_pays(example_inputs):
+        return gm.forward
     from torch._dynamo.backends.common import aot_autograd
     from torch._functorch.partitioners import min_cut_rematerialization_partition
 
