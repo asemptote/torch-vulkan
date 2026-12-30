@@ -507,6 +507,49 @@ bool lu_small(int64_t batch, int64_t m, int64_t n) {
   return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4 || amd);
 }
 
+struct GetrfSmallParams {
+  uint64_t a, piv, info;
+  uint32_t rows, cols, ld, sa, spiv, batch;
+};
+static_assert(sizeof(GetrfSmallParams) == 48, "must match shaders/getrf_small.slang");
+
+// SMALL with each step's pivot found by subgroup reductions (shaders/
+// getrf_small.slang; #52, M197): SMALL's results, two barriers a column in
+// place of SMALL's 3 + log2(rows). By default on Intel GPUs for 4 or more
+// matrices of 17 to 32 rows and at most as many columns, which took PANEL
+// (not wider ones, whose results would change: PANEL's route updates the
+// columns right of its panel by products, which round differently from
+// SMALL's elimination of the whole width, getf2's): lu_factor of 4096 32 x 32
+// matrices on the HD 530 in 0.34 of PANEL's time in float32, 0.52 in
+// float64, 0.49 in complex64 and 0.47 in complex128 (SMALL as it is: 0.54
+// and 0.75 in float32 and float64). Elsewhere unmeasured as a default (AMD
+// takes SMALL, M196). It needs subgroups of a size the pipeline can require,
+// with votes and arithmetic (kernels.rs). TORCH_VK_LU_SMALL_SG=0 turns it
+// off; =1 takes it wherever it can run, for matrices of at most 64 rows and
+// columns (more than 32: 16 columns a thread, which spill on the HD 530);
+// =tree as =1 with each pivot from SMALL's tree (tests).
+int lu_small_sg_env() {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SMALL_SG");
+    if (e == nullptr || *e == '\0') return -1;
+    return std::string(e) == "tree" ? 2 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  return env;
+}
+
+bool lu_small_sg(at::ScalarType t, int64_t batch, int64_t m, int64_t n) {
+  int env = lu_small_sg_env();
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  if (env == 0 || (env < 0 && !intel) || m > kBlock || n > kBlock) {
+    return false;
+  }
+  if (env < 0 && (m > 32 || n > m || m <= 16 || batch < 4)) {
+    return false;
+  }
+  std::string name = std::string("getrf_small_") + dtype_label(t);
+  return vkt_kernel_subgroup_size(name.c_str()) > 0;
+}
+
 struct GetrfTallParams {
   uint64_t a, piv, info;
   uint32_t rows, ld, sa, k, b, spiv;
@@ -564,6 +607,25 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
   }
   std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
   uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
+  if (lu_small_sg(a.scalar_type(), B, m, n)) {
+    GetrfSmallParams g{gpu_address(r.lu), gpu_address(r.piv), gpu_address(r.info),
+                       static_cast<uint32_t>(m), static_cast<uint32_t>(n),
+                       static_cast<uint32_t>(r.lu.stride(1)), static_cast<uint32_t>(r.lu.stride(0)),
+                       static_cast<uint32_t>(kmax), bz};
+    int64_t np = 1, nc = 1;
+    while (np < m) np <<= 1;
+    while (nc < n) nc <<= 1;
+    // C columns per thread: 8 for float32, 4 for wider types (on the HD 530
+    // 8 and 16 took SMALL to SIMD8 in float64, half the threads in flight);
+    // C <= np as SMALL's
+    int64_t want = c10::elementSize(a.scalar_type()) == 4 ? 8 : 4;
+    int64_t cols = std::max(np * nc / 256, std::min<int64_t>({want, nc, np}));
+    int64_t per = 256 / (np * (nc / cols));  // matrices per workgroup
+    uint32_t tree = lu_small_sg_env() == 2 ? 1u : 0u;
+    dispatch(std::string("getrf_small_") + dtype_label(a.scalar_type()), {unit, static_cast<uint32_t>(cols), tree}, g,
+             static_cast<uint32_t>((B + per - 1) / per), 1u);
+    return r;
+  }
   if (lu_small(B, m, n)) {
     GetrfParams g{};
     g.a = gpu_address(r.lu);
