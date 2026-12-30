@@ -162,31 +162,18 @@ typedef half4 W4;
 W4 ldw(S4* q) { return bit_cast<half4>(loadAligned<8>(q)); }
 V4 widen(W4 v) { return float4(v); }
 #elif defined(T_bf16)
-// (bfloat16: the four values kept packed in two 32-bit words, as loaded,
-// and each value of a window widened from its word by one shift or mask:
-// as 16-bit vectors they took twice the instructions on the HD 530, whose
-// compiler moves and masks each 16-bit element, and spilled, M193)
-typedef uint2 W4;
-W4 ldw(S4* q) { return loadAligned<8>(q); }
+// (bfloat16: widened as loaded, M193: kept as 16-bit values, the HD 530's
+// compiler moved and masked each one per tap and spilled 14 of the
+// accumulators in the inner loop; packed in 32-bit words it did the same)
+typedef V4 W4;
+W4 ldw(S4* q) { return ld4(q); }
+V4 widen(W4 v) { return v; }
 #else
 typedef V4 W4;
 W4 ldw(S4* q) { return ld4(q); }
 V4 widen(W4 v) { return v; }
 #endif
 
-#if defined(T_bf16)
-// Value k of the 8 packed in a, b, widened (k even: the low half).
-float bf16_at(W4 a, W4 b, int k)
-{
-    uint d = k < 2 ? a.x : k < 4 ? a.y : k < 6 ? b.x : b.y;
-    return (k & 1) == 0 ? asfloat(d << 16) : asfloat(d & 0xffff0000u);
-}
-// Values s .. s + 3 of the 8 in a, b, widened.
-V4 widened_window(W4 a, W4 b, int s)
-{
-    return float4(bf16_at(a, b, s), bf16_at(a, b, s + 1), bf16_at(a, b, s + 2), bf16_at(a, b, s + 3));
-}
-#else
 // Values s .. s + 3 of the 8 in a, b.
 W4 window(W4 a, W4 b, int s)
 {
@@ -198,8 +185,6 @@ W4 window(W4 a, W4 b, int s)
         return W4(a.z, a.w, b.x, b.y);
     return W4(a.w, b.x, b.y, b.z);
 }
-V4 widened_window(W4 a, W4 b, int s) { return widen(window(a, b, s)); }
-#endif
 
 [shader("compute")]
 [numthreads(WX, WY, 1)]
@@ -252,7 +237,7 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                         V4 bv[NC];
                         [ForceUnroll]
                         for (int j = 0; j < NC; j++)
-                            bv[j] = widened_window(win[e4 + j], win[e4 + j + (s == 0 ? 0 : 1)], s);
+                            bv[j] = widen(window(win[e4 + j], win[e4 + j + (s == 0 ? 0 : 1)], s));
                         [ForceUnroll]
                         for (int i = 0; i < R; i++)
                         {
