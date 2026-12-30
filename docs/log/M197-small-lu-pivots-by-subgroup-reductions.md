@@ -176,7 +176,7 @@ float64. Forced on 4096 matrices (`=1`), against PANEL:
 | float32 | 176 | 218 (PANEL 231) | 310 (PANEL 349) |
 | float64 | 342 | 442 (PANEL 337) | 680 (PANEL 512) |
 | complex64 | 423 | 540 | 808 |
-| complex128 | – | 1489 | 2084 |
+| complex128 | â€“ | 1489 | 2084 |
 
 So it stays at 32 rows. The next thing to measure for 33 to 64 is a layout
 with two rows of 8 columns per thread, rather than one of 16.
