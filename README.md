@@ -135,6 +135,7 @@ Tested on:
 |---|---|---|
 | Intel UHD Graphics 620 | Intel, Windows | main development machine; unified memory, no copies between CPU and GPU |
 | Intel HD Graphics 530 | Mesa (ANV), Linux | validation layer clean |
+| AMD Radeon (RDNA2, integrated) | AMD, Windows | 64-lane subgroups; addresses passed as integers, working around the driver's pointers to 8- and 16-bit data (docs/log/M58) |
 | NVIDIA H100 NVL, L40S | NVIDIA, Linux | PyTorch's test files; float16 on tensor cores; [benchmarks against CUDA](benchmarks/results/) |
 | Arm Mali-G57 (Galaxy A13 5G) | Arm, Android (Termux) | Vulkan 1.1, no float64, no int64; the tests pass except where that phone's own CPU reference is wrong ([#13](https://github.com/asemptote/torch-vulkan/issues/13)) |
 | Mesa lavapipe | Mesa, Linux | CI, with the validation layer; PyTorch's test files |
@@ -287,7 +288,10 @@ The ones most often needed (all of them are in [docs/api.md](docs/api.md#environ
   `"vk"`. `backend="eager"` and `backend="aot_eager"` work (a forward and
   backward pass matches the CPU), without fusion; `backend="vk"` fuses runs
   of element-wise ops and the reductions after them only (docs/api.md).
-- **One device.**
+- **Several devices** (`TORCH_VK_DEVICE=0,1`, then `"vk:0"`, `"vk:1"`, ...)
+  each have their own memory and queue, but copies between them go through
+  the host's memory, and `DataParallel` and `DistributedDataParallel` are
+  not supported (#252) (docs/api.md).
 - **Tensors of 2^31 or more elements** are not supported (32-bit element
   offsets).
 - **Quantised tensors** are per-tensor affine only; per-channel quantised

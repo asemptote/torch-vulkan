@@ -449,6 +449,45 @@ bool lu_small(int64_t batch, int64_t m, int64_t n) {
   return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4);
 }
 
+struct GetrfTallParams {
+  uint64_t a, piv, info;
+  uint32_t rows, ld, sa, k, b, spiv;
+};
+static_assert(sizeof(GetrfTallParams) == 48, "must match shaders/getrf_tall.slang");
+constexpr int64_t kTallRows = 1024;  // WG x the largest ROWQ in shaders/getrf_tall.slang
+
+// Panels taller than PANEL's, of up to kTallRows rows, on one workgroup per
+// matrix with a strip of the panel in registers (shaders/getrf_tall.slang;
+// #52, M187): one dispatch instead of START and a STEP per column. By
+// default on AMD GPUs only: faster there (lu_factor at n = 1024 in 0.67x
+// the time on an AMD iGPU), slower on the HD 530 (one workgroup on one of
+// its three subslices, against STEP's several), not yet measured elsewhere.
+// It needs subgroups of a size the pipeline can require (kernels.rs).
+// TORCH_VK_LU_TALL=0 takes START and the STEPs always, =1 this wherever it
+// can run.
+bool lu_tall(at::ScalarType t) {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_LU_TALL");
+    return e == nullptr || *e == '\0' ? -1 : std::atoi(e);
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || (env < 0 && !amd)) {
+    return false;
+  }
+  std::string name = std::string("getrf_tall_") + dtype_label(t);
+  return vkt_kernel_subgroup_size(name.c_str()) > 0;
+}
+
+// The tallest panel getrf_tall takes: kTallRows, or TORCH_VK_LU_TALL_ROWS=n
+// (at most kTallRows).
+int64_t lu_tall_rows() {
+  static const int64_t n = [] {
+    const char* e = std::getenv("TORCH_VK_LU_TALL_ROWS");
+    return std::min<int64_t>(e != nullptr && *e != '\0' ? std::atoll(e) : kTallRows, kTallRows);
+  }();
+  return n;
+}
+
 struct Lu {
   at::Tensor lu;     // [B, m, n]
   at::Tensor piv;    // [B, min(m, n)] int32, 1-based
@@ -518,6 +557,10 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows * chunks - 1) / (kGetrfRows * chunks));
     if (m - k <= std::min<int64_t>(lu_panel_rows(), B >= 4 ? 256 : 128)) {
       dispatch(kernel, {op::GETRF_PANEL, unit}, g, 1u, bz);
+    } else if (m - k <= lu_tall_rows() && lu_tall(a.scalar_type())) {
+      GetrfTallParams tp{g.a, g.piv, g.info, g.rows, g.ld, g.sa, g.k, g.b, g.spiv};
+      uint32_t rowq = m - k <= 256 ? 1u : m - k <= 512 ? 2u : 4u;
+      dispatch(std::string("getrf_tall_") + dtype_label(a.scalar_type()), {unit, rowq}, tp, 1u, bz);
     } else {
       dispatch(kernel, {op::GETRF_START, unit}, g, gx, bz);
       for (int64_t j = k; j < k + b; ++j) {
