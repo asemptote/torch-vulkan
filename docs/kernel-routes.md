@@ -155,6 +155,13 @@ sorting whole rows where that is faster:
 | Radix select | `sort_keys`, `select` (the k-th entry's key and index an 8-bit digit at a time; `topk` then sorts its k entries) | rows of at least 4096 and 2^14 entries in all, at most 65535 rows; `topk` of at most a quarter of the row | `TORCH_VK_SELECT_MIN=n` (`1`: every length) | an integrated AMD Radeon, HD 530 (M135) |
 | Sort | `sort_rows` as above | otherwise | `TORCH_VK_SELECT_MIN` larger than the rows | — |
 
+`cummax` and `cummin` (`sorting.cpp`):
+
+| Route | Kernels | Selected when | Force with | Tuned on |
+|---|---|---|---|---|
+| Segmented scan | `cumbest` (all rows as one sequence, each row a segment, in tiles of 1024 and levels of tiles) | rows of 8 or more | `TORCH_VK_CUMBEST=0` turns it off | HD 530, an integrated AMD Radeon (M186) |
+| By rows | `rowscan` (a thread per row) | shorter rows | `TORCH_VK_CUMBEST=0` | — |
+
 ## Sparse @ dense
 
 `addmm` and `mm` of a sparse matrix (COO or CSR) and a dense one
@@ -192,7 +199,7 @@ cover each route by shape.
 `TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_SMALL`, `TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
 `TORCH_VK_SVD_JACOBI`, `TORCH_VK_SVD_SMALL`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
-(`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`). A forced route still
+(`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`, `TORCH_VK_CUMBEST`). A forced route still
 runs only where the device can run its kernel (16-lane subgroups,
 cooperative matrices), and the tests skip elsewhere. The routes chosen by
 shape alone are covered by the shapes in the tests: the gemv grid limit,

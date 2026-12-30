@@ -153,6 +153,49 @@ def test_cummax_cummin_logcumsumexp(dtype):
         check(got, torch.logcumsumexp(y, 1), rtol=1e-5 if dtype == torch.float32 else 1e-12, atol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.int32, torch.int64, torch.int8,
+                                   torch.bool])
+@pytest.mark.parametrize("shape, dim", [((1,), 0), ((1023,), 0), ((1025,), 0), ((2, 70000), 1), ((70000, 3), 0),
+                                        ((300, 1500), 1), ((4096, 16), 1), ((300, 8), 1), ((5, 4, 3), 1)])
+def test_cummax_cummin_scan(dtype, shape, dim):
+    # a segmented scan over tiles of 1024 and levels of tiles (cumbest.slang,
+    # M186; rows of 8 or more), rows across tiles and tiles across rows, and
+    # one thread per row (rowscan.slang; shorter rows): values and indices,
+    # the latest on ties, a NaN until the next NaN (as the CPU), -0.0 and 0.0
+    # equal
+    g = torch.Generator().manual_seed(3)
+    if dtype == torch.bool:
+        x = torch.rand(shape, generator=g) > 0.7
+    elif dtype.is_floating_point:
+        x = (torch.randn(shape, generator=g) * 3).round().to(dtype)
+        x.view(-1)[5::97] = float("nan")
+        x.view(-1)[::89] = -0.0
+    else:
+        x = torch.randint(-5, 6, shape, generator=g).to(dtype)
+    with on_gpu():
+        got = [torch.cummax(x.to("vk"), dim), torch.cummin(x.to("vk"), dim)]
+    for (gv, gi), (wv, wi) in zip(got, [torch.cummax(x, dim), torch.cummin(x, dim)]):
+        assert torch.equal(gi.cpu(), wi)
+        check(gv, wv, equal_nan=True)
+        if dtype.is_floating_point:
+            assert torch.equal(torch.signbit(gv.cpu()), torch.signbit(wv))
+
+
+def test_cummax_rowscan_route():
+    # (developer switch: one thread per row, rowscan.slang, for every shape;
+    # the tests above in a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if "TORCH_VK_CUMBEST" in os.environ:
+        pytest.skip("the switch is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_cummax_cummin"], env=dict(os.environ, TORCH_VK_CUMBEST="0"),
+                         capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int64])
 def test_accumulating_index_ops(dtype):
     x = sample((5, 6), dtype)

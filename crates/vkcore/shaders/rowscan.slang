@@ -3,7 +3,7 @@
 // Sequential per-row passes, one thread per row of a contiguous [rows, n]
 // input (simple and exact; rows are scanned in order like the CPU does):
 //   ROWSCAN_CUMMAX, ROWSCAN_CUMMIN  out[j] = running max/min, idx[j] = its
-//       index (the latest on ties; a NaN, once seen, stays)
+//       index (the latest on ties; a NaN stays until the next NaN)
 //   ROWSCAN_LOGCUMSUMEXP            out[j] = log(sum exp(x[0..j])) (floats)
 //   ROWSCAN_MODE   x holds each row sorted ascending and idx the matching
 //       original indices; out[row] / out_idx[row] = the most frequent value
@@ -101,7 +101,7 @@ void main(uint3 id: SV_DispatchThreadID)
                 continue;
             }
             bool take = OP == ROWSCAN_CUMMAX ? v >= acc : v <= acc;
-            if (j == 0u || (!is_nan(acc) && (is_nan(v) || take)))
+            if (j == 0u || is_nan(v) || (!is_nan(acc) && take))  // (a NaN replaces a NaN, as the CPU's)
             {
                 acc = v;
                 at = int(j);

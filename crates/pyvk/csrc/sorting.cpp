@@ -692,6 +692,61 @@ std::tuple<at::Tensor&, at::Tensor&> mode_out(const at::Tensor& self, int64_t di
 
 // ---------------------------------------------------------------- cummax, cummin, logcumsumexp
 
+struct CumBestParams {
+  uint64_t x, out, idx, tv, ti, tf, xi, xf;
+  uint32_t total, n, tiles, pad;
+};
+static_assert(sizeof(CumBestParams) == 80, "must match shaders/cumbest.slang");
+constexpr int64_t kCumBestTile = 1024;  // TILE in shaders/cumbest.slang
+
+// The running max (min) of each row of x [rows, n] into v and its index into
+// i (int64), as one segmented scan of rows * n elements in tiles (M186).
+// level 1: x holds tile states, xi their indices and xf their segment starts.
+void cumbest(bool is_min, const at::Tensor& x, const at::Tensor& v, const at::Tensor& i, int64_t n,
+             const at::Tensor* xi = nullptr, const at::Tensor* xf = nullptr) {
+  TORCH_CHECK(offsets_fit(x), "torch_vulkan: a scan of ", x.numel(),
+              " elements: more than the kernels' 32-bit offsets address (2^31)");
+  int64_t total = x.numel(), tiles = ceil_div(total, kCumBestTile);
+  CumBestParams p{};
+  p.x = gpu_address(x);
+  p.out = gpu_address(v);
+  p.idx = gpu_address(i);
+  p.xi = xi ? gpu_address(*xi) : 0;
+  p.xf = xf ? gpu_address(*xf) : 0;
+  p.total = static_cast<uint32_t>(total);
+  p.n = static_cast<uint32_t>(n);
+  p.tiles = static_cast<uint32_t>(tiles);
+  at::Tensor tv, ti, tf;
+  if (tiles > 1) {
+    tv = at::empty({tiles}, x.options());
+    ti = at::empty({tiles}, i.options());
+    tf = at::empty({tiles}, x.options().dtype(at::kInt));
+    p.tv = gpu_address(tv);
+    p.ti = gpu_address(ti);
+    p.tf = gpu_address(tf);
+  }
+  std::string kernel = std::string("cumbest_") + rowscan_label(x.scalar_type());
+  uint32_t level = xi ? 1u : 0u, mn = is_min ? 1u : 0u;
+  auto [gx, gy] = folded_groups(tiles);
+  dispatch(kernel, {op::CUMBEST_TILE, mn, level}, p, gx, gy);
+  if (tiles > 1) {
+    cumbest(is_min, tv, tv, ti, 0, &ti, &tf);  // the tiles' states, in place
+    dispatch(kernel, {op::CUMBEST_CARRY, mn, level}, p, gx, gy);
+  }
+}
+
+// cummax and cummin of rows of 8 or more by the segmented scan above, 1.4x
+// to 67x faster than one thread per row (rowscan.slang) on the HD 530 and
+// the AMD iGPU; shorter rows by rowscan, faster for rows of 4 on the HD 530
+// (M186). TORCH_VK_CUMBEST=0: rowscan always.
+bool cumbest_rows(int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_CUMBEST");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n >= 8;
+}
+
 template <uint32_t Op>
 void cum_helper(const at::Tensor& self, at::Tensor& values, at::Tensor& indices, int64_t dim) {
   at::ScalarType t = self.scalar_type();
@@ -716,7 +771,11 @@ void cum_helper(const at::Tensor& self, at::Tensor& values, at::Tensor& indices,
   }
   at::Tensor x = as_rows(self, dim);
   at::Tensor v = at::empty_like(x), i = at::empty(x.sizes(), x.options().dtype(at::kLong));
-  rowscan(Op, x, v, &i);
+  if (cumbest_rows(x.size(1))) {
+    cumbest(Op == op::ROWSCAN_CUMMIN, x, v, i, x.size(1));
+  } else {
+    rowscan(Op, x, v, &i);
+  }
   values.copy_(from_rows(v, self, dim));
   indices.copy_(from_rows(i, self, dim));
 }
