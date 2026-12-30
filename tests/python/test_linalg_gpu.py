@@ -49,12 +49,15 @@ def test_lu_family(dtype, shape):
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
 @pytest.mark.parametrize("case", ["random", "ties", "zero column", "zeros", "no pivoting"])
-@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200), (4, 256, 256), (6, 100, 48)])
+@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200), (4, 256, 256), (6, 100, 48),
+                                   (2, 520, 70)])
 def test_lu_panel_pivots(dtype, case, shape):
     # the panel over many workgroups (shaders/getrf.slang; 32 rows each, rows
-    # kept in place and swapped after the panel), and short panels on one
-    # workgroup (PANEL: up to 128 rows, 256 for 4 or more matrices; M133):
-    # LAPACK's pivots (the lowest position on ties), info and factors
+    # kept in place and swapped after the panel), short panels on one
+    # workgroup (PANEL: up to 128 rows, 256 for 4 or more matrices; M133),
+    # and on AMD taller ones on one workgroup a strip at a time
+    # (shaders/getrf_tall.slang, 1, 2 or 4 rows a thread; M187): LAPACK's
+    # pivots (the lowest position on ties), info and factors
     a = make_complex(shape, dtype, 5) if dtype.is_complex else make(shape, dtype, 5)
     if case == "ties":
         a = torch.randint(-2, 3, shape).to(dtype)
@@ -81,6 +84,35 @@ def test_lu_panel_pivots(dtype, case, shape):
     P, L, U = torch.lu_unpack(lu, piv)
     size = max(float(a.abs().max()), 1.0)
     torch.testing.assert_close((P @ L @ U) / size, a / size, **tol(real, 100))
+
+
+def sylvester_hadamard(n):
+    h = torch.ones(1, 1)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("n", [16, 64, 256, 512, 1024])
+@pytest.mark.parametrize("permuted", [False, True])
+def test_lu_exact_ties(dtype, n, permuted):
+    # Hadamard matrices (entries +-1): every step's pivot column has exact
+    # ties, and the eliminations stay exact (multipliers 0 or +-1, entries
+    # powers of two), so every route must give LAPACK's pivots (the lowest
+    # position among the largest), info and factors exactly, whatever the
+    # GPU's rounding or its subgroups. (Random matrices' near-ties can go
+    # either way: CPU LAPACK's own pivots differ between CPUs, M187.)
+    a = sylvester_hadamard(n)
+    if permuted:
+        a = a[torch.randperm(n, generator=torch.Generator().manual_seed(n))]
+    a = a.to(dtype)
+    with on_gpu():
+        vlu, vpiv, vinfo = torch.linalg.lu_factor_ex(a.to("vk"))
+    wlu, wpiv, winfo = torch.linalg.lu_factor_ex(a)
+    assert torch.equal(vpiv.cpu(), wpiv)
+    assert torch.equal(vinfo.cpu(), winfo)
+    assert torch.equal(vlu.cpu(), wlu)
 
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
@@ -515,13 +547,22 @@ def test_qr_panel_routes(switches):
                                       {"TORCH_VK_LU_PANEL_ROWS": "0", "TORCH_VK_LU_GROUPS": "3"},
                                       {"TORCH_VK_LU_GROUPS": "1"},
                                       {"TORCH_VK_LU_SMALL": "0", "TORCH_VK_LU_PANEL_ROWS": "0"},
-                                      {"TORCH_VK_LU_SMALL": "0"}],
-                         ids=["columns", "three_groups", "one_group", "small_by_columns", "small_by_panel"])
+                                      {"TORCH_VK_LU_SMALL": "0"},
+                                      {"TORCH_VK_LU_TALL": "0"},
+                                      {"TORCH_VK_LU_TALL": "1"},
+                                      {"TORCH_VK_LU_SMALL_SG": "0"},
+                                      {"TORCH_VK_LU_SMALL_SG": "1"},
+                                      {"TORCH_VK_LU_SMALL_SG": "tree"}],
+                         ids=["columns", "three_groups", "one_group", "small_by_columns", "small_by_panel", "no_tall",
+                              "tall_everywhere", "no_small_subgroups", "small_subgroups_everywhere", "small_subgroups_tree"])
 def test_lu_panel_routes(switches):
     # (developer switches: a dispatch per column for every panel, and START
     # and STEP on three workgroups or one, each taking several chunks of 32
     # rows (M137); small matrices by the panels instead of SMALL (M185),
-    # by PANEL or a dispatch per column; the LU tests above in a fresh process)
+    # by PANEL or a dispatch per column; tall panels by START and the STEPs,
+    # or on one workgroup on every GPU that can (M187); SMALL with subgroup
+    # reductions off, everywhere it can run or with SMALL's tree (M197); the
+    # LU tests above in a fresh process)
     import os
     import subprocess
     import sys
@@ -529,6 +570,60 @@ def test_lu_panel_routes(switches):
     if any(k in os.environ for k in switches):
         pytest.skip("a switch is set: the tests above take that route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_lu_panel_pivots or test_lu_small_pivots or test_rectangular_lu"],
+                          "test_lu_panel_pivots or test_lu_small_pivots or test_rectangular_lu or test_lu_exact_ties"],
                          env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+_SMALL_SG = r"""
+import sys, torch, torch_vulkan
+g = torch.Generator().manual_seed(0)
+out = {}
+wide = bool(torch_vulkan._native.capabilities() & 1)  # (float64 arithmetic)
+def hadamard(m, n):
+    h = torch.ones(1, 1, dtype=torch.float64)
+    while h.shape[0] < max(m, n):
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h[:m, :n]
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
+    # (wider than tall, and more than 32: 3 matrices, SMALL's route without it)
+    for B, m, n in ((5, 17, 17), (64, 24, 24), (6, 32, 32), (5, 31, 31), (5, 32, 20), (5, 32, 8), (5, 24, 1),
+                    (3, 20, 32), (3, 48, 48), (3, 64, 64)):
+        a = torch.randn(B, m, n, generator=g, dtype=torch.float64)
+        if dt.is_complex:
+            a = torch.complex(a, torch.randn(B, m, n, generator=g, dtype=torch.float64))
+        a = a.to(dt)
+        b = a.clone()
+        b[0, 3, min(1, n - 1)] = float("nan")
+        b[1, :, 0] = float("inf")
+        b[2, 4, :] = 0
+        ints = torch.randint(-2, 3, (B, m, n), generator=g).to(dt)
+        ties = hadamard(m, n).to(dt).expand(B, m, n).contiguous()
+        for name, x in (("randn", a), ("special", b), ("ints", ints), ("hadamard", ties)):
+            lu, piv, info = torch.linalg.lu_factor_ex(x.to("vk"))
+            out[f"{dt} {B} {m}x{n} {name}"] = (lu.cpu(), piv.cpu(), info.cpu())
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_lu_small_subgroups_match(tmp_path):
+    # getrf_small.slang (SMALL with each pivot from subgroup reductions,
+    # M197) gives the route without it (=0: PANEL, or SMALL for fewer than
+    # 4 matrices) bit for bit, NaN, infinities, zero pivots and exact ties
+    # included: with the reductions (TORCH_VK_LU_SMALL_SG=1, wherever it
+    # runs) and with SMALL's tree (=tree).
+    import os
+    import subprocess
+    import sys
+
+    res = []
+    for flag in ("0", "1", "tree"):
+        path = tmp_path / f"out{flag}.pt"
+        run = subprocess.run([sys.executable, "-c", _SMALL_SG, str(path)], capture_output=True, text=True,
+                             env=dict(os.environ, TORCH_VK_LU_SMALL_SG=flag), timeout=600)
+        assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
+        res.append(torch.load(path))
+    for other in res[1:]:
+        for k in res[0]:
+            for x, y in zip(res[0][k], other[k]):
+                assert x.numpy().tobytes() == y.numpy().tobytes(), k
