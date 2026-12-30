@@ -183,7 +183,7 @@ def test_kernel_takes_every_op_the_pass_makes():
     import re
 
     source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
-    cases = set(re.findall(r"case ((?:UNARY|BINARY|COMPARE)_\w+):", source))
+    cases = set(re.findall(r"(?:case |_CASE\()((?:UNARY|BINARY|COMPARE)_\w+)[:)]", source))
     made = set()
     x = torch.fx.Node.__new__(torch.fx.Node)  # (a stand-in operand)
     for op, spec in _fusion._OPS.items():
@@ -195,6 +195,30 @@ def test_kernel_takes_every_op_the_pass_makes():
             if r is not None and r[1] is not None:
                 made.add(r[1])
     assert made and made <= cases, made - cases
+
+
+def _kernel_cases(prefix):
+    import re
+
+    source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
+    return sorted(set(re.findall(r"(?:case |_CASE\()(" + prefix + r"_\w+)[:)]", source)))
+
+
+@pytest.mark.parametrize("name", _kernel_cases("UNARY") + _kernel_cases("BINARY"))
+def test_each_op_alone(name):
+    # Each pipeline keeps only its program's ops (docs/log/M199): an op the
+    # host left out of the set would return its first operand unchanged.
+    codes = torch_vulkan._native.opcodes()
+    torch.manual_seed(0)
+    x = torch.randn(256, device="vk") * 4
+    y = torch.randn(256, device="vk") * 4
+    kind = 0 if name.startswith("UNARY") else 1
+    head = [2, 1, 1, 2, 0, 0, 0] + [0] * 8 + [1] * 8 + [1] * 8 + [0]
+    bits_half = 0x3F000000  # (0.5: alpha, beta for the ops that take them)
+    program = head + [kind, codes[name], 2, 0, 1, 0, bits_half, 0x3F800000, 0]
+    (out,) = torch.ops.torch_vulkan.fused_elementwise([x, y], program, [256], 1, torch.float32)
+    same = (out == x) | (out.isnan() & x.isnan())
+    assert not bool(same.all()), f"{name} returned its operand: left out of the pipeline's ops"
 
 
 def test_on_the_second_device():
