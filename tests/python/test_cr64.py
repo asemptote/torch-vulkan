@@ -1,4 +1,4 @@
-"""Correctly rounded float64 exp, exp2, expm1, log, log2, log10 and log1p
+"""Correctly rounded float64 exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh and tanh
 (shaders/_cr64.slang, #54): a sample
 of inputs, the special values and the edges of the ranges, against mpmath's
 result rounded once. tools/dev/cr64_check.py checks larger samples."""
@@ -45,6 +45,17 @@ EDGES = {
             f64(0x3FF0000000000001), 1 + 2.0**-7, 1 - 2.0**-8, 1 + 2.0**-6, 1 - 2.0**-7, 2.718281828459045, 2.0, 0.5,
             10.0, 1.5, 0.75, 1e-300, 1e300, 3.0, 0.1],
 }
+# the largest x with a finite result and the next; either side of 2^-27 (below it
+# the result is x, or 1) and of 40 (beyond it, e^x / 2); 19.1 and the largest
+# x with tanh x < 1 and the next
+HYP = [f64(0x408633CE8FB9F87D), f64(0x408633CE8FB9F87E), 711.0, 710.0, 40.0, f64(0x4044000000000001),
+       f64(0x4043FFFFFFFFFFFF), 2.0**-27, f64(0x3E3FFFFFFFFFFFFF), f64(0x3E40000000000001), 2.0**-26, 2.0**-10,
+       2.0**-12, 1e-300, 5e-324, 1.0, 0.5, 0.6931471805599453, 3.0, 19.1, 20.0, 1e-5]
+HYP = HYP + [-v for v in HYP]
+EDGES["sinh"] = HYP
+EDGES["cosh"] = HYP
+EDGES["tanh"] = HYP + [f64(0x40330FC1931F09C9), f64(0x40330FC1931F09CA), f64(0x4033199999999999),
+                       -f64(0x40330FC1931F09C9), -f64(0x40330FC1931F09CA)]
 POWERS = [2.0**k for k in range(-1074, 1024, 37)] + [10.0**k for k in range(-20, 23)]
 EDGES["log2"] = EDGES["log"] + POWERS
 EDGES["log10"] = EDGES["log"] + POWERS

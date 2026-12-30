@@ -451,9 +451,9 @@ double m_log2_cr(double x) { return log2_cr64(x); }
 double m_log10_cr(double x) { return log10_cr64(x); }
 double m_expm1_cr(double x) { return expm1_cr64(x); }
 double m_log1p_cr(double x) { return log1p_cr64(x); }
-double m_sinh_cr(double x) { return sinh64(x); }  // (float64: not yet correctly rounded)
-double m_cosh_cr(double x) { return cosh64(x); }
-double m_tanh_cr(double x) { return tanh64(x); }
+double m_sinh_cr(double x) { return sinh_cr64(x); }
+double m_cosh_cr(double x) { return cosh_cr64(x); }
+double m_tanh_cr(double x) { return tanh_cr64(x); }
 double m_log2(double x) { return log2_64(x); }
 double m_log10(double x) { return log10_64(x); }
 double m_log1p(double x) { return log1p64(x); }
