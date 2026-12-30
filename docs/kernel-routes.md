@@ -78,7 +78,8 @@ and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
 runs, `convcmw`: the same implicit product with the sum over positions in
 pieces, added up in float32 and rounded once, for OH OW a multiple of 8 or
 at least 64, or fewer with Co a multiple of 8 (g copied channels last, M113;
-`TORCH_VK_CONVCMW=noat`: not so), and either stride 1 with C a multiple of
+`TORCH_VK_CONVCMW=noat`: not so; `=glast`, off by default until measured on
+the L40S: also wherever g is channels last already, read in place), and either stride 1 with C a multiple of
 8 or C not one (each value read on its own, e.g. ResNet's stem) (M110,
 M112). Grouped, with groups of 8 channels or more, it runs at any stride
 and before `dwconv`'s grouped weight-gradient mode (M92), which keeps

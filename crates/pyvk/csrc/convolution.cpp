@@ -561,13 +561,21 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   // channels 0.196 against 0.182; at 14 x 14, AT was slower than one value
   // at a time for groups of 16, 0.181 ms against 0.150.
   // TORCH_VK_CONVCMW=noat: never AT, at: AT wherever a group's channels
-  // allow, for comparisons)
+  // allow, for comparisons; glast: the g-channels-last rule below)
   static const int at_env = [] {
     const char* env = std::getenv("TORCH_VK_CONVCMW");
-    return env == nullptr ? 0 : std::string(env) == "noat" ? 1 : std::string(env) == "at" ? 2 : 0;
+    if (env == nullptr) return 0;
+    std::string v(env);
+    return v == "noat" ? 1 : v == "at" ? 2 : v == "glast" ? 3 : 0;
   }();
   bool aligned = L % 8 == 0;
-  bool at_mode = Cm % 8 == 0 && at_env != 1 && ((!aligned && L < 64) || at_env == 2);
+  // (g channels last already, as in a channels-last model's backward: AT
+  // whatever OH OW, reading g in place instead of copying it contiguous.
+  // Off until measured on the L40S, the only GPU with cooperative matrices
+  // it has been tested on so far: TORCH_VK_CONVCMW=glast turns it on.)
+  bool g_last = at_env == 3 && g.dim() == 4 && !g.is_contiguous() &&
+                g.is_contiguous(at::MemoryFormat::ChannelsLast);
+  bool at_mode = Cm % 8 == 0 && at_env != 1 && ((!aligned && L < 64) || g_last || at_env == 2);
   if (!aligned && !at_mode && L < 64) {
     return {};
   }

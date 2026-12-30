@@ -38,8 +38,9 @@
 // f16 and bf16 read float16 / bfloat16 operands and write a result of the
 // same type (_store16.slang), computing as f32 does: float32 products and
 // sums, rounded once at the end, as the float32 product of widened copies
-// that they replace, in one launch rather than four (M128). They run
-// unsplit (the host keeps split products on that route).
+// that they replace, in one launch rather than four (M128). Split, they
+// write float32 partial sums, as the f32 kernel's, which splitk.slang's
+// 16-bit instances add up and round once (M171).
 
 #include "_slot.slang"
 #if defined(T_f16) || defined(T_bf16)
@@ -167,7 +168,8 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
                 continue;
             if (SPLIT != 0)
             {
-                p.c[int(z) * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = STO(acc[i][j]);  // (unscaled)
+                // (unscaled; float32 for f16 and bf16, whose T is float)
+                ((T*)p.c)[int(z) * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = acc[i][j];
                 continue;
             }
             T v = alpha * acc[i][j];
