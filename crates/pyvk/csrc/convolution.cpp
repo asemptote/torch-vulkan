@@ -174,7 +174,7 @@ const char* dwconv_label(at::ScalarType t);
 // where gemm() runs them on gemmsg.slang's 16-bit instances (M128), whose
 // results have the bits of the float32 product of widened copies, so the
 // convolution's result is the bits of the float32 route it replaces, rounded
-// once, without the widening copies (M181). Elsewhere (Arm, which keeps
+// once, without the widening copies (M190). Elsewhere (Arm, which keeps
 // gemm4s; a device without 16-bit storage) they are widened to float32 as
 // before. TORCH_VK_CONV16=widen: always widened, for comparisons.
 bool conv16_gemmsg(at::ScalarType t) {

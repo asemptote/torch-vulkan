@@ -1737,7 +1737,7 @@ _CONV16_CASES = [
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=str)
 @pytest.mark.parametrize("case", range(len(_CONV16_CASES)))
 def test_conv16_bits_of_the_float32_route(dtype, case):
-    # (M181: where 16-bit products run on gemmsg's 16-bit instances, a 16-bit
+    # (M190: where 16-bit products run on gemmsg's 16-bit instances, a 16-bit
     # convolution and its gradients keep their columns and products 16-bit,
     # with the bits of the float32 route of widened copies they replace,
     # rounded once; that is the route everywhere else too, but for
