@@ -167,6 +167,36 @@ bool arm_gpu() {
   return arm;
 }
 
+const char* dwconv_label(at::ScalarType t);
+
+// Whether float16 (bfloat16) convolutions keep their columns, gradients and
+// products in that dtype where its products have no cooperative matrices:
+// where gemm() runs them on gemmsg.slang's 16-bit instances (M128), whose
+// results have the bits of the float32 product of widened copies, so the
+// convolution's result is the bits of the float32 route it replaces, rounded
+// once, without the widening copies (M190). Elsewhere (Arm, which keeps
+// gemm4s; a device without 16-bit storage) they are widened to float32 as
+// before. TORCH_VK_CONV16=widen: always widened, for comparisons.
+bool conv16_gemmsg(at::ScalarType t) {
+  // TORCH_VK_CONV16=widen turns it off, =gemmsg on where it runs; by default
+  // on AMD only, the GPU where it was measured faster (docs/log/M190: on
+  // Intel's HD 530 two backward shapes were 12-14% slower).
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_CONV16");
+    return e == nullptr ? 0 : std::strcmp(e, "widen") == 0 ? 1 : std::strcmp(e, "gemmsg") == 0 ? 2 : 0;
+  }();
+  auto runs = [](at::ScalarType u) {
+    uint32_t lanes = gemmsg_lanes();
+    const char* label = storage_label(u);
+    bool on = env == 2 || (env == 0 && vkt_vendor_id() == 0x1002);
+    return on && lanes != 0 && label != nullptr && !coop_matmul16(u) && dwconv_label(u) != nullptr &&
+           vkt_kernel_subgroup_size((std::string("gemmsg_") + label).c_str()) == lanes;
+  };
+  VK_PER_DEVICE(bool, f16, runs(at::kHalf));
+  VK_PER_DEVICE(bool, bf16, runs(at::kBFloat16));
+  return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
+}
+
 // The tile, from docs/log/M47's sweeps: on Mali 4 rows x 8 columns per lane
 // (more rows spill float32 accumulators there), elsewhere (Intel) 8 x 4,
 // and 8 x 8 for float16 arithmetic.
@@ -877,6 +907,28 @@ at::Tensor conv_grouped_weight_grad(const at::Tensor& x_in, const at::Tensor& g_
   return gw.to(t);
 }
 
+// Whether a 16-bit convolution that reaches conv_forward's columns keeps
+// them 16-bit (conv16_gemmsg): unless its float32 widening would have taken
+// another route there, conv4s.slang's (which the 16-bit type does not take)
+// or conv_pointwise's (float32 only without cooperative matrices). So the
+// columns and products are the float32 route's, with the same bits.
+bool conv16_columns(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
+                    const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
+  at::ScalarType t = x.scalar_type();
+  if (!conv16_gemmsg(t) || w.scalar_type() != t) {
+    return false;
+  }
+  int64_t kw = w.size(-1), Co = w.size(0), s = x.dim() - 2;
+  if (use_conv4s(at::kFloat, kw, false) && !use_conv4s(t, kw, t == at::kHalf && fp16_arithmetic())) {
+    return false;
+  }
+  bool one = true;
+  for (int64_t d = 0; d < s; ++d) {
+    one = one && w.size(2 + d) == 1 && stride[d] == 1 && pad[d].first == 0 && pad[d].second == 0;
+  }
+  return !(one && pointwise_on() && groups == 1 && Co >= 8 && Co <= 16);
+}
+
 // Plain convolution: x [N, C, *S], w [Co, C/G, *K], symmetric or asymmetric
 // zero padding pad[d] = (lo, hi).
 at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
@@ -910,10 +962,12 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     return y;
   }
   bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
-  if (half && !coop_matmul16(x.scalar_type())) {
+  if (half && !coop_matmul16(x.scalar_type()) && !conv16_columns(x, w, stride, pad, groups)) {
     // (16-bit storage the direct kernel does not take: in float32, rounded
     // once; where 16-bit products run on cooperative matrices, the columns
-    // below stay 16-bit and the product accumulates in float32, #134)
+    // below stay 16-bit and the product accumulates in float32, #134; and
+    // where they run on gemmsg's 16-bit instances, with the float32 route's
+    // bits, conv16_columns)
     std::optional<at::Tensor> bf;
     if (bias.has_value() && bias->defined()) bf = bias->to(at::kFloat);
     return conv_forward(x.to(at::kFloat), w.to(at::kFloat), bf, stride, pad, dilation, groups).to(x.scalar_type());
@@ -1370,6 +1424,11 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
   at::ScalarType t = x.scalar_type();
   int64_t s = x.dim() - 2, N = x.size(0), C = x.size(1), Co = g.size(1), L = 1;
   bool half = t == at::kHalf || t == at::kBFloat16;
+  if (on && half && !coop_matmul16(t) && conv16_gemmsg(t) && g.scalar_type() == t) {
+    // (16-bit on gemmsg: the float32 route's, as widening took it, rounded once)
+    at::Tensor gw = pointwise_weight_grad(x.to(at::kFloat), g.to(at::kFloat), wsize, stride, pad, groups);
+    return gw.defined() ? gw.to(t) : gw;
+  }
   if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t))) ||
       g.scalar_type() != t) {
     return {};
@@ -1418,6 +1477,13 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   if (at::Tensor gw = pointwise_weight_grad(x, g, wsize, stride, pad, groups); gw.defined()) {
     return gw;
   }
+  bool t16 = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
+  if (N > 1 && N * L * C * Kp >= kKernelOffsets && t16 && !coop_matmul16(x.scalar_type())) {
+    // (16-bit on gemmsg, conv16_gemmsg: the pieces summed in float32, as the
+    // widened route summed them, and rounded once)
+    return conv_weight_grad(x.to(at::kFloat), g.to(at::kFloat), wsize, stride, pad, dilation, groups)
+        .to(x.scalar_type());
+  }
   if (N > 1 && N * L * C * Kp >= kKernelOffsets) {
     // (columns past 32-bit offsets: the sum over pieces of the batch, as conv_forward)
     int64_t step = std::max<int64_t>(1, (kKernelOffsets - 1) / (L * C * Kp));
@@ -1428,7 +1494,9 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     }
     return gw;
   }
-  bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
+  // (16-bit on cooperative matrices; 16-bit on gemmsg, conv16_gemmsg, takes
+  // float32's routes below, for float32's bits)
+  bool half = t16 && coop_matmul16(x.scalar_type());
   if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1)) {
     // gw^T [C K, Co] = rows [C K, N L] @ g^T [N L, Co]: conv_forward's rows
     // by shaders/im2col.slang (contiguous writes) and a transposing copy of
@@ -1468,11 +1536,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
     const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight, at::IntArrayRef stride_,
     at::IntArrayRef padding_, at::IntArrayRef dilation_, bool transposed, at::IntArrayRef output_padding_,
     int64_t groups, std::array<bool, 3> mask) {
-  // (16-bit where the products run on cooperative matrices, #161: the
-  // gradients' products in 16-bit storage, accumulated in float32 and rounded
-  // once, as the forward's; elsewhere half_via_float widens them to float32)
+  // (16-bit where the products run on cooperative matrices, #161, or on
+  // gemmsg's 16-bit instances, conv16_gemmsg: the gradients' products in
+  // 16-bit storage, accumulated in float32 and rounded once, as the
+  // forward's; elsewhere half_via_float widens them to float32)
   at::ScalarType t = input.scalar_type();
-  bool t16 = (t == at::kHalf || t == at::kBFloat16) && coop_matmul16(t) &&
+  bool t16 = (t == at::kHalf || t == at::kBFloat16) && (coop_matmul16(t) || conv16_gemmsg(t)) &&
              grad_output.scalar_type() == t && conv_ok(input, weight, true);
   if (!(conv_ok(input, weight) || t16) || !is_vk(grad_output)) {
     std::vector<int64_t> bias_sizes = {transposed ? weight.size(1) * groups : weight.size(0)};

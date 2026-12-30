@@ -330,6 +330,10 @@ bool coop_matmul16(at::ScalarType t) {
   return use_coopmat(t);
 }
 
+uint32_t gemmsg_lanes() {
+  return subgroup_lanes(at::kFloat);
+}
+
 // Whether gemv4.slang takes every product with one to eight vectors: by
 // default everywhere but on NVIDIA and AMD GPUs (TORCH_VK_GEMV).
 bool gemv4_everywhere() {
