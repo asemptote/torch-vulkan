@@ -1,10 +1,12 @@
 // axis T: f32=float f16=half bf16=uint16_t f16h=half
 // axis D: d1=int d2=int d3=int d5=int
-// axis TILE: r8n1=int r4n2=int r8n2=int
-// skip: T=f16h TILE=r8n1
+// axis TILE: r8n1=int r4n2=int r8n2=int r4n1=int
+// skip: T=f16h TILE=r8n1,r4n1
 // skip: T=f32,f16,bf16 TILE=r8n2
+// skip: T=f32 TILE=r4n1
 // (the tiles csrc/convolution.cpp's conv4s_tile picks: r4n2 on Mali, else
-// r8n2 for float16 arithmetic, r8n1 otherwise)
+// r8n2 for float16 arithmetic, r4n1 for 16-bit storage on Intel, r8n1
+// otherwise)
 //
 // Direct convolution (stride 1, 1 to 3 spatial dims) for GPUs with 16-lane
 // subgroups, on gemm4s.slang's scheme (A shared across a subgroup by
@@ -52,13 +54,18 @@
 // TILE: rows per subgroup (R) and 4-value column groups per lane (NC)
 // (docs/log/M47's sweeps on the Mali-G57: 4 x 2 best there, also for
 // float16 arithmetic; 8 x 1 on the HD 530, 8 x 2 for float16 arithmetic;
-// 6 x 1, 4 x 1 and 4 subgroups per workgroup were tried)
+// 6 x 1, 4 x 1 and 4 subgroups per workgroup were tried; 4 x 1 for float16
+// and bfloat16 storage on the HD 530, docs/log/M193: widened per tap, 8 rows
+// spilled accumulators in the inner loop there)
 #if defined(TILE_r4n2)
 #define R 4
 #define NC 2
 #elif defined(TILE_r8n2)
 #define R 8
 #define NC 2
+#elif defined(TILE_r4n1)
+#define R 4
+#define NC 1
 #else
 #define R 8
 #define NC 1
