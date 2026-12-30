@@ -11,7 +11,8 @@
 //
 // The program, uint words in device memory (csrc/fusion.cpp uploads the
 // words the pass made; each workgroup copies them to shared memory), is
-// interpreted: one kernel for every program. Each op costs some decoding
+// interpreted: one kernel for every program (each pipeline specialised to
+// the program's set of ops: U_OPS, B_OPS below). Each op costs some decoding
 // and register traffic on top of its arithmetic (about a fifth of a pass
 // over memory: docs/log/M151), so a long chain no longer runs at memory
 // speed, but well under the ops' separate kernels.
@@ -64,6 +65,32 @@ float gamma() { return s_gamma; }
 
 #include "_unary_op.slang"
 #include "_binary_op.slang"
+
+// The ops a pipeline runs (docs/log/M199): bit c of U_OPS0..2 for unary op
+// code c, of B_OPS0..2 for binary op code c, specialisation constants
+// csrc/fusion.cpp sets from the program. The driver removes every other
+// op's code, so a program of a few cheap ops gets a kernel with the
+// registers and the size those ops need, not those of every op (the
+// correctly rounded functions among them). Unset: every op.
+[vk::constant_id(0)] const uint U_OPS0 = 0xFFFFFFFFu;
+[vk::constant_id(1)] const uint U_OPS1 = 0xFFFFFFFFu;
+[vk::constant_id(2)] const uint U_OPS2 = 0xFFFFFFFFu;
+[vk::constant_id(3)] const uint B_OPS0 = 0xFFFFFFFFu;
+[vk::constant_id(4)] const uint B_OPS1 = 0xFFFFFFFFu;
+[vk::constant_id(5)] const uint B_OPS2 = 0xFFFFFFFFu;
+
+bool has_unary(uint c)
+{
+    return ((c < 32 ? U_OPS0 : (c < 64 ? U_OPS1 : U_OPS2)) >> (c & 31) & 1) != 0;
+}
+
+bool has_binary(uint c)
+{
+    return ((c < 32 ? B_OPS0 : (c < 64 ? B_OPS1 : B_OPS2)) >> (c & 31) & 1) != 0;
+}
+
+#define U_CASE(c) case c: if (has_unary(c)) return unary_op(c, x); break
+#define B_CASE(c) case c: if (has_binary(c)) return binary_op(c, a, b); break
 
 struct Params
 {
@@ -124,70 +151,73 @@ void store_output(uint k, uint i, float v)
 
 // The ops fusion takes (python/torch_vulkan/_fusion.py's table): each case
 // is unary_op's own with its code a constant, so only these ops are
-// compiled in (fewer registers than the whole switch: more threads in flight).
+// compiled in (fewer registers than the whole switch: more threads in flight),
+// and of those, only the program's in each pipeline (U_CASE, B_CASE).
 float fused_unary(uint code, float x)
 {
     switch (code)
     {
-    case UNARY_NEG: return unary_op(UNARY_NEG, x);
-    case UNARY_ABS: return unary_op(UNARY_ABS, x);
-    case UNARY_RELU: return unary_op(UNARY_RELU, x);
-    case UNARY_SQRT: return unary_op(UNARY_SQRT, x);
-    case UNARY_RSQRT: return unary_op(UNARY_RSQRT, x);
-    case UNARY_RECIPROCAL: return unary_op(UNARY_RECIPROCAL, x);
-    case UNARY_EXP: return unary_op(UNARY_EXP, x);
-    case UNARY_EXP2: return unary_op(UNARY_EXP2, x);
-    case UNARY_EXPM1: return unary_op(UNARY_EXPM1, x);
-    case UNARY_LOG: return unary_op(UNARY_LOG, x);
-    case UNARY_LOG2: return unary_op(UNARY_LOG2, x);
-    case UNARY_LOG1P: return unary_op(UNARY_LOG1P, x);
-    case UNARY_SIN: return unary_op(UNARY_SIN, x);
-    case UNARY_COS: return unary_op(UNARY_COS, x);
-    case UNARY_TANH: return unary_op(UNARY_TANH, x);
-    case UNARY_SIGMOID: return unary_op(UNARY_SIGMOID, x);
-    case UNARY_ERF: return unary_op(UNARY_ERF, x);
-    case UNARY_ERFC: return unary_op(UNARY_ERFC, x);
-    case UNARY_FLOOR: return unary_op(UNARY_FLOOR, x);
-    case UNARY_CEIL: return unary_op(UNARY_CEIL, x);
-    case UNARY_TRUNC: return unary_op(UNARY_TRUNC, x);
-    case UNARY_SILU: return unary_op(UNARY_SILU, x);
-    case UNARY_MISH: return unary_op(UNARY_MISH, x);
-    case UNARY_HARDSWISH: return unary_op(UNARY_HARDSWISH, x);
-    case UNARY_HARDSIGMOID: return unary_op(UNARY_HARDSIGMOID, x);
-    case UNARY_GELU: return unary_op(UNARY_GELU, x);
-    case UNARY_GELU_TANH: return unary_op(UNARY_GELU_TANH, x);
-    case UNARY_CLAMP: return unary_op(UNARY_CLAMP, x);
-    case UNARY_HARDTANH: return unary_op(UNARY_HARDTANH, x);
-    case UNARY_LEAKY_RELU: return unary_op(UNARY_LEAKY_RELU, x);
-    default: return x;
+    U_CASE(UNARY_NEG);
+    U_CASE(UNARY_ABS);
+    U_CASE(UNARY_RELU);
+    U_CASE(UNARY_SQRT);
+    U_CASE(UNARY_RSQRT);
+    U_CASE(UNARY_RECIPROCAL);
+    U_CASE(UNARY_EXP);
+    U_CASE(UNARY_EXP2);
+    U_CASE(UNARY_EXPM1);
+    U_CASE(UNARY_LOG);
+    U_CASE(UNARY_LOG2);
+    U_CASE(UNARY_LOG1P);
+    U_CASE(UNARY_SIN);
+    U_CASE(UNARY_COS);
+    U_CASE(UNARY_TANH);
+    U_CASE(UNARY_SIGMOID);
+    U_CASE(UNARY_ERF);
+    U_CASE(UNARY_ERFC);
+    U_CASE(UNARY_FLOOR);
+    U_CASE(UNARY_CEIL);
+    U_CASE(UNARY_TRUNC);
+    U_CASE(UNARY_SILU);
+    U_CASE(UNARY_MISH);
+    U_CASE(UNARY_HARDSWISH);
+    U_CASE(UNARY_HARDSIGMOID);
+    U_CASE(UNARY_GELU);
+    U_CASE(UNARY_GELU_TANH);
+    U_CASE(UNARY_CLAMP);
+    U_CASE(UNARY_HARDTANH);
+    U_CASE(UNARY_LEAKY_RELU);
+    default: break;
     }
+    return x;
 }
 
 float fused_binary(uint code, float a, float b)
 {
     switch (code)
     {
-    case BINARY_ADD: return binary_op(BINARY_ADD, a, b);
-    case BINARY_SUB: return binary_op(BINARY_SUB, a, b);
-    case BINARY_MUL: return binary_op(BINARY_MUL, a, b);
-    case BINARY_DIV: return binary_op(BINARY_DIV, a, b);
-    case BINARY_MAXIMUM: return binary_op(BINARY_MAXIMUM, a, b);
-    case BINARY_MINIMUM: return binary_op(BINARY_MINIMUM, a, b);
-    case BINARY_POW: return binary_op(BINARY_POW, a, b);
-    case BINARY_ATAN2: return binary_op(BINARY_ATAN2, a, b);
-    case BINARY_GELU_BACKWARD: return binary_op(BINARY_GELU_BACKWARD, a, b);
-    case BINARY_GELU_TANH_BACKWARD: return binary_op(BINARY_GELU_TANH_BACKWARD, a, b);
-    case BINARY_SILU_BACKWARD: return binary_op(BINARY_SILU_BACKWARD, a, b);
-    case BINARY_SIGMOID_BACKWARD: return binary_op(BINARY_SIGMOID_BACKWARD, a, b);
-    case BINARY_TANH_BACKWARD: return binary_op(BINARY_TANH_BACKWARD, a, b);
-    case BINARY_MISH_BACKWARD: return binary_op(BINARY_MISH_BACKWARD, a, b);
-    case BINARY_HARDSWISH_BACKWARD: return binary_op(BINARY_HARDSWISH_BACKWARD, a, b);
-    case BINARY_HARDSIGMOID_BACKWARD: return binary_op(BINARY_HARDSIGMOID_BACKWARD, a, b);
-    case BINARY_THRESHOLD_BACKWARD: return binary_op(BINARY_THRESHOLD_BACKWARD, a, b);
-    case BINARY_LEAKY_RELU_BACKWARD: return binary_op(BINARY_LEAKY_RELU_BACKWARD, a, b);
-    case BINARY_HARDTANH_BACKWARD: return binary_op(BINARY_HARDTANH_BACKWARD, a, b);
-    default: return a;
+    B_CASE(BINARY_ADD);
+    B_CASE(BINARY_SUB);
+    B_CASE(BINARY_MUL);
+    B_CASE(BINARY_DIV);
+    B_CASE(BINARY_MAXIMUM);
+    B_CASE(BINARY_MINIMUM);
+    B_CASE(BINARY_POW);
+    B_CASE(BINARY_ATAN2);
+    B_CASE(BINARY_GELU_BACKWARD);
+    B_CASE(BINARY_GELU_TANH_BACKWARD);
+    B_CASE(BINARY_SILU_BACKWARD);
+    B_CASE(BINARY_SIGMOID_BACKWARD);
+    B_CASE(BINARY_TANH_BACKWARD);
+    B_CASE(BINARY_MISH_BACKWARD);
+    B_CASE(BINARY_HARDSWISH_BACKWARD);
+    B_CASE(BINARY_HARDSIGMOID_BACKWARD);
+    B_CASE(BINARY_THRESHOLD_BACKWARD);
+    B_CASE(BINARY_LEAKY_RELU_BACKWARD);
+    B_CASE(BINARY_HARDTANH_BACKWARD);
+    default: break;
     }
+    return a;
 }
 
 float compare(uint code, float a, float b)
