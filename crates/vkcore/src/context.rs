@@ -43,6 +43,12 @@ pub struct Capabilities {
     pub f16_widen_hw: bool,
     /// Shaders can ask for float16 NaN/inf/signed zero to be kept.
     pub nan_preserve_f16: bool,
+    /// Float32 narrowed to float16 by the GPU's conversion, rounded to
+    /// nearest even (RoundingModeRTE 16) with float16 denormals kept;
+    /// otherwise in software (docs/log/M174). 0 where off, else the float
+    /// widths (bits 16, 32, 64) whose RoundingModeRTE the kernels declare:
+    /// 16, and the others the device's rounding-mode independence ties to it.
+    pub f16_narrow_rte: u32,
     pub subgroup_size: u32,
     /// Subgroup operations available to compute shaders (none if compute is
     /// not among the device's subgroup stages).
@@ -621,12 +627,13 @@ fn disabled(what: &str) -> bool {
     std::env::var("TORCH_VK_DISABLE").is_ok_and(|v| v.split(',').any(|x| x.trim() == what))
 }
 
-/// Whether float16 can be widened by the GPU's conversion and still keep
-/// float16 denormals (docs/log/M173): float16 arithmetic and 16-bit storage,
+/// Whether float16 converted by the GPU keeps float16 denormals, for the
+/// widening (docs/log/M173) and the narrowing (M174): float16 arithmetic and
+/// 16-bit storage,
 /// and a DenormPreserve 16 mode the device keeps beside the kernels' 32- and
 /// 64-bit DenormPreserve modes. Under 32_BIT_ONLY independence the 16- and
 /// 64-bit modes must be the same; under NONE all three must.
-fn f16_widen_hw(fc: &vk::PhysicalDeviceFloatControlsProperties, float_controls: bool, float16: bool, storage16: bool) -> bool {
+fn f16_denorms_kept(fc: &vk::PhysicalDeviceFloatControlsProperties, float_controls: bool, float16: bool, storage16: bool) -> bool {
     let b = |v: vk::Bool32| v == vk::TRUE;
     let (p16, p32, p64) = (b(fc.shader_denorm_preserve_float16), b(fc.shader_denorm_preserve_float32), b(fc.shader_denorm_preserve_float64));
     let consistent = match fc.denorm_behavior_independence {
@@ -635,6 +642,24 @@ fn f16_widen_hw(fc: &vk::PhysicalDeviceFloatControlsProperties, float_controls: 
         _ => p32 && p64,
     };
     float_controls && float16 && storage16 && p16 && consistent && !disabled("denorm")
+}
+
+/// The RoundingModeRTE widths for float16 narrowed by the GPU's conversion
+/// (docs/log/M174), or 0: round to nearest even for float16, allowed beside
+/// the 32- and 64-bit rounding (under 32_BIT_ONLY independence the 16- and
+/// 64-bit modes must be the same, so both are RTE; under NONE all three),
+/// on a device that keeps float16 denormals as for the widening.
+fn f16_narrow_rte(fc: &vk::PhysicalDeviceFloatControlsProperties, denorms_kept: bool) -> u32 {
+    let b = |v: vk::Bool32| v == vk::TRUE;
+    let (r16, r32, r64) =
+        (b(fc.shader_rounding_mode_rte_float16), b(fc.shader_rounding_mode_rte_float32), b(fc.shader_rounding_mode_rte_float64));
+    let widths = match fc.rounding_mode_independence {
+        vk::ShaderFloatControlsIndependence::ALL if r16 => 16,
+        vk::ShaderFloatControlsIndependence::TYPE_32_ONLY if r16 && r64 => 16 | 64,
+        vk::ShaderFloatControlsIndependence::NONE if r16 && r32 && r64 => 16 | 32 | 64,
+        _ => 0,
+    };
+    if denorms_kept && !disabled("f16narrow") { widths } else { 0 }
 }
 
 unsafe fn query_capabilities(
@@ -784,6 +809,7 @@ unsafe fn query_capabilities(
     let unified_memory_type = (0..memory.memory_type_count).find(|&i| memory.memory_types[i as usize].property_flags.contains(unified));
 
     let b = |v: vk::Bool32| v == vk::TRUE;
+    let f16_denorms = f16_denorms_kept(&fc, float_controls, b(f16i8.shader_float16) && !disabled("float16"), b(s16.storage_buffer16_bit_access));
     // what gemmcm.slang needs besides its fragment types
     let coop_base = subgroup_size_control
         && (min_size..=max_size).contains(&32)
@@ -811,8 +837,8 @@ unsafe fn query_capabilities(
         denorm_preserve_f32: float_controls && b(fc.shader_denorm_preserve_float32) && !disabled("denorm"),
         denorm_preserve_f64: float_controls && b(fc.shader_denorm_preserve_float64) && !disabled("denorm"),
         nan_preserve_f64: float_controls && b(fc.shader_signed_zero_inf_nan_preserve_float64) && !disabled("nanpreserve"),
-        f16_widen_hw: f16_widen_hw(&fc, float_controls, b(f16i8.shader_float16) && !disabled("float16"), b(s16.storage_buffer16_bit_access))
-            && !disabled("f16hw"),
+        f16_widen_hw: f16_denorms && !disabled("f16hw"),
+        f16_narrow_rte: f16_narrow_rte(&fc, f16_denorms),
         nan_preserve_f16: float_controls && b(fc.shader_signed_zero_inf_nan_preserve_float16) && !disabled("nanpreserve"),
         subgroup_size: sub.subgroup_size,
         subgroup_ops,

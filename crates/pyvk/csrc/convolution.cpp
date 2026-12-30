@@ -198,6 +198,16 @@ bool conv16_gemmsg(at::ScalarType t) {
   return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
 }
 
+// TORCH_VK_CONV16=widen1x1: 16-bit pointwise convolutions on gemmsg GPUs
+// as before M192, on widened copies (forward and weight gradient).
+bool conv16_pointwise() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_CONV16");
+    return env == nullptr || std::strcmp(env, "widen1x1") != 0;
+  }();
+  return on;
+}
+
 // The tile, from docs/log/M47's sweeps: on Mali 4 rows x 8 columns per lane
 // (more rows spill float32 accumulators there), elsewhere (Intel) 8 x 4,
 // and 8 x 8 for float16 arithmetic; on Intel 4 x 4 for float16 and bfloat16
@@ -852,7 +862,7 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   bool half = t == at::kHalf || t == at::kBFloat16;
   int64_t Co = w.size(0);
   if (!pointwise_on() || groups != 1 || Co < 8 || Co > 16 || s < 1 || !at::isFloatingType(t) ||
-      w.scalar_type() != t || (half && !coop_matmul16(t)) ||
+      w.scalar_type() != t || (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
       (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
     return {};
   }
@@ -1462,12 +1472,11 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
   at::ScalarType t = x.scalar_type();
   int64_t s = x.dim() - 2, N = x.size(0), C = x.size(1), Co = g.size(1), L = 1;
   bool half = t == at::kHalf || t == at::kBFloat16;
-  if (on && half && !coop_matmul16(t) && conv16_gemmsg(t) && g.scalar_type() == t) {
-    // (16-bit on gemmsg: the float32 route's, as widening took it, rounded once)
-    at::Tensor gw = pointwise_weight_grad(x.to(at::kFloat), g.to(at::kFloat), wsize, stride, pad, groups);
-    return gw.defined() ? gw.to(t) : gw;
-  }
-  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t))) ||
+  // (16-bit on gemmsg: the float32 route's bits, as widening took it,
+  // rounded once: by gemmsg_bmm_sum on the 16-bit operands where it runs,
+  // else on widened copies, M192)
+  bool gemmsg16 = half && !coop_matmul16(t) && conv16_gemmsg(t);
+  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t)) || gemmsg16) ||
       g.scalar_type() != t) {
     return {};
   }
@@ -1479,6 +1488,13 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
     return {};
   }
   at::Tensor xm = x.contiguous().view({N, C, L}), gm = g.contiguous().view({N, Co, L});
+  if (gemmsg16) {
+    at::Tensor gw = at::empty({Co, C}, x.options());
+    if (conv16_pointwise() && gemmsg_bmm_sum(gm, xm.transpose(1, 2), gw)) {
+      return gw.view(wsize);
+    }
+    return at::bmm(gm.to(at::kFloat), xm.transpose(1, 2).to(at::kFloat)).sum(0).to(t).view(wsize);
+  }
   if (half) {
     at::Tensor gw = at::empty({Co, C}, x.options());
     return coop_bmm_sum(gm, xm.transpose(1, 2), gw) ? gw.view(wsize) : at::Tensor();
