@@ -14,7 +14,14 @@
 #if defined(T_f16) || defined(T_bf16)
 #include "_gemm16.slang"
 typealias P = float;
+// (Cin widened exactly, float16 denormals included, as cast.slang: so a
+// split 16-bit gemmsg product has the bits of the float32 one on widened
+// copies, M171)
+#if defined(T_bf16)
 P widen(T x) { return to_f(x); }
+#else
+P widen(T x) { return f32_from_f16_bits(bits_of(x)); }
+#endif
 T narrow(P v) { return from_f(v); }
 P param(slot64 bits) { return slot_float(bits); }
 #else

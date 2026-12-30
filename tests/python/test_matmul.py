@@ -376,6 +376,48 @@ def test_subgroup_gemm_16bit(dtype):
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_subgroup_gemm_16bit_split(dtype):
+    # 16-bit gemmsg products with few output tiles and a long k (weight
+    # gradients) split along k as the float32 product does: float32 partial
+    # sums, added up and rounded once by splitk.slang's 16-bit instance
+    # (M171). The float32 product's launches, and the bits of the float32
+    # product of widened copies, with and without Cin (float16 denormals in
+    # it included).
+    if COOPMAT[dtype] or tv._native.kernel_subgroup_size("gemmsg_f32") == 0 or "Mali" in tv.device_name():
+        pytest.skip("16-bit products do not run on gemmsg here")
+    if not tv._native.capabilities() & (4 if dtype == torch.float16 else 2):
+        pytest.skip("no 16-bit storage for this dtype")
+    g = torch.Generator().manual_seed(5)
+
+    def rand(*shape):
+        return torch.randn(*shape, generator=g).to(dtype).to("vk")
+
+    def launches(f, *ts):
+        f(*ts)
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        f(*ts)
+        tv.synchronize()
+        return tv._native.dispatch_count() - before
+
+    split = False
+    for m, k, n in [(64, 8192, 64), (96, 4100, 130), (20, 3000, 36), (128, 16384, 32)]:
+        a, b = rand(m, k), rand(k, n)
+        c = rand(m, n)
+        if dtype == torch.float16:
+            c[0, :8] = torch.tensor([6e-8, -6e-8, 3e-5, -1e-7, 0.0, -0.0, 1e-6, 5e-7], dtype=dtype)  # (denormals)
+        for f in (torch.matmul, lambda a, b, c: torch.addmm(c, a, b, beta=0.75, alpha=1.5)):
+            ts = (a, b) if f is torch.matmul else (a, b, c)
+            n16, n32 = launches(f, *ts), launches(f, *(t.float() for t in ts))
+            assert n16 == n32, (m, k, n, n16, n32)
+            split = split or n32 > 1
+            got, want = f(*ts), f(*(t.float() for t in ts)).to(dtype)
+            assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), (m, k, n)
+    if not split:
+        pytest.skip("no product split along k on this device")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_coopmat_16bit_gemm(dtype):
     # shaders/gemmcm.slang: 16-bit products accumulated in float32 and rounded
     # once, as the CPU's float32 product of the same values rounded to the
