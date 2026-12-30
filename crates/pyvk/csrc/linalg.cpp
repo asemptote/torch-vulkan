@@ -911,8 +911,9 @@ bool gemm4s(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor& c_
 // bf16 instances, where the device runs gemmsg (subgroup_lanes) and has
 // 16-bit storage: the operands read as they are and the result written
 // rounded once, as the float32 product of widened copies that runs
-// otherwise, in one launch rather than four (M128). Products gemmsg would
-// split along k (its workspace is float32) keep that route.
+// otherwise, in one launch rather than four (M128). Products split along k
+// as the float32 one would be, into float32 partial sums that splitk's
+// 16-bit instance rounds once: two launches (M171).
 bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, const at::Tensor* cin, double alpha,
               double beta) {
   at::ScalarType t = c.scalar_type();
@@ -944,14 +945,16 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
       long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
                     long_k_pieces_sg(sg_groups)),
       k, kc, kSgSplitAlign);
-  if (splits > 1) {
-    return false;
-  }
   GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
   p.alpha = pack_param(alpha, at::kFloat);  // (the kernel scales in float32)
   p.beta = pack_param(beta, at::kFloat);
-  dispatch(kernel, {p.cin != 0 ? 1u : 0u, 0u}, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy),
-           static_cast<uint32_t>(batch));
+  std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, 0u};
+  // (split as the float32 product would be: float32 partial sums, added up
+  // and rounded once by splitk's 16-bit instance, M171)
+  if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, at::kFloat)) {
+    return true;
+  }
+  dispatch(kernel, spec, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(batch));
   return true;
 }
 
