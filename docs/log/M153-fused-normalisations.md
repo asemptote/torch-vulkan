@@ -78,9 +78,9 @@ When M153 was first written (before the correctly rounded `exp`, `log`
 and `tanh` of M141-M147 joined the shared op switches) the AMD figures were
 lower and the one kernel was ahead throughout: forward 4.90 against 5.05 ms
 (4096 × 4096), 4.72 against 5.14 (16384 × 1024), 4.62 against 4.98
-(bfloat16). The larger switch costs every fused kernel there (M152's
-reduction of squares alone: 1.38 ms then, 2.14 now), and the two-pass
-kernel more.
+(bfloat16). Every fused kernel there has slowed since (M152's reduction
+of squares alone: 1.38 ms then, 2.14 now), the two-pass kernel more; the
+larger switches are the likely cause, not yet confirmed.
 
 The first version ran the tail's ops for every element of the second pass,
 to keep one loop: RMSNorm's forward took 7.5 ms against M152's 5.0, since
