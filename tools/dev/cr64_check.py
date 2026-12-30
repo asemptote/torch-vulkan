@@ -1,4 +1,4 @@
-"""Checks torch.exp and torch.log on device "vk" (float64) against the
+"""Checks torch.exp, exp2, expm1, log, log2, log10 and log1p on device "vk" (float64) against the
 correctly rounded result, on random samples (#54, shaders/_cr64.slang).
 
     python tools/dev/cr64_check.py exp --n 1000000 --dump DIR
@@ -22,7 +22,8 @@ import mpmath
 import numpy as np
 
 mpmath.mp.prec = 200
-MPMATH = {"exp": mpmath.exp, "log": mpmath.log}
+MPMATH = {"exp": mpmath.exp, "exp2": lambda v: mpmath.mpf(2) ** v, "expm1": mpmath.expm1, "log": mpmath.log,
+          "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10, "log1p": mpmath.log1p}
 TWO_1074 = mpmath.mpf(2) ** 1074
 
 
@@ -30,11 +31,24 @@ def samples(fn, n, seed=0):
     """n float64 inputs for fn, finite and in its domain."""
     rng = np.random.default_rng(seed)
     k = n // 4
+    sgn = np.sign(rng.uniform(-1, 1, k))
     if fn == "exp":
         parts = [rng.uniform(-745.2, 709.79, k),                                  # by value
-                 np.sign(rng.uniform(-1, 1, k)) * 2.0 ** rng.uniform(-60, 9.47, k),  # by magnitude
+                 sgn * 2.0 ** rng.uniform(-60, 9.47, k),                          # by magnitude
                  rng.uniform(-745.2, -708.0, k),                                  # subnormal results
-                 rng.uniform(-0.02, 0.02, n - 3 * k)]                             # near 0 (k = 0, 1, 2)
+                 rng.uniform(-0.02, 0.02, n - 3 * k)]                             # near 0
+    elif fn == "exp2":
+        parts = [rng.uniform(-1075, 1024, k), sgn * 2.0 ** rng.uniform(-60, 10, k),
+                 rng.uniform(-1075, -1021, k), rng.uniform(-0.02, 0.02, n - 3 * k)]
+    elif fn == "expm1":
+        parts = [rng.uniform(-40, 709.79, k), sgn * 2.0 ** rng.uniform(-60, 9.47, k),
+                 rng.uniform(-0.02, 0.02, k), sgn[: n - 3 * k] * 2.0 ** rng.uniform(-60, -10, n - 3 * k)]
+    elif fn == "log1p":
+        bits = rng.integers(1, 0x7FF0000000000000, k, dtype=np.uint64)
+        parts = [bits.view(np.float64),                                          # every exponent alike
+                 -rng.uniform(0, 1, k),                                          # (-1, 0]
+                 sgn * 2.0 ** rng.uniform(-60, -5, k),                           # near 0
+                 -1 + 2.0 ** rng.uniform(-53, -1, n - 3 * k)]                    # near -1
     else:
         bits = rng.integers(1, 0x7FF0000000000000, k, dtype=np.uint64)          # every exponent alike
         parts = [bits.view(np.float64),
@@ -42,7 +56,8 @@ def samples(fn, n, seed=0):
                  1 + rng.uniform(-0.03, 0.03, k),                                 # near 1
                  rng.integers(1, 1 << 52, n - 3 * k, dtype=np.uint64).view(np.float64)]  # subnormals
     x = np.concatenate(parts)
-    return x[np.isfinite(x) & ((x > 0) if fn == "log" else True)]
+    keep = (x > 0) if fn.startswith("log") and fn != "log1p" else (x > -1) if fn == "log1p" else True
+    return x[np.isfinite(x) & keep]
 
 
 def exact(fn, x):
