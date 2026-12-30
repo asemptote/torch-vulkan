@@ -747,6 +747,20 @@ double epsilon(at::ScalarType t) {
   return t == at::kDouble || t == at::kComplexDouble ? std::numeric_limits<double>::epsilon() : std::numeric_limits<float>::epsilon();
 }
 
+// Jacobi with the sweeps in the kernel (factor.slang's EIG_SMALL) for
+// matrices of 3 x 3 to 32 x 32: eigh of 3 x 3, and the fallback should QL
+// not converge (M183). From 8 x 8 up it was slower than the tridiagonal
+// reduction and QL, and for large batches of 2 x 2 than a dispatch per half
+// round. TORCH_VK_EIGH_SMALL=0 takes a dispatch per half round and a host
+// read per sweep.
+bool eigh_small(int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_EIGH_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n >= 3 && n <= 32;
+}
+
 // Symmetric (Hermitian) eigendecomposition of a3 [B, n, n] (overwritten):
 // (eigenvalues ascending [B, n], real; eigenvectors [B, n, n]).
 std::tuple<at::Tensor, at::Tensor> jacobi_eigh(const at::Tensor& a3, bool want_vectors) {
@@ -764,9 +778,38 @@ std::tuple<at::Tensor, at::Tensor> jacobi_eigh(const at::Tensor& a3, bool want_v
     p.saux2 = static_cast<uint32_t>(per_round * 2);
     p.npairs = static_cast<uint32_t>(per_round);
     double tol = epsilon(a3.scalar_type());
-    at::Tensor norm2 = abs2(a3).sum({1, 2});
+    if (eigh_small(n)) {
+      // A workgroup per matrix takes every round of up to kSweeps sweeps in
+      // one dispatch (EIG_SMALL) and its own test for convergence (as
+      // below, per matrix), and sets its status once done; dispatches of at
+      // most about kWork entry updates, as jacobi_svd's SVD_SMALL.
+      constexpr int64_t kSweeps = 8, kWork = int64_t(1) << 28;
+      at::Tensor status = at::zeros({B}, a3.options());
+      FactorParams q = p;
+      q.pairs = gpu_address(pairs);
+      q.k = static_cast<uint32_t>(rounds);
+      q.saux2 = 1;
+      q.tol = static_cast<float>(tol);
+      // (B is at most kMaxBatch, gpu_matrices: so are the workgroups)
+      int64_t per = std::max<int64_t>(1, kWork / (kSweeps * rounds * per_round * 6 * n));
+      int64_t esize = static_cast<int64_t>(a3.element_size());
+      for (int sweep = 0; sweep < 41; sweep += kSweeps) {
+        q.b = static_cast<uint32_t>(std::min<int64_t>(kSweeps, 41 - sweep));
+        for (int64_t z0 = 0; z0 < B; z0 += per) {
+          q.a = p.a + static_cast<uint64_t>(z0 * a3.stride(0) * esize);
+          q.aux = p.aux + static_cast<uint64_t>(z0 * n * n * esize);
+          q.aux2 = gpu_address(status) + static_cast<uint64_t>(z0 * esize);
+          factor(op::FACTOR_EIG_SMALL, q, std::min(per, B - z0), a3.scalar_type());
+        }
+        if (at::ge(at::real(status), 2).all().item<bool>()) {
+          break;
+        }
+      }
+      rounds = 0;  // (done: no sweeps below)
+    }
+    at::Tensor norm2 = rounds > 0 ? abs2(a3).sum({1, 2}) : at::Tensor();
     bool last = false;
-    for (int sweep = 0; sweep < 40; ++sweep) {
+    for (int sweep = 0; sweep < 40 && rounds > 0; ++sweep) {
       for (int64_t r = 0; r < rounds; ++r) {
         p.pairs = gpu_address(pairs) + static_cast<uint64_t>(r * per_round * 2 * sizeof(int32_t));
         factor(op::FACTOR_EIG_COLS, p, B, a3.scalar_type(), false, false, static_cast<uint32_t>(per_round));

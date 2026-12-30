@@ -31,6 +31,13 @@
 //               zeroing A[p, q] for each pair, applied to columns p, q of A
 //               and of V (at aux); the rotation into aux2
 //   EIG_ROWS    second half: the same rotations applied to rows p, q of A
+//   EIG_SMALL   Jacobi eigenvalues for small matrices, a workgroup per
+//               matrix: up to b sweeps of k rounds of EIG_COLS' and
+//               EIG_ROWS' rotations (npairs pairs a round, from pairs); once
+//               a sweep leaves the off-diagonal part negligible, one more,
+//               then 2 (done) into aux2 at z * saux2 (1 between dispatches
+//               for the last sweep still to come), which a later dispatch
+//               skips
 //   LDL         Bunch-Kaufman LDL^T (LDL^H with UPPER = hermitian) of the
 //               rows x rows matrix's lower triangle in place, as LAPACK's
 //               sytf2 / hetf2 (lower): 1-based pivots into piv, negative
@@ -553,6 +560,104 @@ void eig_cols(uint t, uint pair, uint z)
     }
 }
 
+// EIG_SMALL: every round's pairs at once, L threads per pair, and the
+// sweeps in the kernel (#52 item 3), as SVD_SMALL; the same rotations and
+// test for convergence as EIG_COLS, EIG_ROWS and jacobi_eigh's host loop.
+void eig_small(uint t, uint z)
+{
+    T* a = p.a + z * p.sa;
+    T* v = p.aux + z * p.saux;
+    uint n = p.cols, ld = p.ld, np = p.npairs;
+    R state = re(p.aux2[z * p.saux2]);
+    if (state >= R(2))
+        return;  // (uniform: done in an earlier dispatch)
+    bool last = state >= R(1);
+    uint L = WG;
+    while (L > 1 && L * np > WG)
+        L >>= 1;
+    uint pi = t / L, lane = t % L;
+    // |A|_F^2, which the rotations keep
+    R fro2 = R(0);
+    for (uint e = t; e < n * n; e += WG)
+        fro2 += norm2(a[(e / n) * ld + e % n]);
+    fro2 = reduce_sum_real(t, fro2);
+    R tol = R(p.tol);
+    for (uint sweep = 0; sweep < p.b; sweep++)
+    {
+        for (uint r = 0; r < p.k; r++)
+        {
+            uint2 pq = pi < np ? p.pairs[r * np + pi] : uint2(n, n);
+            bool live = pq.x < n && pq.y < n;
+            uint i_p = live ? pq.x : 0, i_q = live ? pq.y : 0;
+            T apq = live ? a[i_p * ld + i_q] : ZERO;
+            R app = re(a[i_p * ld + i_p]), aqq = re(a[i_q * ld + i_q]);
+            // (every thread forms its pair's rotation, the idle ones and
+            // those of a zero A[p, q] from stand-ins: per-lane float64
+            // divisions came out infinite in partly active SIMD threads on
+            // the UHD 620)
+            bool zero = is_zero(apq);
+#ifdef IS_COMPLEX
+            R g = zero ? R(1) : mag(apq);
+            T ph = zero ? ONE : apq / g;
+#else
+            R g = zero ? R(1) : apq;
+            T ph = ONE;
+#endif
+            R theta = (aqq - app) / (R(2) * g);
+            R tt = sign_of(theta) / (abs(theta) + sqrt(theta * theta + R(1)));
+            R c = R(1) / sqrt(tt * tt + R(1));
+            R s = tt * c;
+            if (zero)
+            {
+                c = R(1);
+                s = R(0);
+            }
+            // (every thread has read A[p, p], A[q, q] and A[p, q] before any
+            // rotates them)
+            barrier();
+            bool rotate = live && s != R(0);
+            T cph = cj(ph);
+            if (rotate)
+                for (uint i = lane; i < n; i += L)
+                {
+                    // A <- A J, V <- V J for J = diag(1, conj(ph)) [[c, s], [-s, c]]
+                    T x = a[i * ld + i_p], y = mul(cph, a[i * ld + i_q]);
+                    a[i * ld + i_p] = c * x - s * y;
+                    a[i * ld + i_q] = s * x + c * y;
+                    T vx = v[i * n + i_p], vy = mul(cph, v[i * n + i_q]);
+                    v[i * n + i_p] = c * vx - s * vy;
+                    v[i * n + i_q] = s * vx + c * vy;
+                }
+            AllMemoryBarrierWithGroupSync();  // (every column pair before the rows)
+            if (rotate)
+                for (uint j = lane; j < n; j += L)
+                {
+                    // A <- J^H A
+                    T x = a[i_p * ld + j], y = mul(ph, a[i_q * ld + j]);
+                    a[i_p * ld + j] = c * x - s * y;
+                    a[i_q * ld + j] = s * x + c * y;
+                }
+            AllMemoryBarrierWithGroupSync();  // (this round's rows before the next's)
+        }
+        if (last)
+        {
+            if (t == 0)
+                p.aux2[z * p.saux2] = fromr(R(2));
+            return;  // (uniform)
+        }
+        // Converged when the off-diagonal part is negligible; then one more
+        // sweep (convergence is quadratic): the small eigenvalues of a
+        // nearly singular matrix need it well below eps |A|.
+        R off2 = R(0);
+        for (uint e = t; e < n * n; e += WG)
+            if (e / n != e % n)
+                off2 += norm2(a[(e / n) * ld + e % n]);
+        last = reduce_sum_real(t, off2) <= fro2 * (tol * tol);
+    }
+    if (t == 0 && last)
+        p.aux2[z * p.saux2] = ONE;
+}
+
 void eig_rows(uint t, uint pair, uint z)
 {
     T* a = p.a + z * p.sa;
@@ -894,6 +999,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_SVD_ROUND: svd_round(t, gid.x, gid.y); break;
     case FACTOR_SVD_SMALL: svd_small(t, gid.x); break;
     case FACTOR_EIG_COLS: eig_cols(t, gid.x, gid.y); break;
+    case FACTOR_EIG_SMALL: eig_small(t, gid.x); break;
     case FACTOR_LDL: ldl(t, gid.x); break;
     case FACTOR_LDL_SOLVE: ldl_solve(t, gid.x); break;
     default: eig_rows(t, gid.x, gid.y); break;  // FACTOR_EIG_ROWS
