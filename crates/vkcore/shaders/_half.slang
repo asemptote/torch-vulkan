@@ -77,3 +77,23 @@ float widen_f16(half x)
     }
     return f32_from_f16_bits(h);
 }
+
+// Set to 1 by vkcore (kernels.rs, F16_NARROW_CONSTANT) where the device
+// keeps float16 denormals and rounds float16 to nearest even beside its
+// float32 and float64 rounding: it then adds RoundingModeRTE 16 (and the
+// widths the device ties to it) to the kernel, and float -> float16 is the
+// GPU's conversion, M174. A NaN becomes PyTorch's sign | 0x7e00, as on the
+// bits path (the conversion may keep part of the payload).
+[vk::constant_id(101)] const int F16_NARROW_HW = 0;
+
+half narrow_f16(float f)
+{
+    if (F16_NARROW_HW != 0)
+    {
+        uint x = bit_cast<uint>(f);
+        if ((x & 0x7fffffffu) > 0x7f800000u)
+            return bit_cast<half>(uint16_t(((x >> 16) & 0x8000u) | 0x7e00u));
+        return half(f);
+    }
+    return to_half(f);
+}
