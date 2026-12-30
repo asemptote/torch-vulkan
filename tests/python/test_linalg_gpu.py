@@ -49,12 +49,15 @@ def test_lu_family(dtype, shape):
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
 @pytest.mark.parametrize("case", ["random", "ties", "zero column", "zeros", "no pivoting"])
-@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200), (4, 256, 256), (6, 100, 48)])
+@pytest.mark.parametrize("shape", [(300, 300), (2, 130, 130), (200, 90), (90, 200), (4, 256, 256), (6, 100, 48),
+                                   (2, 520, 70)])
 def test_lu_panel_pivots(dtype, case, shape):
     # the panel over many workgroups (shaders/getrf.slang; 32 rows each, rows
-    # kept in place and swapped after the panel), and short panels on one
-    # workgroup (PANEL: up to 128 rows, 256 for 4 or more matrices; M133):
-    # LAPACK's pivots (the lowest position on ties), info and factors
+    # kept in place and swapped after the panel), short panels on one
+    # workgroup (PANEL: up to 128 rows, 256 for 4 or more matrices; M133),
+    # and on AMD taller ones on one workgroup a strip at a time
+    # (shaders/getrf_tall.slang, 1, 2 or 4 rows a thread; M187): LAPACK's
+    # pivots (the lowest position on ties), info and factors
     a = make_complex(shape, dtype, 5) if dtype.is_complex else make(shape, dtype, 5)
     if case == "ties":
         a = torch.randint(-2, 3, shape).to(dtype)
@@ -81,6 +84,35 @@ def test_lu_panel_pivots(dtype, case, shape):
     P, L, U = torch.lu_unpack(lu, piv)
     size = max(float(a.abs().max()), 1.0)
     torch.testing.assert_close((P @ L @ U) / size, a / size, **tol(real, 100))
+
+
+def sylvester_hadamard(n):
+    h = torch.ones(1, 1)
+    while h.shape[0] < n:
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("n", [16, 64, 256, 512, 1024])
+@pytest.mark.parametrize("permuted", [False, True])
+def test_lu_exact_ties(dtype, n, permuted):
+    # Hadamard matrices (entries +-1): every step's pivot column has exact
+    # ties, and the eliminations stay exact (multipliers 0 or +-1, entries
+    # powers of two), so every route must give LAPACK's pivots (the lowest
+    # position among the largest), info and factors exactly, whatever the
+    # GPU's rounding or its subgroups. (Random matrices' near-ties can go
+    # either way: CPU LAPACK's own pivots differ between CPUs, M187.)
+    a = sylvester_hadamard(n)
+    if permuted:
+        a = a[torch.randperm(n, generator=torch.Generator().manual_seed(n))]
+    a = a.to(dtype)
+    with on_gpu():
+        vlu, vpiv, vinfo = torch.linalg.lu_factor_ex(a.to("vk"))
+    wlu, wpiv, winfo = torch.linalg.lu_factor_ex(a)
+    assert torch.equal(vpiv.cpu(), wpiv)
+    assert torch.equal(vinfo.cpu(), winfo)
+    assert torch.equal(vlu.cpu(), wlu)
 
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
@@ -515,13 +547,18 @@ def test_qr_panel_routes(switches):
                                       {"TORCH_VK_LU_PANEL_ROWS": "0", "TORCH_VK_LU_GROUPS": "3"},
                                       {"TORCH_VK_LU_GROUPS": "1"},
                                       {"TORCH_VK_LU_SMALL": "0", "TORCH_VK_LU_PANEL_ROWS": "0"},
-                                      {"TORCH_VK_LU_SMALL": "0"}],
-                         ids=["columns", "three_groups", "one_group", "small_by_columns", "small_by_panel"])
+                                      {"TORCH_VK_LU_SMALL": "0"},
+                                      {"TORCH_VK_LU_TALL": "0"},
+                                      {"TORCH_VK_LU_TALL": "1"}],
+                         ids=["columns", "three_groups", "one_group", "small_by_columns", "small_by_panel", "no_tall",
+                              "tall_everywhere"])
 def test_lu_panel_routes(switches):
     # (developer switches: a dispatch per column for every panel, and START
     # and STEP on three workgroups or one, each taking several chunks of 32
     # rows (M137); small matrices by the panels instead of SMALL (M185),
-    # by PANEL or a dispatch per column; the LU tests above in a fresh process)
+    # by PANEL or a dispatch per column; tall panels by START and the STEPs,
+    # or on one workgroup on every GPU that can (M187); the LU tests above in
+    # a fresh process)
     import os
     import subprocess
     import sys
@@ -529,6 +566,6 @@ def test_lu_panel_routes(switches):
     if any(k in os.environ for k in switches):
         pytest.skip("a switch is set: the tests above take that route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_lu_panel_pivots or test_lu_small_pivots or test_rectangular_lu"],
+                          "test_lu_panel_pivots or test_lu_small_pivots or test_rectangular_lu or test_lu_exact_ties"],
                          env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
