@@ -148,7 +148,8 @@ _BLOCK_INVERSES = r"""
 import sys, torch, torch_vulkan
 g = torch.Generator().manual_seed(0)
 out = {}
-for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+wide = bool(torch_vulkan._native.capabilities() & 1)  # (float64 arithmetic)
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
     for B, n in ((1, 1), (5, 3), (7, 16), (3, 31), (2, 45), (4, 46), (3, 63), (2, 64), (2, 100)):
         a = torch.randn(B, n, n, generator=g, dtype=torch.float64).to(dt) + 4 * torch.eye(n, dtype=dt)
         b = torch.randn(B, n, 2, generator=g, dtype=torch.float64).to(dt)
