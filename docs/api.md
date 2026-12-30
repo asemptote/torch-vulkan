@@ -409,7 +409,7 @@ dtype (float32, float16, bfloat16) becomes one kernel that reads its inputs
 once and writes its outputs once, such as GPT-2's tanh GELU written as seven
 ops, or a bias, activation and residual add. Tensors of the run's shape,
 scalars, and tensors broadcast along the other dimensions (a bias, a
-per-channel scale, a per-row value) can be its inputs. The kernel interprets a small program, so a long
+per-channel scale, a per-row value, and expands of them, as in `mean`'s backward) can be its inputs. The kernel interprets a small program, so a long
 chain costs more than its memory traffic alone, but far less than the ops'
 separate kernels: GPT-2's GELU forward and backward run about three times as
 fast as eagerly. Each op computes its own kernel's formula, in float32
