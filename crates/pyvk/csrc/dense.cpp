@@ -467,8 +467,39 @@ void apply_pivots(const at::Tensor& x3, const at::Tensor& piv, bool reverse) {
 }
 
 // X = A^{-1} B (or A^{-T} B with adjoint) from LU factors; b3 [B, n, k].
+// LU solves of at most 64 rows (and, below, few right-hand sides) in one
+// dispatch (factor.slang's LU_SOLVE; M184); TORCH_VK_LU_SOLVE_SMALL=0 takes
+// the interchanges, then each triangle's block inverse and product.
+bool lu_solve_small(int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SOLVE_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n >= 1 && n <= kBlock;
+}
+
 at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& b3, bool adjoint) {
   at::Tensor x = b3.clone(at::MemoryFormat::Contiguous);
+  int64_t B = lu3.size(0), n = lu3.size(1), k = x.size(2);
+  int64_t np = 1;
+  while (np < n) np <<= 1;
+  int64_t tiles = (k + 256 / np - 1) / (256 / np);
+  // (up to two workgroups per matrix: each reads all of L and U, and for
+  // more columns the block inverses' products were faster; B, a workgroup
+  // row each, can exceed A's batch when A broadcasts against B)
+  if (!adjoint && lu_solve_small(n) && B > 0 && B <= kMaxBatch && k > 0 && tiles <= 2) {
+    at::Tensor lu = lu3.contiguous();
+    at::Tensor pv = piv.contiguous();
+    FactorParams p = params_for(lu);
+    p.piv = gpu_address(pv);
+    p.spiv = static_cast<uint32_t>(pv.stride(0));
+    p.aux = gpu_address(x);
+    p.saux = static_cast<uint32_t>(n * k);
+    p.cols = static_cast<uint32_t>(k);
+    p.b = static_cast<uint32_t>(np);
+    factor(op::FACTOR_LU_SOLVE, p, B, x.scalar_type(), false, false, static_cast<uint32_t>(tiles));
+    return x;
+  }
   if (!adjoint) {
     apply_pivots(x, piv, false);  // P^T B
     triangular_solve_inplace(lu3, x, /*upper=*/false, /*unit=*/true);
