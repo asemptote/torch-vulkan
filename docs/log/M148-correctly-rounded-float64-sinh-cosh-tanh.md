@@ -99,3 +99,13 @@ is back where it was:
 (The first op of a process also starts the device.) The float32 module
 shrank from 2.03 to 1.82 MB with the same change; its cold first use is 1.4
 to 2.1 s (abs 1.6, tanh 2.1, exp 1.5).
+
+## Recording the build
+
+A comparison of "main" with another branch once reported float64 exp2,
+log2, log10, expm1 and log1p wrong on main. The "main" that ran it was a
+three-week-old extension left in another worktree, from before these
+functions were correctly rounded. A fresh main build gave bit-identical
+results to the other branch, and its SPIR-V was byte-identical to the one
+inspected. Correctness checks now record the commit and build date of the
+torch_vulkan that ran them (`tests/python/test_cr64.py`'s docstring).

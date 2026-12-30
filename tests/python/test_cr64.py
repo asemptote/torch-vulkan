@@ -1,7 +1,12 @@
 """Correctly rounded float64 exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh and tanh
 (shaders/_cr64.slang, #54): a sample
 of inputs, the special values and the edges of the ranges, against mpmath's
-result rounded once. tools/dev/cr64_check.py checks larger samples."""
+result rounded once. tools/dev/cr64_check.py checks larger samples.
+
+When reporting a correctness check (here, cr64_check.py, cr32_check.py or
+any comparison of two builds), record the commit and build date of the
+torch_vulkan that ran it (`torch_vulkan.__file__` and its extension's date):
+a stale build in another worktree was once taken for main (M148)."""
 
 import os
 import struct
