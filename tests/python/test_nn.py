@@ -1749,6 +1749,15 @@ _CONV16_CASES = [
     ((2, 16, 50), (24, 16, 5), 1, 2, 1, 1, False, True),             # 1-D
     ((1, 8, 6, 7, 5), (16, 8, 3, 3, 3), 1, 1, 1, 1, False, False),   # 3-D
     ((1, 64, 16, 16), (64, 64, 3, 3), 1, 1, 1, 1, False, False),     # one sample
+    # 1 x 1 on the pointwise routes (M192): 8 and 16 outputs forward, and
+    # weight gradients summed over the batch (whole, split along k, and with
+    # 8 inputs, which the float32 product runs as vectors)
+    ((2, 32, 9, 9), (8, 32, 1, 1), 1, 0, 1, 1, False, True),
+    ((2, 48, 9, 9), (16, 48, 1, 1), 1, 0, 1, 1, False, True),
+    ((4, 16, 28, 28), (96, 16, 1, 1), 1, 0, 1, 1, False, False),
+    ((4, 128, 14, 14), (256, 128, 1, 1), 1, 0, 1, 1, False, True),
+    ((2, 32, 64, 64), (64, 32, 1, 1), 1, 0, 1, 1, False, False),
+    ((4, 8, 28, 28), (64, 8, 1, 1), 1, 0, 1, 1, False, False),
 ]
 
 
