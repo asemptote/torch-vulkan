@@ -218,15 +218,71 @@ at::Tensor empty_column_major(at::IntArrayRef sizes, const at::TensorOptions& op
 
 // ---------------------------------------------------------------- triangular solves
 
+struct TrinvParams {
+  uint64_t a, inv;
+  uint32_t ld, sa, k, b, batch, bp;
+};
+static_assert(sizeof(TrinvParams) == 40, "must match shaders/trinv.slang");
+
+// shaders/trinv.slang (M195) forms the inverses with their columns in shared
+// memory, several small blocks to a workgroup: the same arithmetic as
+// factor.slang's TRI_INV, which goes through global memory. Its shared memory
+// is the workgroup's blocks' lower triangles, xs entries (rounded up to 128
+// so that few variants are built): at most 16 KiB, which every device has,
+// except for 64 x 64 blocks in float64 and complex64 and blocks of more than
+// 44 rows in complex128 (up to 32 KiB; complex128 64 x 64 takes TRI_INV).
+// Blocks of up to 32 rows everywhere; larger ones on AMD GPUs only: on the
+// HD 530 they were as fast at 48 rows and slower at 64 (up to 1.8x), a
+// workgroup's 64 threads on one block, where TRI_INV's 256 had more
+// in flight; not yet measured elsewhere. TORCH_VK_TRI_INV_SHARED=0 takes
+// TRI_INV always.
+constexpr int64_t kTrinvWG = 64;  // WG in shaders/trinv.slang
+bool trinv_shared(at::ScalarType t, int64_t b, int64_t xs) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_TRI_INV_SHARED");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  int64_t bytes = xs * static_cast<int64_t>(c10::elementSize(t));
+  return on && (b <= 32 || amd) && (bytes <= 16384 || (bytes <= 32768 && has_feature(kFeatureShared32K)));
+}
+
 // Inverses [B, b, b] of the b x b triangular blocks at (k, k) of a3.
 at::Tensor block_inverse(const at::Tensor& a3, int64_t k, int64_t b, bool upper, bool unit) {
   at::Tensor inv = at::empty({a3.size(0), b, b}, a3.options());
-  FactorParams p = params_for(a3);
-  p.aux = gpu_address(inv);
-  p.saux = static_cast<uint32_t>(b * b);
-  p.k = static_cast<uint32_t>(k);
-  p.b = static_cast<uint32_t>(b);
-  factor(op::FACTOR_TRI_INV, p, a3.size(0), a3.scalar_type(), upper, unit);
+  int64_t batch = a3.size(0), bp = 1;
+  while (bp < b) bp *= 2;
+  int64_t bpw = kTrinvWG / std::min(bp, kTrinvWG);  // blocks per workgroup
+  int64_t xs = (bpw * (b * (b + 1) / 2) + 127) / 128 * 128;
+  bool shared = b >= 1 && b <= kBlock && trinv_shared(a3.scalar_type(), b, xs);
+  // (in dispatches of at most kMaxBatch workgroups: a matrix broadcast
+  // against more right-hand sides than that, M184)
+  int64_t per = shared ? bpw * kMaxBatch : kMaxBatch;
+  for (int64_t z0 = 0; z0 < batch; z0 += per) {
+    int64_t nb = std::min(per, batch - z0);
+    at::Tensor a = a3.narrow(0, z0, nb), out = inv.narrow(0, z0, nb);
+    if (shared) {
+      TrinvParams p{};
+      p.a = gpu_address(a);
+      p.inv = gpu_address(out);
+      p.ld = static_cast<uint32_t>(a.stride(1));
+      p.sa = static_cast<uint32_t>(a.stride(0));
+      p.k = static_cast<uint32_t>(k);
+      p.b = static_cast<uint32_t>(b);
+      p.batch = static_cast<uint32_t>(nb);
+      p.bp = static_cast<uint32_t>(bp);
+      dispatch(std::string("trinv_") + dtype_label(a.scalar_type()),
+               {upper ? 1u : 0u, unit ? 1u : 0u, static_cast<uint32_t>(xs)}, p,
+               static_cast<uint32_t>((nb + bpw - 1) / bpw));
+    } else {
+      FactorParams p = params_for(a);
+      p.aux = gpu_address(out);
+      p.saux = static_cast<uint32_t>(b * b);
+      p.k = static_cast<uint32_t>(k);
+      p.b = static_cast<uint32_t>(b);
+      factor(op::FACTOR_TRI_INV, p, nb, a.scalar_type(), upper, unit);
+    }
+  }
   return inv;
 }
 
@@ -239,14 +295,38 @@ static_assert(sizeof(TrsvParams) == 72, "must match shaders/trsv.slang");
 // Matrices of more than one block with right-hand sides up to this many go
 // through shaders/trsv.slang (a dispatch per diagonal block; M131), others
 // through block inverses and products (batched products are faster for one
-// block, and for many columns). TORCH_VK_TRSV_COLS=n sets it (0: products
-// always).
+// block, and for many columns): 128 on AMD, 64 elsewhere (M188: the HD 530's
+// products are as fast from 64 columns, the L40S's from 64, M131).
+// TORCH_VK_TRSV_COLS=n sets it (0: products always).
 int64_t trsv_max_cols() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_TRSV_COLS");
-    return env != nullptr ? std::atoll(env) : int64_t{64};
-  }();
+  static const char* env = std::getenv("TORCH_VK_TRSV_COLS");
+  if (env != nullptr) return std::atoll(env);
+  VK_PER_DEVICE(int64_t, n, vkt_vendor_id() == 0x1002 ? 128 : 64);
   return n;
+}
+
+// The inverses [B, nblocks, ib, ib] (ib = min(kBlock, n)) of every kBlock x
+// kBlock diagonal block of the triangular t3 [B, n, n] (row- or column-major),
+// in one dispatch of shaders/trsv.slang (its OP 0: factor.slang's TRI_INV
+// inverses). Needs float32 or 32 KiB of shared memory.
+at::Tensor all_block_inverses(const at::Tensor& t3, bool upper, bool unit) {
+  int64_t B = t3.size(0), n = t3.size(1);
+  int64_t nblocks = (n + kBlock - 1) / kBlock, ib = std::min(kBlock, n);
+  at::Tensor inv = at::empty({B, nblocks, ib, ib}, t3.options());
+  TrsvParams p{};
+  p.a = gpu_address(t3);
+  p.inv = gpu_address(inv);
+  p.n = static_cast<uint32_t>(n);
+  bool trans = t3.stride(2) != 1;
+  p.ld = static_cast<uint32_t>(trans ? t3.stride(2) : t3.stride(1));
+  p.sa = static_cast<uint32_t>(t3.stride(0));
+  p.nblocks = static_cast<uint32_t>(nblocks);
+  p.ib = static_cast<uint32_t>(ib);
+  p.rows = static_cast<uint32_t>(B);  // (OP 0: the matrices)
+  std::string kernel = std::string("trsv_") + dtype_label(t3.scalar_type());
+  dispatch(kernel, {0u, upper ? 1u : 0u, unit ? 1u : 0u, 1u, trans ? 1u : 0u}, p,
+           static_cast<uint32_t>((B * nblocks + 3) / 4));
+  return inv;
 }
 
 // Y <- T^{-1} Y as triangular_solve_inplace, in shaders/trsv.slang.
@@ -290,6 +370,16 @@ void trsv(const at::Tensor& t3, const at::Tensor& y, bool upper, bool unit) {
   y.copy_(x);
 }
 
+// TORCH_VK_TRSM_FUSED=0: the general route's inverse and copy per block,
+// as before M188.
+bool trsm_fused() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_TRSM_FUSED");
+    return env == nullptr || std::atoi(env) != 0;
+  }();
+  return on;
+}
+
 // Y <- T^{-1} Y for square triangular T [B, n, n] (row- or column-major
 // matrices) and Y [B, n, k] (contiguous).
 void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool upper, bool unit) {
@@ -303,20 +393,36 @@ void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool u
   }
   at::Tensor t3 = t3_.contiguous();
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
-  int64_t nblocks = (n + kBlock - 1) / kBlock;
+  // Every block's inverse in one dispatch where trsv.slang runs (the same
+  // inverses as block_inverse's), and each block's solution written to x
+  // (one product, not a product and a copy into y), copied to y at the end:
+  // two launches per block instead of four, and the same results (M188).
+  int64_t B = t3.size(0), nblocks = (n + kBlock - 1) / kBlock;
+  bool fused = trsm_fused() && nblocks > 1 && B * nblocks <= 4 * 65535 &&
+               (t3.scalar_type() == at::kFloat || has_feature(kFeatureShared32K));
+  at::Tensor invs = fused ? all_block_inverses(t3, upper, unit) : at::Tensor();
+  at::Tensor x = fused ? at::empty_like(y) : y;
   for (int64_t bi = 0; bi < nblocks; ++bi) {
     // Lower: top-down (forward substitution); upper: bottom-up.
     int64_t blk = upper ? nblocks - 1 - bi : bi;
     int64_t k = blk * kBlock, b = std::min(kBlock, n - k);
-    at::Tensor inv = block_inverse(t3, k, b, upper, unit);
-    at::Tensor yk = y.narrow(1, k, b);
-    yk.copy_(at::bmm(inv, yk));
+    at::Tensor xk = x.narrow(1, k, b);
+    if (fused) {
+      // (a short last block's inverse with its own rows: the products then
+      // take block_inverse's route, and give its results, for every shape)
+      at::Tensor inv = invs.select(1, blk);
+      if (b < inv.size(1)) inv = inv.narrow(1, 0, b).narrow(2, 0, b).contiguous();
+      at::bmm_out(xk, inv, y.narrow(1, k, b));
+    } else {
+      xk.copy_(at::bmm(block_inverse(t3, k, b, upper, unit), xk));
+    }
     if (upper && k > 0) {
-      y.narrow(1, 0, k).baddbmm_(t3.narrow(1, 0, k).narrow(2, k, b), yk, 1.0, -1.0);
+      y.narrow(1, 0, k).baddbmm_(t3.narrow(1, 0, k).narrow(2, k, b), xk, 1.0, -1.0);
     } else if (!upper && k + b < n) {
-      y.narrow(1, k + b, n - k - b).baddbmm_(t3.narrow(1, k + b, n - k - b).narrow(2, k, b), yk, 1.0, -1.0);
+      y.narrow(1, k + b, n - k - b).baddbmm_(t3.narrow(1, k + b, n - k - b).narrow(2, k, b), xk, 1.0, -1.0);
     }
   }
+  if (fused) y.copy_(x);
 }
 
 // Solves op(A) X = B (left) or X op(A) = B (right) for triangular A [B, n, n]
@@ -387,16 +493,100 @@ int64_t lu_panel_rows() {
 }
 
 // Matrices of at most 16 rows and columns, and of at most 64 when there
-// are fewer than 4, factor in one dispatch, several to a workgroup with
-// their rows in registers (getrf.slang's SMALL; M185): for 4 or more
-// larger ones PANEL was faster on the HD 530 (up to 2.2x at 64 x 64).
-// TORCH_VK_LU_SMALL=0 takes the panel route below.
+// are fewer than 4 or on AMD GPUs, factor in one dispatch, several to a
+// workgroup with their rows in registers (getrf.slang's SMALL; M185, M196):
+// for 4 or more larger ones PANEL was faster on the HD 530 (up to 2.2x at
+// 64 x 64), SMALL on the AMD iGPU at every size measured. TORCH_VK_LU_SMALL=0
+// takes the panel route below.
 bool lu_small(int64_t batch, int64_t m, int64_t n) {
   static const bool on = [] {
     const char* e = std::getenv("TORCH_VK_LU_SMALL");
     return e == nullptr || std::string(e) != "0";
   }();
-  return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4);
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4 || amd);
+}
+
+struct GetrfSmallParams {
+  uint64_t a, piv, info;
+  uint32_t rows, cols, ld, sa, spiv, batch;
+};
+static_assert(sizeof(GetrfSmallParams) == 48, "must match shaders/getrf_small.slang");
+
+// SMALL with each step's pivot found by subgroup reductions (shaders/
+// getrf_small.slang; #52, M197): SMALL's results, two barriers a column in
+// place of SMALL's 3 + log2(rows). By default on Intel GPUs for 4 or more
+// matrices of 17 to 32 rows and at most as many columns, which took PANEL
+// (not wider ones, whose results would change: PANEL's route updates the
+// columns right of its panel by products, which round differently from
+// SMALL's elimination of the whole width, getf2's): lu_factor of 4096 32 x 32
+// matrices on the HD 530 in 0.34 of PANEL's time in float32, 0.52 in
+// float64, 0.49 in complex64 and 0.47 in complex128 (SMALL as it is: 0.54
+// and 0.75 in float32 and float64). Elsewhere unmeasured as a default (AMD
+// takes SMALL, M196). It needs subgroups of a size the pipeline can require,
+// with votes and arithmetic (kernels.rs). TORCH_VK_LU_SMALL_SG=0 turns it
+// off; =1 takes it wherever it can run, for matrices of at most 64 rows and
+// columns (more than 32: 16 columns a thread, which spill on the HD 530);
+// =tree as =1 with each pivot from SMALL's tree (tests).
+int lu_small_sg_env() {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SMALL_SG");
+    if (e == nullptr || *e == '\0') return -1;
+    return std::string(e) == "tree" ? 2 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  return env;
+}
+
+bool lu_small_sg(at::ScalarType t, int64_t batch, int64_t m, int64_t n) {
+  int env = lu_small_sg_env();
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  if (env == 0 || (env < 0 && !intel) || m > kBlock || n > kBlock) {
+    return false;
+  }
+  if (env < 0 && (m > 32 || n > m || m <= 16 || batch < 4)) {
+    return false;
+  }
+  std::string name = std::string("getrf_small_") + dtype_label(t);
+  return vkt_kernel_subgroup_size(name.c_str()) > 0;
+}
+
+struct GetrfTallParams {
+  uint64_t a, piv, info;
+  uint32_t rows, ld, sa, k, b, spiv;
+};
+static_assert(sizeof(GetrfTallParams) == 48, "must match shaders/getrf_tall.slang");
+constexpr int64_t kTallRows = 1024;  // WG x the largest ROWQ in shaders/getrf_tall.slang
+
+// Panels taller than PANEL's, of up to kTallRows rows, on one workgroup per
+// matrix with a strip of the panel in registers (shaders/getrf_tall.slang;
+// #52, M187): one dispatch instead of START and a STEP per column. By
+// default on AMD GPUs only: faster there (lu_factor at n = 1024 in 0.67x
+// the time on an AMD iGPU), slower on the HD 530 (one workgroup on one of
+// its three subslices, against STEP's several), not yet measured elsewhere.
+// It needs subgroups of a size the pipeline can require (kernels.rs).
+// TORCH_VK_LU_TALL=0 takes START and the STEPs always, =1 this wherever it
+// can run.
+bool lu_tall(at::ScalarType t) {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_LU_TALL");
+    return e == nullptr || *e == '\0' ? -1 : std::atoi(e);
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || (env < 0 && !amd)) {
+    return false;
+  }
+  std::string name = std::string("getrf_tall_") + dtype_label(t);
+  return vkt_kernel_subgroup_size(name.c_str()) > 0;
+}
+
+// The tallest panel getrf_tall takes: kTallRows, or TORCH_VK_LU_TALL_ROWS=n
+// (at most kTallRows).
+int64_t lu_tall_rows() {
+  static const int64_t n = [] {
+    const char* e = std::getenv("TORCH_VK_LU_TALL_ROWS");
+    return std::min<int64_t>(e != nullptr && *e != '\0' ? std::atoll(e) : kTallRows, kTallRows);
+  }();
+  return n;
 }
 
 struct Lu {
@@ -417,6 +607,25 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
   }
   std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
   uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
+  if (lu_small_sg(a.scalar_type(), B, m, n)) {
+    GetrfSmallParams g{gpu_address(r.lu), gpu_address(r.piv), gpu_address(r.info),
+                       static_cast<uint32_t>(m), static_cast<uint32_t>(n),
+                       static_cast<uint32_t>(r.lu.stride(1)), static_cast<uint32_t>(r.lu.stride(0)),
+                       static_cast<uint32_t>(kmax), bz};
+    int64_t np = 1, nc = 1;
+    while (np < m) np <<= 1;
+    while (nc < n) nc <<= 1;
+    // C columns per thread: 8 for float32, 4 for wider types (on the HD 530
+    // 8 and 16 took SMALL to SIMD8 in float64, half the threads in flight);
+    // C <= np as SMALL's
+    int64_t want = c10::elementSize(a.scalar_type()) == 4 ? 8 : 4;
+    int64_t cols = std::max(np * nc / 256, std::min<int64_t>({want, nc, np}));
+    int64_t per = 256 / (np * (nc / cols));  // matrices per workgroup
+    uint32_t tree = lu_small_sg_env() == 2 ? 1u : 0u;
+    dispatch(std::string("getrf_small_") + dtype_label(a.scalar_type()), {unit, static_cast<uint32_t>(cols), tree}, g,
+             static_cast<uint32_t>((B + per - 1) / per), 1u);
+    return r;
+  }
   if (lu_small(B, m, n)) {
     GetrfParams g{};
     g.a = gpu_address(r.lu);
@@ -468,6 +677,10 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows * chunks - 1) / (kGetrfRows * chunks));
     if (m - k <= std::min<int64_t>(lu_panel_rows(), B >= 4 ? 256 : 128)) {
       dispatch(kernel, {op::GETRF_PANEL, unit}, g, 1u, bz);
+    } else if (m - k <= lu_tall_rows() && lu_tall(a.scalar_type())) {
+      GetrfTallParams tp{g.a, g.piv, g.info, g.rows, g.ld, g.sa, g.k, g.b, g.spiv};
+      uint32_t rowq = m - k <= 256 ? 1u : m - k <= 512 ? 2u : 4u;
+      dispatch(std::string("getrf_tall_") + dtype_label(a.scalar_type()), {unit, rowq}, tp, 1u, bz);
     } else {
       dispatch(kernel, {op::GETRF_START, unit}, g, gx, bz);
       for (int64_t j = k; j < k + b; ++j) {
@@ -496,16 +709,59 @@ void apply_pivots(const at::Tensor& x3, const at::Tensor& piv, bool reverse) {
   if (x3.numel() == 0 || piv.size(1) == 0) {
     return;
   }
-  FactorParams p = params_for(x3);
-  p.piv = gpu_address(piv);
-  p.spiv = static_cast<uint32_t>(piv.stride(0));
-  p.b = static_cast<uint32_t>(piv.size(1));
-  factor(op::FACTOR_LASWP, p, x3.size(0), x3.scalar_type(), /*upper=*/reverse);
+  // (in dispatches of at most kMaxBatch matrices: right-hand sides
+  // broadcast against one matrix can be more, M184)
+  int64_t batch = x3.size(0);
+  for (int64_t z0 = 0; z0 < batch; z0 += kMaxBatch) {
+    int64_t nb = std::min(kMaxBatch, batch - z0);
+    at::Tensor x = x3.narrow(0, z0, nb);
+    at::Tensor pv = piv.size(0) == batch ? piv.narrow(0, z0, nb) : piv;
+    FactorParams p = params_for(x);
+    p.piv = gpu_address(pv);
+    p.spiv = static_cast<uint32_t>(pv.stride(0));
+    p.b = static_cast<uint32_t>(pv.size(1));
+    factor(op::FACTOR_LASWP, p, nb, x.scalar_type(), /*upper=*/reverse);
+  }
 }
 
 // X = A^{-1} B (or A^{-T} B with adjoint) from LU factors; b3 [B, n, k].
+// LU solves of at most 64 rows (and, below, few right-hand sides) in one
+// dispatch (factor.slang's LU_SOLVE; M184); TORCH_VK_LU_SOLVE_SMALL=0 takes
+// the interchanges, then each triangle's block inverse and product. Not for
+// one right-hand side and at most 16 rows except on AMD GPUs: on the HD 530
+// the block inverses (M195) were as fast there in float32 and faster in
+// float64 (4096 of 16 x 16: 17 against 23 ms).
+bool lu_solve_small(int64_t n, int64_t k) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SOLVE_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  return on && n >= 1 && n <= kBlock && (n > 16 || k > 1 || amd);
+}
+
 at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& b3, bool adjoint) {
   at::Tensor x = b3.clone(at::MemoryFormat::Contiguous);
+  int64_t B = lu3.size(0), n = lu3.size(1), k = x.size(2);
+  int64_t np = 1;
+  while (np < n) np <<= 1;
+  int64_t tiles = (k + 256 / np - 1) / (256 / np);
+  // (up to two workgroups per matrix: each reads all of L and U, and for
+  // more columns the block inverses' products were faster; B, a workgroup
+  // row each, can exceed A's batch when A broadcasts against B)
+  if (!adjoint && lu_solve_small(n, k) && B > 0 && B <= kMaxBatch && k > 0 && tiles <= 2) {
+    at::Tensor lu = lu3.contiguous();
+    at::Tensor pv = piv.contiguous();
+    FactorParams p = params_for(lu);
+    p.piv = gpu_address(pv);
+    p.spiv = static_cast<uint32_t>(pv.stride(0));
+    p.aux = gpu_address(x);
+    p.saux = static_cast<uint32_t>(n * k);
+    p.cols = static_cast<uint32_t>(k);
+    p.b = static_cast<uint32_t>(np);
+    factor(op::FACTOR_LU_SOLVE, p, B, x.scalar_type(), false, false, static_cast<uint32_t>(tiles));
+    return x;
+  }
   if (!adjoint) {
     apply_pivots(x, piv, false);  // P^T B
     triangular_solve_inplace(lu3, x, /*upper=*/false, /*unit=*/true);
