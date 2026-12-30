@@ -33,8 +33,16 @@ rows, 16 for 32, 32 for 16 and so on), not the adjoint solve (`adjoint=True`
 in `linalg.lu_solve`), and at most 65535 matrices,
 one workgroup row each: when one matrix broadcasts against more right-hand
 side batches than that, the old route takes them
-(`test_lu_solve_small_broadcast_batch`).
+(`test_lu_solve_small_broadcast_batch`), its row interchanges and block
+inverses in dispatches of at most 65535 workgroups (they had one
+workgroup per matrix, and 70000 was over lavapipe's limit). Nor does it take
+one right-hand side with at most 16 rows except on AMD GPUs (see below).
 `TORCH_VK_LU_SOLVE_SMALL=0` turns it off.
+
+LU_SOLVE substitutes rather than multiplying by the triangles' inverses,
+so its results differ from the old route's in the last bits (both are
+backward stable; the tests compare both with the CPU's at the usual
+tolerances).
 
 ## Timings
 
@@ -93,6 +101,54 @@ gain least, since there a dispatch was already spread over many
 matrices.
 
 L40S and H100 timings are pending.
+
+## Against M195's block inverses
+
+M195 (`trinv.slang`) made the old route's block inverses up to 3.3x
+faster and left their results unchanged, bit for bit. LU_SOLVE changes the
+rounding, so it is kept only where it stays clearly faster. Measured on top
+of M195, best of 10 after 3 warm-ups, the two routes alternated (M195's →
+LU_SOLVE), best of two runs each; random A + 4I; ms.
+
+AMD iGPU:
+
+| dtype | B | n | `solve`, k = 1 | k = 8 | `lu_solve`, k = 1 | k = 8 |
+|--|--:|--:|--|--|--|--|
+| float32 | 256 | 32 | 2.24 → 1.52 | 2.19 → 1.53 | 1.06 → 0.71 | 1.32 → 0.70 |
+| float32 | 256 | 64 | 5.58 → 4.00 | 6.25 → 4.90 | 2.36 → 1.00 | 2.86 → 1.69 |
+| float32 | 4096 | 16 | 3.83 → 3.10 | 7.31 → 3.30 | 2.82 → 2.21 | 4.73 → 2.45 |
+| float32 | 4096 | 32 | 13.9 → 11.4 | 16.3 → 11.0 | 8.09 → 4.84 | 10.9 → 5.35 |
+| float32 | 4096 | 64 | 60.7 → 41.8 | 69.1 → 51.4 | 32.7 → 11.3 | 41.0 → 20.9 |
+| float64 | 256 | 64 | 9.35 → 6.83 | 10.5 → 7.05 | 5.09 → 1.31 | 7.73 → 3.22 |
+| float64 | 4096 | 16 | 4.66 → 4.26 | 15.6 → 4.46 | 3.96 → 2.97 | 15.3 → 3.22 |
+| float64 | 4096 | 32 | 22.1 → 18.5 | 33.3 → 20.3 | 11.5 → 6.71 | 22.8 → 8.09 |
+| float64 | 4096 | 64 | 115 → 75.5 | 158 → 105 | 64.7 → 18.6 | 108 → 47.6 |
+
+HD 530:
+
+| dtype | B | n | `solve`, k = 1 | k = 8 | `lu_solve`, k = 1 | k = 8 |
+|--|--:|--:|--|--|--|--|
+| float32 | 256 | 32 | 9.99 → 8.93 | 11.4 → 9.86 | 4.17 → 2.85 | 5.02 → 3.55 |
+| float32 | 256 | 64 | 35.1 → 25.8 | 36.4 → 31.3 | 15.5 → 5.31 | 16.9 → 10.8 |
+| float32 | 4096 | 16 | 20.5 → 21.4 | 28.6 → 24.4 | 14.8 → 14.8 | 22.9 → 17.6 |
+| float32 | 4096 | 32 | 149 → 135 | 162 → 147 | 47.6 → 30.2 | 60.3 → 42.4 |
+| float32 | 4096 | 64 | 529 → 399 | 549 → 488 | 212 → 67.6 | 232 → 156 |
+| float64 | 256 | 16 | 4.43 → 4.81 | 5.60 → 4.76 | 1.52 → 2.24 | 3.87 → 2.66 |
+| float64 | 256 | 64 | 53.9 → 38.3 | 61.7 → 46.0 | 24.1 → 7.22 | 31.8 → 15.2 |
+| float64 | 4096 | 16 | 36.0 → 43.1 | 71.7 → 48.1 | 17.4 → 23.4 | 53.0 → 28.4 |
+| float64 | 4096 | 32 | 217 → 196 | 286 → 210 | 71.6 → 47.3 | 140 → 60.7 |
+| float64 | 4096 | 64 | 835 → 599 | 957 → 721 | 356 → 105 | 477 → 227 |
+
+(n = 24 and 48 fall between their neighbours; `inv`, with n right-hand
+sides, mostly takes the block inverses either way, and was unchanged
+except at n = 16, where 32 columns fit LU_SOLVE's two workgroups: 5.54 →
+3.20 ms in float32 and 16.3 → 4.96 in float64 on the AMD iGPU, 29.9 →
+29.5 and 73.6 → 51.9 on the HD 530.)
+
+LU_SOLVE is faster in every case but one: a single right-hand side with
+at most 16 rows on the HD 530, where it was as fast in float32 and slower
+in float64 (4096 of 16 x 16: 17.4 → 23.4 ms). So that case keeps the
+block inverses except on AMD GPUs, where LU_SOLVE was faster there too.
 
 ## Next
 

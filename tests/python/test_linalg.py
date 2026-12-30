@@ -130,7 +130,8 @@ def test_solve_triangular_shapes_and_layouts(dtype, shape):
 def test_lu_solve_small(dtype, shape):
     # (at most 64 rows and two workgroups' columns: interchanges and both
     # substitutions in one dispatch, M184; (2, 64, 9) and (2, 20, 40) have too
-    # many columns and take the block inverses' products)
+    # many columns and take the block inverses' products, as (5, 1, 1) does
+    # except on AMD GPUs)
     B, n, k = shape
     tol = dict(rtol=1e-9, atol=1e-9) if dtype in (torch.float64, torch.complex128) else dict(rtol=2e-4, atol=2e-4)
     mk = make_complex if dtype.is_complex else make

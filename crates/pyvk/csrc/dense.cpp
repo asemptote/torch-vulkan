@@ -663,13 +663,17 @@ void apply_pivots(const at::Tensor& x3, const at::Tensor& piv, bool reverse) {
 // X = A^{-1} B (or A^{-T} B with adjoint) from LU factors; b3 [B, n, k].
 // LU solves of at most 64 rows (and, below, few right-hand sides) in one
 // dispatch (factor.slang's LU_SOLVE; M184); TORCH_VK_LU_SOLVE_SMALL=0 takes
-// the interchanges, then each triangle's block inverse and product.
-bool lu_solve_small(int64_t n) {
+// the interchanges, then each triangle's block inverse and product. Not for
+// one right-hand side and at most 16 rows except on AMD GPUs: on the HD 530
+// the block inverses (M195) were as fast there in float32 and faster in
+// float64 (4096 of 16 x 16: 17 against 23 ms).
+bool lu_solve_small(int64_t n, int64_t k) {
   static const bool on = [] {
     const char* e = std::getenv("TORCH_VK_LU_SOLVE_SMALL");
     return e == nullptr || std::string(e) != "0";
   }();
-  return on && n >= 1 && n <= kBlock;
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  return on && n >= 1 && n <= kBlock && (n > 16 || k > 1 || amd);
 }
 
 at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& b3, bool adjoint) {
@@ -681,7 +685,7 @@ at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tens
   // (up to two workgroups per matrix: each reads all of L and U, and for
   // more columns the block inverses' products were faster; B, a workgroup
   // row each, can exceed A's batch when A broadcasts against B)
-  if (!adjoint && lu_solve_small(n) && B > 0 && B <= kMaxBatch && k > 0 && tiles <= 2) {
+  if (!adjoint && lu_solve_small(n, k) && B > 0 && B <= kMaxBatch && k > 0 && tiles <= 2) {
     at::Tensor lu = lu3.contiguous();
     at::Tensor pv = piv.contiguous();
     FactorParams p = params_for(lu);
