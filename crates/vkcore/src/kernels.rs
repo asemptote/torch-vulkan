@@ -305,7 +305,7 @@ const CAP_BFLOAT16_COOPERATIVE_MATRIX: u32 = 5118; // BFloat16CooperativeMatrixK
 
 /// Kernels (by name prefix, first match) written for a fixed subgroup size,
 /// with the size each prefers.
-const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32)];
+const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32), ("getrf_tall", 16)];
 
 /// Kernels (by name prefix) written for exactly this many lanes, which also
 /// run on devices without size control whose only subgroup size it is.
