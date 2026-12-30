@@ -101,9 +101,17 @@ In a channels-last model's backward, g arrives channels last. The weight
 gradient read it contiguous (`g.contiguous()`, a copy of the whole of g
 for each layer) except under `AT`, which copied it channels last. Where g
 is channels last already and a group's output channels are a multiple of
-8, `AT` now applies whatever OH OW, and reads g in place: no copy at all.
-(Contiguous g keeps the rule above.) Tested by the `all_last` cases of
-`test_conv_implicit_weight_grad_16bit`.
+8, `AT` can now apply whatever OH OW, and read g in place: no copy at all.
+(Contiguous g keeps the rule above.)
+
+This is off by default, behind `TORCH_VK_CONVCMW=glast`, until it is
+measured and tested on the L40S. The route needs cooperative matrices, and
+neither GPU available while the cluster was unreachable (the AMD test GPU
+and the Intel HD 530) nor CI's lavapipe has them, so it has not run yet.
+Turning it on by default is the follow-up. `test_conv_weight_grad_g_last`
+runs the `all_last` cases of `test_conv_implicit_weight_grad_16bit` with
+the switch on, in a subprocess; the cases themselves, in the main process,
+check the default route with g channels last.
 
 ## Tests
 
