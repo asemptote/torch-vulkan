@@ -1785,6 +1785,19 @@ def test_conv16_bits_of_the_float32_route(dtype, case):
             assert a.dtype == dtype and torch.equal(a.cpu(), e.to(dtype).cpu())
 
 
+def test_conv16_gemmsg_switched_on():
+    # TORCH_VK_CONV16=gemmsg: the route above where it is not the default
+    # (off but on AMD, M190), the same bits, in a subprocess
+    if tv._native.capabilities() & (16 | 32) or "Mali" in tv._native.device_name():
+        pytest.skip("16-bit products on cooperative matrices or gemm4s")
+    if any(s in tv._native.device_name() for s in ("AMD", "Radeon")):
+        pytest.skip("the default on AMD")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv16_bits_of_the_float32_route"],
+                         env=dict(os.environ, TORCH_VK_CONV16="gemmsg"), capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 DIRECT_CONV_SCRIPT = r"""
 import os, torch, torch.nn.functional as F, torch_vulkan as tv
 if os.environ["TORCH_VK_CONV"] == "direct" and tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:

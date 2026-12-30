@@ -178,14 +178,18 @@ const char* dwconv_label(at::ScalarType t);
 // gemm4s; a device without 16-bit storage) they are widened to float32 as
 // before. TORCH_VK_CONV16=widen: always widened, for comparisons.
 bool conv16_gemmsg(at::ScalarType t) {
-  static const bool off = [] {
-    const char* env = std::getenv("TORCH_VK_CONV16");
-    return env != nullptr && std::strcmp(env, "widen") == 0;
+  // TORCH_VK_CONV16=widen turns it off, =gemmsg on where it runs; by default
+  // on AMD only, the GPU where it was measured faster (docs/log/M190: on
+  // Intel's HD 530 two backward shapes were 12-14% slower).
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_CONV16");
+    return e == nullptr ? 0 : std::strcmp(e, "widen") == 0 ? 1 : std::strcmp(e, "gemmsg") == 0 ? 2 : 0;
   }();
   auto runs = [](at::ScalarType u) {
     uint32_t lanes = gemmsg_lanes();
     const char* label = storage_label(u);
-    return !off && lanes != 0 && label != nullptr && !coop_matmul16(u) && dwconv_label(u) != nullptr &&
+    bool on = env == 2 || (env == 0 && vkt_vendor_id() == 0x1002);
+    return on && lanes != 0 && label != nullptr && !coop_matmul16(u) && dwconv_label(u) != nullptr &&
            vkt_kernel_subgroup_size((std::string("gemmsg_") + label).c_str()) == lanes;
   };
   VK_PER_DEVICE(bool, f16, runs(at::kHalf));

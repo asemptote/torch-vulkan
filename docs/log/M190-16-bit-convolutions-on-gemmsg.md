@@ -20,8 +20,10 @@ products can stay 16-bit and give the bits of the route they replace.
 16-bit products on gemmsg (its float32 lanes, the 16-bit kernel's subgroup
 size), the dtype has 16-bit storage and `dwconv`'s 16-bit instances, and
 there are no 16-bit cooperative matrices. So NVIDIA's route (cooperative
-matrices) and Arm's (gemm4s) are unchanged. `TORCH_VK_CONV16=widen` turns
-it off.
+matrices) and Arm's (gemm4s) are unchanged. It is on by default on AMD
+only, the GPU where it was measured faster (see Results).
+`TORCH_VK_CONV16=gemmsg` turns it on wherever it runs, and
+`TORCH_VK_CONV16=widen` turns it off.
 
 - **Forward.** `conv_forward` keeps 16-bit inputs that reach its im2col
   columns 16-bit (`conv16_columns`): 16-bit columns, then `bmm`/`baddbmm`,
@@ -45,7 +47,28 @@ it off.
 AMD test GPU, bfloat16, batch 8, ms, best of 3 runs alternating with
 `TORCH_VK_CONV16=widen`, with M171's 16-bit split-k:
 
-RESULTS
+| convolution | forward, widened | forward, 16-bit | backward, widened | backward, 16-bit | launches (backward) |
+|---|--:|--:|--:|--:|--:|
+| 64 → 64, 28 × 28 | 1.49 | 1.42 | 3.99 | 3.54 | 16 → 13 |
+| 128 → 128, 14 × 14 | 1.40 | 1.33 | 3.34 | 2.92 | 17 → 14 |
+| 256 → 256, 7 × 7 | 1.30 | 1.24 | 3.08 | 2.46 | 16 → 13 |
+| 512 → 512, 4 × 4 | 1.55 | 1.29 | 4.41 | 3.20 | 16 → 13 |
+| 64 → 128, stride 2 | 1.01 | 0.86 | 2.45 | 2.27 | 18 → 15 |
+| 128 → 256, stride 2 | 0.86 | 0.75 | 2.91 | 2.41 | 18 → 15 |
+| 256 → 512, stride 2 | 0.97 | 0.73 | 5.01 | 3.91 | 18 → 15 |
+| stem, 3 → 64, 7 × 7, stride 2 | 1.83 | 1.32 | 2.62 | 2.35 | 9 → 7 |
+| 1 × 1, 64 → 128, stride 2 | 0.32 | 0.23 | 0.84 | 0.64 | 14 → 11 |
+
+Every shape is faster, the backward by 10–29%.
+
+Intel HD 530 (Mesa), the same shapes with `TORCH_VK_CONV16=gemmsg`: the
+forward is within ±6% of the widened route, but two backward shapes are
+slower, 64 → 64 at 28 × 28 (17.60 → 20.07 ms, +14%) and the stem
+(21.83 → 24.53 ms, +12%), though the backward saves 3 launches. There
+`conv4s` takes the input gradient in both modes (`conv4s_bf16` against
+`conv4s_f32`), and the weight gradient is `gemmsg_bf16` against
+`gemmsg_f32`; one of the 16-bit kernels is slower than its float32 one
+on that GPU. So the default stays widened there.
 
 Without M171, most of these products split along k and widened their
 operands inside matmul. Those operands are the columns, larger than the
@@ -60,3 +83,5 @@ depthwise, dilated, transposed, 1-D, 3-D and one sample, some with a bias.
 The output and the input, weight and bias gradients must equal the
 widened route's bit for bit (`torch.equal`). It skips where 16-bit products
 run on cooperative matrices or on Arm, whose 16-bit sums differ by design.
+`test_conv16_gemmsg_switched_on` reruns it with `TORCH_VK_CONV16=gemmsg`
+in a subprocess, where the route is not the default (Intel).
