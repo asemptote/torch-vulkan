@@ -504,3 +504,155 @@ float expm1_cr32(float x)
     float3 st = tf_add(tf_mul(tt, cr32_exp_w(rt)), float3(-sub, 0.0f, 0.0f));
     return (cr32_round3(st.x, st.y, st.z) * p1) * p2;
 }
+
+// ---------------------------------------------------------------- sinh, cosh, tanh
+
+// a / b for double-floats, b > 0, about 2^-45 relative: a.x / b.x from the
+// GPU's reciprocal (Vulkan allows 2.5 ulp, so a few ulps off), corrected by
+// its residual, then a second term from the residual left (a.x - p.x is
+// exact: p.x is within a few ulps of a.x). One division, not three.
+float2 ff_div(float2 a, float2 b)
+{
+    float rb = 1.0f / b.x;
+    float q = a.x * rb;
+    float2 p = two_prod32(q, b.x);
+    q += ((((a.x - p.x) - p.y) + a.y) - q * b.y) * rb;
+    p = two_prod32(q, b.x);
+    float r = (((a.x - p.x) - p.y) + a.y) - q * b.y;
+    return cr32_fast_two_sum(q, r * rb);
+}
+
+// a / b for triple-floats, b > 0, about 2^-66 relative: four quotient terms,
+// each from the exact-enough residual of the ones before
+float3 tf_div(float3 a, float3 b)
+{
+    float q0 = a.x / b.x;
+    float3 r = tf_add(a, -tf_mul(float3(q0, 0.0f, 0.0f), b));
+    float q1 = r.x / b.x;
+    r = tf_add(r, -tf_mul(float3(q1, 0.0f, 0.0f), b));
+    float q2 = r.x / b.x;
+    r = tf_add(r, -tf_mul(float3(q2, 0.0f, 0.0f), b));
+    return tf_add(tf_renorm(q0, q1, q2), float3(r.x / b.x, 0.0f, 0.0f));
+}
+
+// e^x - 1 for 2^-12 <= x <= 20 as a double-float, about 2^-47 relative:
+// expm1's fast path, 2^e (T (1 + q) - 2^-e), with the scaling by 2^e (e <= 28)
+// done before rounding
+float2 cr32_expm1_ff(float x)
+{
+    float kf = floor(x * cr32_f(CR32_EXP_INV) + 0.5f);
+    int k = int(kf);
+    int j = k & 63, e = k >> 6;
+    float sub = bit_cast<float>(uint(127 - e) << 23), s = bit_cast<float>(uint(127 + e) << 23);
+    float3 tt = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
+    float3 unused;
+    float2 q = cr32_expm1_q(cr32_exp_reduce(x, kf, unused, false));
+    float2 d = ff_add(ff_add(two_sum32(tt.x, -sub), tt.yz), ff_mul(tt.xy, q));
+    return d * s;
+}
+
+// the same as a triple-float, about 2^-60 relative (the series on x for
+// x < 2^-5, where T e^r - 1 cancels)
+float3 cr32_expm1_tf(float x)
+{
+    if (x < 0.03125f) return cr32_expm1_slow(x);
+    float kf = floor(x * cr32_f(CR32_EXP_INV) + 0.5f);
+    int k = int(kf);
+    int j = k & 63, e = k >> 6;
+    float sub = bit_cast<float>(uint(127 - e) << 23), s = bit_cast<float>(uint(127 + e) << 23);
+    float3 tt = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
+    float3 rt;
+    cr32_exp_reduce(x, kf, rt, true);
+    return tf_add(tf_mul(tt, cr32_exp_w(rt)), float3(-sub, 0.0f, 0.0f)) * s;
+}
+
+// (e^a + sgn e^-a) / 2 for 17.5 < a <= 89.5: e^a / 2 by exp's paths, with
+// e^a 2^-e = y. e^-a / 2 is under 2^-50 of e^a / 2, inside the fast path's
+// rounding test; the slow path adds it, as sgn / (y 2^2e) next to y, since a
+// value of e^a / 2 within 2^-50 of a rounding boundary is not ruled out.
+float cr32_exp_half(float a, float sgn)
+{
+    float kf = floor(a * cr32_f(CR32_EXP_INV) + 0.5f);
+    int k = int(kf);
+    int j = k & 63, e = k >> 6;  // e in [25, 129]
+    float3 rt;
+    bool ok;
+    float res = cr32_exp_tail(cr32_exp_reduce(a, kf, rt, false), j, e - 1, ok);
+    if (ok) return res;
+    cr32_exp_reduce(a, kf, rt, true);
+    float3 t = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
+    float3 y = tf_mul(t, cr32_exp_w(rt));
+    if (e <= 60)  // (beyond, 2^-2e is far below the triple's precision)
+        y = tf_add(y, float3(sgn * (1.0f / y.x) * bit_cast<float>(uint(127 - 2 * e) << 23), 0.0f, 0.0f));
+    return cr32_round(y, e - 1, 0.0f, ok);
+}
+
+// sinh x = (u + u / (1 + u)) / 2, u = e^|x| - 1: every term positive, so no
+// cancellation for small x. |x| < 2^-12 gives x (x^3/6 is under half an ulp),
+// and |x| > 17.5 goes to cr32_exp_half. One fast path below 17.5; the slow
+// path redoes it in triple-float.
+float sinh_cr32(float x)
+{
+    float a = abs(x);
+    if (isnan(x)) return x + x;
+    if (a < 2.44140625e-4f) return x;  // |x| < 2^-12
+    float r;
+    if (a > 89.5f) r = f32_inf();
+    else if (a > 17.5f) r = cr32_exp_half(a, -1.0f);
+    else
+    {
+        float2 u = cr32_expm1_ff(a);
+        float2 s = ff_add(u, ff_div(u, ff_add(float2(1.0f, 0.0f), u)));
+        bool ok;
+        r = cr32_round_any(s * 0.5f, 2.273736754e-13f, ok);  // 2^-42
+        if (!ok)
+        {
+            float3 ut = cr32_expm1_tf(a);
+            float3 st = tf_add(ut, tf_div(ut, tf_add(float3(1.0f, 0.0f, 0.0f), ut))) * 0.5f;
+            r = cr32_round3(st.x, st.y, st.z);
+        }
+    }
+    return x < 0.0f ? -r : r;
+}
+
+// cosh x = (w + 1/w) / 2, w = e^|x| = 1 + u; |x| < 2^-12 gives 1 (x^2/2 is
+// under half an ulp of 1)
+float cosh_cr32(float x)
+{
+    float a = abs(x);
+    if (isnan(x)) return x + x;
+    if (a < 2.44140625e-4f) return 1.0f;  // |x| < 2^-12
+    if (a > 89.5f) return f32_inf();
+    if (a > 17.5f) return cr32_exp_half(a, 1.0f);
+    float2 w = ff_add(float2(1.0f, 0.0f), cr32_expm1_ff(a));
+    float2 s = ff_add(w, ff_div(float2(1.0f, 0.0f), w));
+    bool ok;
+    float r = cr32_round_any(s * 0.5f, 2.273736754e-13f, ok);  // 2^-42
+    if (ok) return r;
+    float3 wt = tf_add(float3(1.0f, 0.0f, 0.0f), cr32_expm1_tf(a));
+    float3 st = tf_add(wt, tf_div(float3(1.0f, 0.0f, 0.0f), wt)) * 0.5f;
+    return cr32_round3(st.x, st.y, st.z);
+}
+
+// tanh x = u / (u + 2), u = e^2|x| - 1; |x| < 2^-12 gives x (x^3/3 is under
+// half an ulp), |x| >= 9.1 gives 1 (1 - tanh x < 2^-25 from 9.0109)
+float tanh_cr32(float x)
+{
+    float a = abs(x);
+    if (isnan(x)) return x + x;
+    if (a < 2.44140625e-4f) return x;  // |x| < 2^-12
+    float r = 1.0f;
+    if (a < 9.1f)
+    {
+        float2 u = cr32_expm1_ff(a + a);
+        bool ok;
+        r = cr32_round_any(ff_div(u, ff_add(float2(2.0f, 0.0f), u)), 2.273736754e-13f, ok);  // 2^-42
+        if (!ok)
+        {
+            float3 ut = cr32_expm1_tf(a + a);
+            float3 st = tf_div(ut, tf_add(float3(2.0f, 0.0f, 0.0f), ut));
+            r = cr32_round3(st.x, st.y, st.z);
+        }
+    }
+    return x < 0.0f ? -r : r;
+}
