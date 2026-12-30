@@ -202,10 +202,11 @@ bool conv16_gemmsg(at::ScalarType t) {
 // (more rows spill float32 accumulators there), elsewhere (Intel) 8 x 4,
 // and 8 x 8 for float16 arithmetic; on Intel 4 x 4 for float16 and bfloat16
 // storage (docs/log/M193: widening their pieces per tap, 8 rows spilled
-// accumulators in the HD 530's inner loop; 4 rows ran 17-28% faster, as
-// fast as float32's 8 x 4 or faster). The tiles sum each output in the same
-// order: the bits do not depend on the tile. TORCH_VK_CONV4S_TILE=r8n1,
-// r4n2 or r4n1 (16-bit storage only) chooses one, for comparisons.
+// accumulators in the HD 530's inner loop; 4 rows took 16-29% less time,
+// though 2-D convolutions still trail float32's 8 x 4). The tiles sum each
+// output in the same order: the bits do not depend on the tile.
+// TORCH_VK_CONV4S_TILE=r8n1, r4n2 or r4n1 (16-bit storage only) chooses
+// one, for comparisons.
 const Conv4sTile& conv4s_tile(at::ScalarType t, bool half_math) {
   static const char* env = std::getenv("TORCH_VK_CONV4S_TILE");
   bool storage16 = !half_math && (t == at::kHalf || t == at::kBFloat16);
