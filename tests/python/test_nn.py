@@ -233,8 +233,9 @@ def test_conv_depthwise_dtypes(dtype):
     (2, 6, 1, (17, 13), 3, 2, 1, 1), (2, 4, 2, (16, 16), 5, 2, 2, 1), (2, 3, 1, (11, 12), 3, (2, 1), 1, 1),
     (2, 5, 1, (15, 14), 3, 3, 0, 2), (1, 4, 3, (29,), 4, 2, 1, 1), (3, 2, 1, (7, 6, 9), 3, 2, 1, 1)])
 def test_conv_depthwise_strided_input_grad(dims, c, m, size, k, stride, pad, dil):
-    # the input's gradient of a strided depthwise convolution, gathered per
-    # input element in one launch (dwconv.slang MODE 3, M96), against the CPU
+    # the input's gradient of a strided depthwise convolution, gathered in
+    # one launch (dwconv.slang MODE 4, a block of stride-many input elements
+    # an invocation, M191; M96's MODE 3 below), against the CPU
     conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
     x = make((3, c) + size, torch.float32)
     w = make((c * m, 1) + (k,) * dims, torch.float32, 1)
@@ -250,6 +251,42 @@ def test_conv_depthwise_strided_input_grad(dims, c, m, size, k, stride, pad, dil
             got = torch.ops.aten.convolution_backward(g.to("vk"), xh.to("vk"), wh.to("vk"), *args)[0]
         # summed in float32 and rounded once
         check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=2e-2)
+
+
+@pytest.mark.parametrize("dims,cg,groups,m,size,k,stride,pad,dil", [
+    (2, 4, 3, 4, (17, 13), 3, 2, 1, 1), (2, 8, 2, 8, (16, 15), 3, 2, 1, 1), (2, 16, 2, 16, (9, 9), 3, 2, 1, 1),
+    (2, 2, 3, 5, (12, 11), 3, (2, 1), 1, 1), (2, 3, 2, 2, (15, 14), 3, 3, 0, 2), (1, 4, 2, 3, (29,), 4, 2, 1, 1),
+    (3, 2, 2, 2, (7, 6, 9), 3, 2, 1, 1), (2, 32, 1, 4, (8, 8), 3, 2, 1, 1)])
+def test_conv_grouped_strided_input_grad(dims, cg, groups, m, size, k, stride, pad, dil):
+    # the input's gradient of a strided grouped convolution (cg input and m
+    # output channels a group), gathered in one launch for up to 16 input
+    # channels a group (dwconv.slang MODE 4, M191; 32: the transposed
+    # convolution by phases), against the CPU
+    conv = [F.conv1d, F.conv2d, F.conv3d][dims - 1]
+    x = make((3, cg * groups) + size, torch.float32)
+    w = make((m * groups, cg) + (k,) * dims, torch.float32, 1)
+    compare_with_cpu(lambda x, w: conv(x, w, None, stride, pad, dil, groups), x, w)
+    for dtype in [torch.float16, torch.bfloat16]:
+        xh, wh = x.to(dtype), w.to(dtype)
+        y = conv(xh.double(), wh.double(), None, stride, pad, dil, groups)
+        g = make(y.shape, torch.float32, 2).to(dtype)
+        args = ([0], [stride] * dims if isinstance(stride, int) else list(stride), [pad] * dims, [dil] * dims,
+                False, [0] * dims, groups, [True, False, False])
+        want = torch.ops.aten.convolution_backward(g.double(), xh.double(), wh.double(), *args)[0]
+        with on_gpu():
+            got = torch.ops.aten.convolution_backward(g.to("vk"), xh.to("vk"), wh.to("vk"), *args)[0]
+        # summed in float32 and rounded once
+        check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=2e-2 * max(1, m * k ** dims // 9) ** 0.5)
+
+
+def test_dw_input_grad_per_element():
+    # TORCH_VK_DW_INPUT_GRAD=elem: the test above on MODE 3, an invocation
+    # per input element (M96), in a subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv_depthwise_strided_input_grad"],
+                         env=dict(os.environ, TORCH_VK_DW_INPUT_GRAD="elem"), capture_output=True, text=True,
+                         timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
 def test_conv_depthwise_grouped_products():

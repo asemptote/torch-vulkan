@@ -1253,21 +1253,29 @@ std::vector<std::pair<int64_t, int64_t>> symmetric(at::IntArrayRef padding);
 at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at::IntArrayRef xsize,
                                 at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
                                 int64_t groups) {
-  static const bool on = [] {
+  // TORCH_VK_DW_INPUT_GRAD=0: off (the transposed convolution by phases);
+  // =elem: MODE 3, an invocation per element, not MODE 4's per block of
+  // stride-many elements (M191)
+  static const int mode = [] {
     const char* env = std::getenv("TORCH_VK_DW_INPUT_GRAD");
-    return env == nullptr || std::strcmp(env, "0") != 0;
+    return env == nullptr ? 4 : std::strcmp(env, "0") == 0 ? 0 : std::strcmp(env, "elem") == 0 ? 3 : 4;
   }();
+  // Grouped (more than one input channel a group): MODE 4 for up to
+  // TORCH_VK_GRP_INPUT_GRAD input channels a group (0: none), M191
+  static const int64_t grouped_limit = [] {
+    const char* env = std::getenv("TORCH_VK_GRP_INPUT_GRAD");
+    return env != nullptr ? int64_t(std::atoll(env)) : int64_t(16);
+  }();
+  int64_t CG = w.size(1);
+  bool on = mode != 0 && (CG == 1 || (mode == 4 && CG <= grouped_limit));
   at::ScalarType t = g_in.scalar_type();
-  int64_t s = g_in.dim() - 2, numel = 1, taps = 1;
+  int64_t s = g_in.dim() - 2, numel = 1;
   bool strided = false;
-  for (int64_t d = 0; d < s; ++d) {
-    strided = strided || stride[d] > 1;
-    taps *= w.size(2 + d);
-  }
+  for (int64_t d = 0; d < s; ++d) strided = strided || stride[d] > 1;
   for (int64_t v : xsize) numel *= v;
-  if (!on || !strided || s > 3 || w.scalar_type() != t || dwconv_label(t) == nullptr || xsize[1] != groups ||
-      w.size(1) != 1 || w.size(0) % groups != 0 || numel >= (int64_t(1) << 31) ||
-      g_in.numel() >= (int64_t(1) << 31) || w.size(0) * taps >= (int64_t(1) << 31)) {
+  if (!on || !strided || s > 3 || w.scalar_type() != t || dwconv_label(t) == nullptr || xsize[1] != groups * CG ||
+      w.size(0) % groups != 0 || numel >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31) ||
+      w.numel() >= (int64_t(1) << 31)) {
     return {};
   }
   at::Tensor gx = at::empty(xsize, g_in.options());
@@ -1279,10 +1287,15 @@ at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at:
   p.x = gpu_address(g);
   p.w = gpu_address(wc);
   p.y = gpu_address_out(gx);
-  p.total = static_cast<uint32_t>(numel);
+  int64_t items = numel;
+  if (mode == 4) {
+    items = xsize[0] * xsize[1];
+    for (int64_t d = 0; d < s; ++d) items *= ceil_div(xsize[2 + d], stride[d]);
+  }
+  p.total = static_cast<uint32_t>(items);
   uint32_t ngroups = 0;
   check(vkt_grid_1d(static_cast<uint64_t>(p.total), &ngroups, &p.gstride));
-  dispatch(std::string("dwconv_") + dwconv_label(t), {0u, 3u}, p, ngroups);
+  dispatch(std::string("dwconv_") + dwconv_label(t), {0u, static_cast<uint32_t>(mode)}, p, ngroups);
   return gx;
 }
 

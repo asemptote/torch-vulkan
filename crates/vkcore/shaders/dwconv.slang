@@ -15,7 +15,8 @@
 //   MODE 2, the weight's gradient of a 2-D convolution with CG >= 1 input
 //   channels per group, in pieces of the batch (see weight_grad_pieces).
 //   MODE 3, the input's gradient of a depthwise convolution (CG = 1): one
-//   invocation per input element (see input_grad).
+//   invocation per input element (see input_grad); MODE 4 the same, one
+//   invocation per block of stride-many elements (input_grad_block).
 // i(o, t) = (od sd - pd + kd dd, oh sh - ph + kh dh, ow sw - pw + kw dw).
 // Taps outside x are skipped, as in the CPU's (oneDNN's) depthwise
 // convolution: an infinite or NaN weight does not reach the outputs whose
@@ -150,19 +151,62 @@ void weight_grad_pieces(uint lane, uint t, uint e, uint piece)
 // convolution over phases and interleave them with a copy (M96).
 void input_grad(uint i)
 {
-    uint Do = p.osz.x, Ho = p.osz.y, Wo = p.osz.z;
     uint Di = p.isz.x, Hi = p.isz.y, Wi = p.isz.z;
-    uint KD = p.osz.w, KH = p.isz.w, KW = p.st.w;
-    uint taps = KD * KH * KW, L = Do * Ho * Wo, C = p.cm / p.m;
     uint r = i;
     int iw = int(r % Wi);
     r /= Wi;
     int ih = int(r % Hi);
     r /= Hi;
     int id = int(r % Di);
-    r /= Di;
-    uint c = r % C;
-    uint n = r / C;
+    input_grad_at(r / Di, id, ih, iw, i);
+}
+
+// MODE 4: MODE 3 for a block of st.x x st.y x st.z input elements a
+// invocation (b counts blocks along w, then h, d and (n, c)), one of each
+// phase: every lane then runs the same taps, where one element a lane
+// alternated between phases with 1 and 2 taps along each dim (M191).
+void input_grad_block(uint b)
+{
+    uint Di = p.isz.x, Hi = p.isz.y, Wi = p.isz.z;
+    uint Bw = (Wi + p.st.z - 1u) / p.st.z, Bh = (Hi + p.st.y - 1u) / p.st.y, Bd = (Di + p.st.x - 1u) / p.st.x;
+    uint r = b;
+    uint bw = r % Bw;
+    r /= Bw;
+    uint bh = r % Bh;
+    r /= Bh;
+    uint bd = r % Bd;
+    uint nc = r / Bd;
+    for (uint dd = 0; dd < p.st.x; dd++)
+    {
+        uint id = bd * p.st.x + dd;
+        if (id >= Di)
+            break;
+        for (uint hh = 0; hh < p.st.y; hh++)
+        {
+            uint ih = bh * p.st.y + hh;
+            if (ih >= Hi)
+                break;
+            for (uint ww = 0; ww < p.st.z; ww++)
+            {
+                uint iw = bw * p.st.z + ww;
+                if (iw >= Wi)
+                    break;
+                input_grad_at(nc, int(id), int(ih), int(iw), ((nc * Di + id) * Hi + ih) * Wi + iw);
+            }
+        }
+    }
+}
+
+// gx[i] for input element i = (nc = n C + c, id, ih, iw).
+void input_grad_at(uint nc, int id, int ih, int iw, uint i)
+{
+    uint Do = p.osz.x, Ho = p.osz.y, Wo = p.osz.z;
+    uint KD = p.osz.w, KH = p.isz.w, KW = p.st.w;
+    uint CG = p.dl.w;
+    uint taps = KD * KH * KW, L = Do * Ho * Wo, C = p.cm / p.m * CG;
+    uint c = nc % C;
+    uint n = nc / C;
+    uint g = c / CG, j = c % CG;
     A acc = A(0);
     int ed0 = id + p.pd.x, eh0 = ih + p.pd.y, ew0 = iw + p.pd.z;
     if (p.dl.x == 1u && p.dl.y == 1u && p.dl.z == 1u && ed0 >= 0 && eh0 >= 0 && ew0 >= 0)
@@ -175,8 +219,8 @@ void input_grad(uint i)
         int ow0 = int((uint(ew0) - kw0) / p.st.z);
         for (uint m = 0; m < p.m; m++)
         {
-            uint oc = c * p.m + m;
-            uint gbase = (n * p.cm + oc) * L, wbase = oc * taps;
+            uint oc = g * p.m + m;
+            uint gbase = (n * p.cm + oc) * L, wbase = (oc * CG + j) * taps;
             int od = od0;
             for (uint kd = kd0; kd < KD && od >= 0; kd += p.st.x, od--)
             {
@@ -202,8 +246,8 @@ void input_grad(uint i)
     }
     for (uint m = 0; m < p.m; m++)
     {
-        uint oc = c * p.m + m;
-        uint gbase = (n * p.cm + oc) * L, t = oc * taps;
+        uint oc = g * p.m + m;
+        uint gbase = (n * p.cm + oc) * L, t = (oc * CG + j) * taps;
         for (uint kd = 0; kd < KD; kd++)
         {
             int ed = id + p.pd.x - int(kd * p.dl.x);
@@ -281,6 +325,12 @@ void main(uint3 id: SV_DispatchThreadID, uint3 gid: SV_GroupID, uint3 lid: SV_Gr
     {
         for (uint i = id.x; i < p.total; i += p.gstride)
             input_grad(i);
+        return;
+    }
+    if (MODE == 4)
+    {
+        for (uint b = id.x; b < p.total; b += p.gstride)
+            input_grad_block(b);
         return;
     }
     uint Do = p.osz.x, Ho = p.osz.y, Wo = p.osz.z;
