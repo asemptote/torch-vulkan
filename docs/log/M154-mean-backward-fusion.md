@@ -33,6 +33,9 @@ runs:
 The division no longer costs a pass over memory of its own: 10% of the
 mean's training step, 3% of RMSNorm's, whose backward has more ops besides.
 
+On Intel GPUs backend "vk" runs the graph's ops eagerly by default (M198),
+so this applies there only with `TORCH_VK_FUSION=1`.
+
 ## Limits
 
 Expands whose source is not broadcastable as one block of dims (an expand
