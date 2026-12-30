@@ -259,7 +259,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> native_layer_norm_backward(
     gw = (g2 * xhat).sum(0).view(normalized_shape).to(weight.scalar_type());
   }
   if (mask[2] && bias.defined()) {
-    gb = g2.sum(0, false, st).view(normalized_shape).to(bias.scalar_type());
+    // (a 16-bit bias of g's dtype: the sum written as 16-bit by the
+    // reduction itself, accumulated in float32 as the float32 sum: M172)
+    gb = bias.scalar_type() == g2.scalar_type() ? g2.sum(0).view(normalized_shape)
+                                                : g2.sum(0, false, st).view(normalized_shape).to(bias.scalar_type());
   }
   return {gx, gw, gb};
 }

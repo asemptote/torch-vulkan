@@ -160,19 +160,75 @@ struct Conv4sTile {
   const char* label;
   int64_t rows, cols;
 };
-constexpr Conv4sTile kConv4sR8N1 = {"r8n1", 16, 64}, kConv4sR4N2 = {"r4n2", 8, 128}, kConv4sR8N2 = {"r8n2", 16, 128};
+constexpr Conv4sTile kConv4sR8N1 = {"r8n1", 16, 64}, kConv4sR4N2 = {"r4n2", 8, 128}, kConv4sR8N2 = {"r8n2", 16, 128},
+                     kConv4sR4N1 = {"r4n1", 8, 64};
 
 bool arm_gpu() {
   VK_PER_DEVICE(bool, arm, vkt_vendor_id() == 0x13B5);
   return arm;
 }
 
+const char* dwconv_label(at::ScalarType t);
+
+// Whether float16 (bfloat16) convolutions keep their columns, gradients and
+// products in that dtype where its products have no cooperative matrices:
+// where gemm() runs them on gemmsg.slang's 16-bit instances (M128), whose
+// results have the bits of the float32 product of widened copies, so the
+// convolution's result is the bits of the float32 route it replaces, rounded
+// once, without the widening copies (M190). Elsewhere (Arm, which keeps
+// gemm4s; a device without 16-bit storage) they are widened to float32 as
+// before. TORCH_VK_CONV16=widen: always widened, for comparisons.
+bool conv16_gemmsg(at::ScalarType t) {
+  // TORCH_VK_CONV16=widen turns it off, =gemmsg on where it runs; by default
+  // on AMD only, the GPU where it was measured faster (docs/log/M190: on
+  // Intel's HD 530 two backward shapes were 12-14% slower).
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_CONV16");
+    return e == nullptr ? 0 : std::strcmp(e, "widen") == 0 ? 1 : std::strcmp(e, "gemmsg") == 0 ? 2 : 0;
+  }();
+  auto runs = [](at::ScalarType u) {
+    uint32_t lanes = gemmsg_lanes();
+    const char* label = storage_label(u);
+    bool on = env == 2 || (env == 0 && vkt_vendor_id() == 0x1002);
+    return on && lanes != 0 && label != nullptr && !coop_matmul16(u) && dwconv_label(u) != nullptr &&
+           vkt_kernel_subgroup_size((std::string("gemmsg_") + label).c_str()) == lanes;
+  };
+  VK_PER_DEVICE(bool, f16, runs(at::kHalf));
+  VK_PER_DEVICE(bool, bf16, runs(at::kBFloat16));
+  return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
+}
+
+// TORCH_VK_CONV16=widen1x1: 16-bit pointwise convolutions on gemmsg GPUs
+// as before M192, on widened copies (forward and weight gradient).
+bool conv16_pointwise() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_CONV16");
+    return env == nullptr || std::strcmp(env, "widen1x1") != 0;
+  }();
+  return on;
+}
+
 // The tile, from docs/log/M47's sweeps: on Mali 4 rows x 8 columns per lane
 // (more rows spill float32 accumulators there), elsewhere (Intel) 8 x 4,
-// and 8 x 8 for float16 arithmetic.
-const Conv4sTile& conv4s_tile(bool half_math) {
+// and 8 x 8 for float16 arithmetic; on Intel 4 x 4 for float16 and bfloat16
+// storage (docs/log/M193: widening their pieces per tap, 8 rows spilled
+// accumulators in the HD 530's inner loop; 4 rows took 16-29% less time,
+// though 2-D convolutions still trail float32's 8 x 4). The tiles sum each
+// output in the same order: the bits do not depend on the tile.
+// TORCH_VK_CONV4S_TILE=r8n1, r4n2 or r4n1 (16-bit storage only) chooses
+// one, for comparisons.
+const Conv4sTile& conv4s_tile(at::ScalarType t, bool half_math) {
+  static const char* env = std::getenv("TORCH_VK_CONV4S_TILE");
+  bool storage16 = !half_math && (t == at::kHalf || t == at::kBFloat16);
+  if (env != nullptr && !half_math) {
+    if (std::strcmp(env, "r8n1") == 0) return kConv4sR8N1;
+    if (std::strcmp(env, "r4n2") == 0) return kConv4sR4N2;
+    if (std::strcmp(env, "r4n1") == 0 && storage16) return kConv4sR4N1;
+  }
   if (arm_gpu()) return kConv4sR4N2;
-  return half_math ? kConv4sR8N2 : kConv4sR8N1;
+  if (half_math) return kConv4sR8N2;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return storage16 && intel ? kConv4sR4N1 : kConv4sR8N1;
 }
 
 // Whether a stride-1 convolution of type t with kw inner taps runs as
@@ -249,7 +305,7 @@ at::Tensor conv_direct(const at::Tensor& x_in, const at::Tensor& w, const std::o
   if (N * nv < 2048) return {};
   int64_t KH = s >= 2 ? w.size(-2) : 1, KD = s == 3 ? w.size(2) : 1, KO = KD * KH;
   int64_t off_h = s >= 2 ? dilation[s - 2] * Wp : 0, off_d = s == 3 ? dilation[0] * Hp * Wp : 0;
-  const Conv4sTile& tile = conv4s_tile(half_math);
+  const Conv4sTile& tile = conv4s_tile(t, half_math);
   int64_t cols = tile.cols;
   int64_t reach = ceil_div(nv, cols) * cols + (KD - 1) * off_d + (KH - 1) * off_h + (KW + 8) * DW + 32;
   int64_t slack = std::max<int64_t>(0, reach - plane);
@@ -535,13 +591,21 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   // channels 0.196 against 0.182; at 14 x 14, AT was slower than one value
   // at a time for groups of 16, 0.181 ms against 0.150.
   // TORCH_VK_CONVCMW=noat: never AT, at: AT wherever a group's channels
-  // allow, for comparisons)
+  // allow, for comparisons; glast: the g-channels-last rule below)
   static const int at_env = [] {
     const char* env = std::getenv("TORCH_VK_CONVCMW");
-    return env == nullptr ? 0 : std::string(env) == "noat" ? 1 : std::string(env) == "at" ? 2 : 0;
+    if (env == nullptr) return 0;
+    std::string v(env);
+    return v == "noat" ? 1 : v == "at" ? 2 : v == "glast" ? 3 : 0;
   }();
   bool aligned = L % 8 == 0;
-  bool at_mode = Cm % 8 == 0 && at_env != 1 && ((!aligned && L < 64) || at_env == 2);
+  // (g channels last already, as in a channels-last model's backward: AT
+  // whatever OH OW, reading g in place instead of copying it contiguous.
+  // Off until measured on the L40S, the only GPU with cooperative matrices
+  // it has been tested on so far: TORCH_VK_CONVCMW=glast turns it on.)
+  bool g_last = at_env == 3 && g.dim() == 4 && !g.is_contiguous() &&
+                g.is_contiguous(at::MemoryFormat::ChannelsLast);
+  bool at_mode = Cm % 8 == 0 && at_env != 1 && ((!aligned && L < 64) || g_last || at_env == 2);
   if (!aligned && !at_mode && L < 64) {
     return {};
   }
@@ -798,7 +862,7 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   bool half = t == at::kHalf || t == at::kBFloat16;
   int64_t Co = w.size(0);
   if (!pointwise_on() || groups != 1 || Co < 8 || Co > 16 || s < 1 || !at::isFloatingType(t) ||
-      w.scalar_type() != t || (half && !coop_matmul16(t)) ||
+      w.scalar_type() != t || (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
       (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
     return {};
   }
@@ -869,6 +933,28 @@ at::Tensor conv_grouped_weight_grad(const at::Tensor& x_in, const at::Tensor& g_
   return gw.to(t);
 }
 
+// Whether a 16-bit convolution that reaches conv_forward's columns keeps
+// them 16-bit (conv16_gemmsg): unless its float32 widening would have taken
+// another route there, conv4s.slang's (which the 16-bit type does not take)
+// or conv_pointwise's (float32 only without cooperative matrices). So the
+// columns and products are the float32 route's, with the same bits.
+bool conv16_columns(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
+                    const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
+  at::ScalarType t = x.scalar_type();
+  if (!conv16_gemmsg(t) || w.scalar_type() != t) {
+    return false;
+  }
+  int64_t kw = w.size(-1), Co = w.size(0), s = x.dim() - 2;
+  if (use_conv4s(at::kFloat, kw, false) && !use_conv4s(t, kw, t == at::kHalf && fp16_arithmetic())) {
+    return false;
+  }
+  bool one = true;
+  for (int64_t d = 0; d < s; ++d) {
+    one = one && w.size(2 + d) == 1 && stride[d] == 1 && pad[d].first == 0 && pad[d].second == 0;
+  }
+  return !(one && pointwise_on() && groups == 1 && Co >= 8 && Co <= 16);
+}
+
 // Plain convolution: x [N, C, *S], w [Co, C/G, *K], symmetric or asymmetric
 // zero padding pad[d] = (lo, hi).
 at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
@@ -902,10 +988,12 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     return y;
   }
   bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
-  if (half && !coop_matmul16(x.scalar_type())) {
+  if (half && !coop_matmul16(x.scalar_type()) && !conv16_columns(x, w, stride, pad, groups)) {
     // (16-bit storage the direct kernel does not take: in float32, rounded
     // once; where 16-bit products run on cooperative matrices, the columns
-    // below stay 16-bit and the product accumulates in float32, #134)
+    // below stay 16-bit and the product accumulates in float32, #134; and
+    // where they run on gemmsg's 16-bit instances, with the float32 route's
+    // bits, conv16_columns)
     std::optional<at::Tensor> bf;
     if (bias.has_value() && bias->defined()) bf = bias->to(at::kFloat);
     return conv_forward(x.to(at::kFloat), w.to(at::kFloat), bf, stride, pad, dilation, groups).to(x.scalar_type());
@@ -1191,21 +1279,38 @@ std::vector<std::pair<int64_t, int64_t>> symmetric(at::IntArrayRef padding);
 at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at::IntArrayRef xsize,
                                 at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
                                 int64_t groups) {
-  static const bool on = [] {
+  // Measured on AMD's and Intel's GPUs (M191); elsewhere (the L40S pending)
+  // M96's routes stay the default.
+  static const uint32_t vendor = vkt_vendor_id();
+  // TORCH_VK_DW_INPUT_GRAD=0: off (the transposed convolution by phases);
+  // =elem: MODE 3, an invocation per element (M96); =block: MODE 4, an
+  // invocation per block of stride-many elements (M191), the default on
+  // AMD and Intel.
+  static const int mode = [] {
     const char* env = std::getenv("TORCH_VK_DW_INPUT_GRAD");
-    return env == nullptr || std::strcmp(env, "0") != 0;
+    if (env != nullptr && std::strcmp(env, "0") == 0) return 0;
+    if (env != nullptr && std::strcmp(env, "elem") == 0) return 3;
+    if (env != nullptr && std::strcmp(env, "block") == 0) return 4;
+    return vendor == 0x1002 || vendor == 0x8086 ? 4 : 3;
   }();
+  // Grouped (more than one input channel a group): MODE 4 for up to
+  // TORCH_VK_GRP_INPUT_GRAD input channels a group, by default 16 on AMD,
+  // 4 on Intel (where 8 was slower than the phases), and none elsewhere.
+  static const int64_t grouped_limit = [] {
+    const char* env = std::getenv("TORCH_VK_GRP_INPUT_GRAD");
+    if (env != nullptr) return int64_t(std::atoll(env));
+    return vendor == 0x1002 ? int64_t(16) : vendor == 0x8086 ? int64_t(4) : int64_t(0);
+  }();
+  int64_t CG = w.size(1);
+  bool on = mode != 0 && (CG == 1 || (mode == 4 && CG <= grouped_limit));
   at::ScalarType t = g_in.scalar_type();
-  int64_t s = g_in.dim() - 2, numel = 1, taps = 1;
+  int64_t s = g_in.dim() - 2, numel = 1;
   bool strided = false;
-  for (int64_t d = 0; d < s; ++d) {
-    strided = strided || stride[d] > 1;
-    taps *= w.size(2 + d);
-  }
+  for (int64_t d = 0; d < s; ++d) strided = strided || stride[d] > 1;
   for (int64_t v : xsize) numel *= v;
-  if (!on || !strided || s > 3 || w.scalar_type() != t || dwconv_label(t) == nullptr || xsize[1] != groups ||
-      w.size(1) != 1 || w.size(0) % groups != 0 || numel >= (int64_t(1) << 31) ||
-      g_in.numel() >= (int64_t(1) << 31) || w.size(0) * taps >= (int64_t(1) << 31)) {
+  if (!on || !strided || s > 3 || w.scalar_type() != t || dwconv_label(t) == nullptr || xsize[1] != groups * CG ||
+      w.size(0) % groups != 0 || numel >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31) ||
+      w.numel() >= (int64_t(1) << 31)) {
     return {};
   }
   at::Tensor gx = at::empty(xsize, g_in.options());
@@ -1217,10 +1322,15 @@ at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at:
   p.x = gpu_address(g);
   p.w = gpu_address(wc);
   p.y = gpu_address_out(gx);
-  p.total = static_cast<uint32_t>(numel);
+  int64_t items = numel;
+  if (mode == 4) {
+    items = xsize[0] * xsize[1];
+    for (int64_t d = 0; d < s; ++d) items *= ceil_div(xsize[2 + d], stride[d]);
+  }
+  p.total = static_cast<uint32_t>(items);
   uint32_t ngroups = 0;
   check(vkt_grid_1d(static_cast<uint64_t>(p.total), &ngroups, &p.gstride));
-  dispatch(std::string("dwconv_") + dwconv_label(t), {0u, 3u}, p, ngroups);
+  dispatch(std::string("dwconv_") + dwconv_label(t), {0u, static_cast<uint32_t>(mode)}, p, ngroups);
   return gx;
 }
 
@@ -1362,7 +1472,11 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
   at::ScalarType t = x.scalar_type();
   int64_t s = x.dim() - 2, N = x.size(0), C = x.size(1), Co = g.size(1), L = 1;
   bool half = t == at::kHalf || t == at::kBFloat16;
-  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t))) ||
+  // (16-bit on gemmsg: the float32 route's bits, as widening took it,
+  // rounded once: by gemmsg_bmm_sum on the 16-bit operands where it runs,
+  // else on widened copies, M192)
+  bool gemmsg16 = half && !coop_matmul16(t) && conv16_gemmsg(t);
+  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t)) || gemmsg16) ||
       g.scalar_type() != t) {
     return {};
   }
@@ -1374,6 +1488,13 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
     return {};
   }
   at::Tensor xm = x.contiguous().view({N, C, L}), gm = g.contiguous().view({N, Co, L});
+  if (gemmsg16) {
+    at::Tensor gw = at::empty({Co, C}, x.options());
+    if (conv16_pointwise() && gemmsg_bmm_sum(gm, xm.transpose(1, 2), gw)) {
+      return gw.view(wsize);
+    }
+    return at::bmm(gm.to(at::kFloat), xm.transpose(1, 2).to(at::kFloat)).sum(0).to(t).view(wsize);
+  }
   if (half) {
     at::Tensor gw = at::empty({Co, C}, x.options());
     return coop_bmm_sum(gm, xm.transpose(1, 2), gw) ? gw.view(wsize) : at::Tensor();
@@ -1410,6 +1531,13 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   if (at::Tensor gw = pointwise_weight_grad(x, g, wsize, stride, pad, groups); gw.defined()) {
     return gw;
   }
+  bool t16 = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
+  if (N > 1 && N * L * C * Kp >= kKernelOffsets && t16 && !coop_matmul16(x.scalar_type())) {
+    // (16-bit on gemmsg, conv16_gemmsg: the pieces summed in float32, as the
+    // widened route summed them, and rounded once)
+    return conv_weight_grad(x.to(at::kFloat), g.to(at::kFloat), wsize, stride, pad, dilation, groups)
+        .to(x.scalar_type());
+  }
   if (N > 1 && N * L * C * Kp >= kKernelOffsets) {
     // (columns past 32-bit offsets: the sum over pieces of the batch, as conv_forward)
     int64_t step = std::max<int64_t>(1, (kKernelOffsets - 1) / (L * C * Kp));
@@ -1420,7 +1548,9 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     }
     return gw;
   }
-  bool half = x.scalar_type() == at::kHalf || x.scalar_type() == at::kBFloat16;
+  // (16-bit on cooperative matrices; 16-bit on gemmsg, conv16_gemmsg, takes
+  // float32's routes below, for float32's bits)
+  bool half = t16 && coop_matmul16(x.scalar_type());
   if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1)) {
     // gw^T [C K, Co] = rows [C K, N L] @ g^T [N L, Co]: conv_forward's rows
     // by shaders/im2col.slang (contiguous writes) and a transposing copy of
@@ -1460,11 +1590,12 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
     const at::Tensor& grad_output, const at::Tensor& input, const at::Tensor& weight, at::IntArrayRef stride_,
     at::IntArrayRef padding_, at::IntArrayRef dilation_, bool transposed, at::IntArrayRef output_padding_,
     int64_t groups, std::array<bool, 3> mask) {
-  // (16-bit where the products run on cooperative matrices, #161: the
-  // gradients' products in 16-bit storage, accumulated in float32 and rounded
-  // once, as the forward's; elsewhere half_via_float widens them to float32)
+  // (16-bit where the products run on cooperative matrices, #161, or on
+  // gemmsg's 16-bit instances, conv16_gemmsg: the gradients' products in
+  // 16-bit storage, accumulated in float32 and rounded once, as the
+  // forward's; elsewhere half_via_float widens them to float32)
   at::ScalarType t = input.scalar_type();
-  bool t16 = (t == at::kHalf || t == at::kBFloat16) && coop_matmul16(t) &&
+  bool t16 = (t == at::kHalf || t == at::kBFloat16) && (coop_matmul16(t) || conv16_gemmsg(t)) &&
              grad_output.scalar_type() == t && conv_ok(input, weight, true);
   if (!(conv_ok(input, weight) || t16) || !is_vk(grad_output)) {
     std::vector<int64_t> bias_sizes = {transposed ? weight.size(1) * groups : weight.size(0)};

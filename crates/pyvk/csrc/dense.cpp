@@ -386,6 +386,19 @@ int64_t lu_panel_rows() {
   return n;
 }
 
+// Matrices of at most 16 rows and columns, and of at most 64 when there
+// are fewer than 4, factor in one dispatch, several to a workgroup with
+// their rows in registers (getrf.slang's SMALL; M185): for 4 or more
+// larger ones PANEL was faster on the HD 530 (up to 2.2x at 64 x 64).
+// TORCH_VK_LU_SMALL=0 takes the panel route below.
+bool lu_small(int64_t batch, int64_t m, int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4);
+}
+
 struct Lu {
   at::Tensor lu;     // [B, m, n]
   at::Tensor piv;    // [B, min(m, n)] int32, 1-based
@@ -400,6 +413,32 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
   r.piv = at::empty({B, kmax}, a.options().dtype(at::kInt));
   r.info = at::zeros({B}, a.options().dtype(at::kInt));
   if (B == 0 || kmax == 0) {
+    return r;
+  }
+  std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
+  uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
+  if (lu_small(B, m, n)) {
+    GetrfParams g{};
+    g.a = gpu_address(r.lu);
+    g.piv = gpu_address(r.piv);
+    g.info = gpu_address(r.info);
+    g.rows = static_cast<uint32_t>(m);
+    g.cols = static_cast<uint32_t>(n);
+    g.ld = static_cast<uint32_t>(r.lu.stride(1));
+    g.sa = static_cast<uint32_t>(r.lu.stride(0));
+    g.spiv = static_cast<uint32_t>(kmax);
+    g.chunks = bz;  // (SMALL: the batch)
+    int64_t np = 1, nc = 1;
+    while (np < m) np <<= 1;
+    while (nc < n) nc <<= 1;
+    // C columns per thread (up to 8, more only where 256 threads need it:
+    // fewer threads per matrix and more matrices per workgroup were faster
+    // on both GPUs, M185), nc / C threads per row, np nc / C per matrix;
+    // C <= np keeps the workgroup's pivot rows (per x n) within 256
+    int64_t cols = std::max(np * nc / 256, std::min<int64_t>({8, nc, np}));
+    int64_t per = 256 / (np * (nc / cols));  // matrices per workgroup
+    dispatch(kernel, {op::GETRF_SMALL, unit, static_cast<uint32_t>(cols)}, g,
+             static_cast<uint32_t>((B + per - 1) / per), 1u);
     return r;
   }
   // the panels on many workgroups (shaders/getrf.slang), a column per dispatch
@@ -420,8 +459,6 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
   g.sa = static_cast<uint32_t>(r.lu.stride(0));
   g.spiv = static_cast<uint32_t>(kmax);
   g.groups = static_cast<uint32_t>(groups);
-  std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
-  uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
   for (int64_t k = 0; k < kmax; k += kBlock) {
     int64_t b = std::min(kBlock, kmax - k);
     g.k = static_cast<uint32_t>(k);
@@ -546,9 +583,20 @@ at::Tensor block_t_gemm(const at::Tensor& v_in, const at::Tensor& tau_panel) {
 
 struct GeqrfParams {
   uint64_t a, tau, part, refl;
-  uint32_t rows, ld, sa, k, b, j, groups, ntau, chunks, pad;
+  uint32_t rows, ld, sa, k, b, j, groups, ntau, chunks, pgroups;
+  uint64_t pnorm, prow;
 };
-static_assert(sizeof(GeqrfParams) == 72, "must match shaders/geqrf.slang");
+static_assert(sizeof(GeqrfParams) == 88, "must match shaders/geqrf.slang");
+
+// The QR panel with a dispatch per column (START, then STEP; M181) rather
+// than two (DOT and UPD). TORCH_VK_QR_STEP=0 takes the latter.
+bool qr_one_dispatch() {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_QR_STEP");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on;
+}
 constexpr int64_t kGeqrfRows = 256;  // RW in shaders/geqrf.slang
 
 // The QR panel's DOT and UPD on at most this many workgroups per matrix,
@@ -574,13 +622,17 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
     return tau;
   }
   int64_t groups = std::min((m + kGeqrfRows - 1) / kGeqrfRows, qr_groups(B));
-  at::Tensor part = at::empty({B, groups, kBlock}, a3.options());
+  at::Tensor part = at::empty({B, 2, groups, kBlock}, a3.options());
+  at::Tensor pnorm = at::empty({B, 2, groups, 2}, a3.options().dtype(c10::toRealValueType(a3.scalar_type())));
+  at::Tensor prow = at::empty({B, 2, kBlock}, a3.options());
   at::Tensor refl = at::empty({B, 4}, a3.options());
   GeqrfParams g{};
   g.a = gpu_address(a3);
   g.tau = gpu_address(tau);
   g.part = gpu_address(part);
   g.refl = gpu_address(refl);
+  g.pnorm = gpu_address(pnorm);
+  g.prow = gpu_address(prow);
   g.rows = static_cast<uint32_t>(m);
   g.ld = static_cast<uint32_t>(a3.stride(1));
   g.sa = static_cast<uint32_t>(a3.stride(0));
@@ -592,13 +644,29 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
     int64_t b = std::min(kBlock, kmax - k);
     g.k = static_cast<uint32_t>(k);
     g.b = static_cast<uint32_t>(b);
-    for (int64_t j = k; j < k + b; ++j) {
-      g.j = static_cast<uint32_t>(j);
+    // rows from j in chunks of kGeqrfRows, `chunks` per workgroup
+    auto grid = [&](int64_t j) {
       int64_t chunks = ((m - j + kGeqrfRows - 1) / kGeqrfRows + groups - 1) / groups;
       g.chunks = static_cast<uint32_t>(chunks);
-      uint32_t gx = static_cast<uint32_t>((m - j + kGeqrfRows * chunks - 1) / (kGeqrfRows * chunks));
-      dispatch(kernel, {op::GEQRF_DOT}, g, gx, bz);
-      dispatch(kernel, {op::GEQRF_UPD}, g, gx, bz);
+      return static_cast<uint32_t>((m - j + kGeqrfRows * chunks - 1) / (kGeqrfRows * chunks));
+    };
+    if (qr_one_dispatch()) {
+      g.j = static_cast<uint32_t>(k);
+      uint32_t gx = grid(k);
+      dispatch(kernel, {op::GEQRF_START}, g, gx, bz);
+      for (int64_t j = k; j < k + b; ++j) {
+        g.j = static_cast<uint32_t>(j);
+        g.pgroups = gx;
+        gx = grid(j);
+        dispatch(kernel, {op::GEQRF_STEP}, g, gx, bz);
+      }
+    } else {
+      for (int64_t j = k; j < k + b; ++j) {
+        g.j = static_cast<uint32_t>(j);
+        uint32_t gx = grid(j);
+        dispatch(kernel, {op::GEQRF_DOT}, g, gx, bz);
+        dispatch(kernel, {op::GEQRF_UPD}, g, gx, bz);
+      }
     }
     if (k + b < n) {
       // A2 <- H^H A2 = A2 - V T^H (V^H A2)
@@ -679,6 +747,20 @@ double epsilon(at::ScalarType t) {
   return t == at::kDouble || t == at::kComplexDouble ? std::numeric_limits<double>::epsilon() : std::numeric_limits<float>::epsilon();
 }
 
+// Jacobi with the sweeps in the kernel (factor.slang's EIG_SMALL) for
+// matrices of 3 x 3 to 32 x 32: eigh of 3 x 3, and the fallback should QL
+// not converge (M183). From 8 x 8 up it was slower than the tridiagonal
+// reduction and QL, and for large batches of 2 x 2 than a dispatch per half
+// round. TORCH_VK_EIGH_SMALL=0 takes a dispatch per half round and a host
+// read per sweep.
+bool eigh_small(int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_EIGH_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n >= 3 && n <= 32;
+}
+
 // Symmetric (Hermitian) eigendecomposition of a3 [B, n, n] (overwritten):
 // (eigenvalues ascending [B, n], real; eigenvectors [B, n, n]).
 std::tuple<at::Tensor, at::Tensor> jacobi_eigh(const at::Tensor& a3, bool want_vectors) {
@@ -696,9 +778,38 @@ std::tuple<at::Tensor, at::Tensor> jacobi_eigh(const at::Tensor& a3, bool want_v
     p.saux2 = static_cast<uint32_t>(per_round * 2);
     p.npairs = static_cast<uint32_t>(per_round);
     double tol = epsilon(a3.scalar_type());
-    at::Tensor norm2 = abs2(a3).sum({1, 2});
+    if (eigh_small(n)) {
+      // A workgroup per matrix takes every round of up to kSweeps sweeps in
+      // one dispatch (EIG_SMALL) and its own test for convergence (as
+      // below, per matrix), and sets its status once done; dispatches of at
+      // most about kWork entry updates, as jacobi_svd's SVD_SMALL.
+      constexpr int64_t kSweeps = 8, kWork = int64_t(1) << 28;
+      at::Tensor status = at::zeros({B}, a3.options());
+      FactorParams q = p;
+      q.pairs = gpu_address(pairs);
+      q.k = static_cast<uint32_t>(rounds);
+      q.saux2 = 1;
+      q.tol = static_cast<float>(tol);
+      // (B is at most kMaxBatch, gpu_matrices: so are the workgroups)
+      int64_t per = std::max<int64_t>(1, kWork / (kSweeps * rounds * per_round * 6 * n));
+      int64_t esize = static_cast<int64_t>(a3.element_size());
+      for (int sweep = 0; sweep < 41; sweep += kSweeps) {
+        q.b = static_cast<uint32_t>(std::min<int64_t>(kSweeps, 41 - sweep));
+        for (int64_t z0 = 0; z0 < B; z0 += per) {
+          q.a = p.a + static_cast<uint64_t>(z0 * a3.stride(0) * esize);
+          q.aux = p.aux + static_cast<uint64_t>(z0 * n * n * esize);
+          q.aux2 = gpu_address(status) + static_cast<uint64_t>(z0 * esize);
+          factor(op::FACTOR_EIG_SMALL, q, std::min(per, B - z0), a3.scalar_type());
+        }
+        if (at::ge(at::real(status), 2).all().item<bool>()) {
+          break;
+        }
+      }
+      rounds = 0;  // (done: no sweeps below)
+    }
+    at::Tensor norm2 = rounds > 0 ? abs2(a3).sum({1, 2}) : at::Tensor();
     bool last = false;
-    for (int sweep = 0; sweep < 40; ++sweep) {
+    for (int sweep = 0; sweep < 40 && rounds > 0; ++sweep) {
       for (int64_t r = 0; r < rounds; ++r) {
         p.pairs = gpu_address(pairs) + static_cast<uint64_t>(r * per_round * 2 * sizeof(int32_t));
         factor(op::FACTOR_EIG_COLS, p, B, a3.scalar_type(), false, false, static_cast<uint32_t>(per_round));
@@ -1160,6 +1271,20 @@ bool bidiag_svd(const at::Tensor& a3, bool full, at::Tensor& sigma, at::Tensor& 
   return true;
 }
 
+// One-sided Jacobi with the sweeps in the kernel (factor.slang's SVD_SMALL)
+// for m x n matrices (m >= n) of 3 to 64 columns and at most 2^15 entries,
+// which it takes from 32 columns up too, instead of bidiagonalisation (M182;
+// with 2 columns, a single pair, large batches were faster by rounds);
+// TORCH_VK_SVD_SMALL=0 takes a dispatch per round and a host read per sweep,
+// and bidiagonalisation from 32 columns, for every size.
+bool svd_small(int64_t m, int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_SVD_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n >= 3 && n <= 64 && m * n <= (int64_t(1) << 15);
+}
+
 // One-sided Jacobi SVD of a3 [B, m, n], m >= n (overwritten):
 // (singular values descending [B, n], W = U S unnormalized [B, m, n], V [B, n, n]).
 std::tuple<at::Tensor, at::Tensor, at::Tensor> jacobi_svd(const at::Tensor& a3_in) {
@@ -1194,7 +1319,36 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> jacobi_svd(const at::Tensor& a3_i
     double frob2 = abs2(a3).sum({1, 2}).amin().item<double>();
     double eps = epsilon(a3.scalar_type());
     p.small = static_cast<float>(std::min(eps * eps * frob2, 1e38));
-    for (int sweep = 0; sweep < 40; ++sweep) {
+    if (svd_small(m, n)) {
+      // A workgroup per matrix takes every round of up to kSweeps sweeps in
+      // one dispatch (SVD_SMALL), then sets its status once a sweep rotates
+      // no pair (the same test as below, per matrix: the batch's other
+      // matrices, already converged, rotate no pair either). Dispatches of
+      // at most about kWork column-entry updates, a fraction of a second on
+      // Intel's HD 530, whose driver resets the GPU after a few seconds.
+      constexpr int64_t kSweeps = 8, kWork = int64_t(1) << 28;
+      at::Tensor status = at::zeros({B}, a3.options());
+      FactorParams q = p;
+      q.pairs = gpu_address(pairs);
+      q.k = static_cast<uint32_t>(rounds);
+      q.saux2 = 1;
+      int64_t per = std::max<int64_t>(1, kWork / (kSweeps * rounds * per_round * 2 * (m + n)));
+      int64_t esize = static_cast<int64_t>(a3.element_size());
+      for (int sweep = 0; sweep < 40; sweep += kSweeps) {
+        q.b = static_cast<uint32_t>(std::min<int64_t>(kSweeps, 40 - sweep));
+        for (int64_t z0 = 0; z0 < B; z0 += per) {
+          q.a = p.a + static_cast<uint64_t>(z0 * n * m * esize);
+          q.aux = p.aux + static_cast<uint64_t>(z0 * n * n * esize);
+          q.aux2 = gpu_address(status) + static_cast<uint64_t>(z0 * esize);
+          factor(op::FACTOR_SVD_SMALL, q, std::min(per, B - z0), a3.scalar_type());
+        }
+        if (at::ne(status, 0).all().item<bool>()) {
+          break;
+        }
+      }
+      rounds = 0;  // (done: no sweeps below)
+    }
+    for (int sweep = 0; sweep < 40 && rounds > 0; ++sweep) {
       at::Tensor worst = at::zeros({}, a3.options().dtype(c10::toRealValueType(a3.scalar_type())));
       for (int64_t r = 0; r < rounds; ++r) {
         p.pairs = gpu_address(pairs) + static_cast<uint64_t>(r * per_round * 2 * sizeof(int32_t));
@@ -1815,7 +1969,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> svd_out(const at::Tensor& a, b
     v = at::empty({0, tn, tn}, a3.options());
     done = true;
   }
-  if (!done && tn >= kSvdBidiagMin && !force_svd_jacobi()) {
+  if (!done && tn >= kSvdBidiagMin && !force_svd_jacobi() && !svd_small(tm, tn)) {
     // (a3 is a fresh copy: batched() of a view, or of adj(a), copies)
     at::Tensor work = a3.contiguous().clone();
     done = bidiag_svd(work, compute_uv && full_matrices, sigma, left, v);

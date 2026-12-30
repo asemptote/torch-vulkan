@@ -119,12 +119,12 @@ fn bounded_queued_time() -> Result<()> {
     fill(&rt, y.address, 0.0, 1 << 10)?;
     rt.synchronize()?;
     // Timed at its 1st, 2nd and 4th runs: the estimate is then known.
-    let mut wall = f64::MAX;
+    let mut walls = Vec::new();
     for i in 0..4 {
         let t = std::time::Instant::now();
         fill(&rt, y.address, i as f64, n)?;
         rt.synchronize()?;
-        wall = wall.min(t.elapsed().as_nanos() as f64);
+        walls.push(t.elapsed().as_nanos() as f64);
     }
     {
         let mut s = rt.stream.lock().unwrap();
@@ -136,21 +136,34 @@ fn bounded_queued_time() -> Result<()> {
     }
     fill(&rt, y.address, 0.0, n)?;
     let one = rt.stream.lock().unwrap().queued_ns();
-    assert!(one > 0.0 && one <= wall * 1.5 + 1e6, "estimate {one} ns, alone {wall} ns");
+    // The estimate is one of the timed runs' GPU times, or lies between two
+    // of them (a slower run replaces it, a faster one halves the gap), and
+    // each run's GPU time lies within its wall time: so the estimate is at
+    // most the slowest run's wall time. (Not the fastest's: on a shared
+    // machine, one slow timed run moves the estimate but not the minimum,
+    // #264.) The margin is for the timestamps' conversion to ns.
+    let slowest = walls.iter().copied().fold(0.0, f64::max);
+    assert!(one > 0.0 && one <= slowest * 1.1 + 1e5, "estimate {one} ns, alone {walls:?} ns");
     rt.synchronize()?;
     // (about 4 kernels' estimated time)
     let limit = 4.0 * one;
     rt.stream.lock().unwrap().pacing.max_queued_ns = limit as u64;
     let limit = limit.floor();
+    // (The kernel is timed again at its 8th, 16th, ... runs, so its estimate
+    // can rise above the limit; a submission over the limit goes alone.)
+    let mut alone: f64 = 0.0;
     for i in 0..200 {
         fill(&rt, y.address, i as f64, n)?;
         let s = rt.stream.lock().unwrap();
         let (in_flight, _) = s.in_flight();
         assert!(in_flight <= 1 || s.queued_ns() <= limit * 1.0001, "{in_flight} submissions, {} ns queued > {limit}", s.queued_ns());
+        if in_flight <= 1 {
+            alone = alone.max(s.queued_ns());
+        }
     }
     rt.synchronize()?;
     let stats = rt.stream.lock().unwrap().queue_stats();
-    assert!(stats.max_queued_ns <= limit * 2.0, "{stats:?}");
+    assert!(stats.max_queued_ns <= limit.max(alone) * 1.0001, "{stats:?}, limit {limit}, alone up to {alone}");
     assert!(unsafe { y.as_slice_mut::<f64>() }.iter().all(|&v| v == 199.0));
     rt.free(y);
     assert_clean();

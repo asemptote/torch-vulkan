@@ -223,9 +223,9 @@ void set_dims(P& p, const Dims& outer, const Dims& red) {
 // Reduces `self` per `plan`; returns a contiguous [n_out] tensor of the
 // accumulator dtype: `into` where it is given (direct_out), else a new one.
 // `mean` (OP kSqDev) holds one mean per output.
-// With out16, `into` has self's 16-bit dtype: a single pass writes it as
-// such (reduce.slang's OUT16), a multi-pass reduction's last pass (over
-// float32 partials) through a copy.
+// With out16, `into` has self's 16-bit dtype: the last pass writes it as
+// such (reduce.slang's OUT16), a multi-pass reduction's on self's 16-bit
+// kernel reading the float32 partials (M172).
 at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final final, double alpha,
                       const at::Tensor* mean = nullptr, const at::Tensor& into = at::Tensor(), bool out16 = false) {
   at::ScalarType acc = accumulator(self.scalar_type());
@@ -255,7 +255,7 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
       while (lanes < want) lanes <<= 1;
       if (lanes >= 256) lanes = 0;
     }
-    bool write16 = out16 && level0 && nchunks == 1 && into.defined();
+    bool write16 = out16 && nchunks == 1 && into.defined();
     at::Tensor dst = nchunks == 1 && into.defined() && (!out16 || write16)
                          ? into.view({plan.n_out})
                          : at::empty({plan.n_out * nchunks}, self.options().dtype(acc));
@@ -273,7 +273,8 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
     uint32_t groups = static_cast<uint32_t>(std::min<int64_t>((work + per_group - 1) / per_group, kMaxGroups));
     p.ngroups = groups;
     set_dims(p, outer, red);
-    std::string kernel = std::string("reduce_") + reduce_label(in.scalar_type());
+    // (a later pass that writes 16-bit: self's 16-bit kernel, LEVEL0 = 0)
+    std::string kernel = std::string("reduce_") + reduce_label(write16 ? self.scalar_type() : in.scalar_type());
     dispatch(kernel,
              {op, level0 ? 1u : 0u, nchunks == 1 ? static_cast<uint32_t>(final) : 0u, per_thread ? 1u : 0u, lanes,
               write16 ? 1u : 0u},

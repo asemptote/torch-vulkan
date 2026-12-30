@@ -314,7 +314,9 @@ pub unsafe extern "C" fn vkt_kernel_subgroup_size(name: *const c_char) -> u32 {
 /// 2 int16 (with 16-bit storage), 4 float16 (with 16-bit storage), 8 int8
 /// (with 8-bit storage), 16 float16 and 32 bfloat16 cooperative matrices
 /// (gemmcm.slang), 64 at least 32 KiB of shared memory per workgroup
-/// (fft_reg.slang), 128 an integrated GPU, 256 shaderInt64.
+/// (fft_reg.slang), 128 an integrated GPU, 256 shaderInt64, 512 float16
+/// widened by the GPU's conversion (docs/log/M173), 1024 float16 narrowed by
+/// it (M174).
 #[no_mangle]
 pub extern "C" fn vkt_capabilities() -> u32 {
     let Ok(rt) = runtime() else { return 0 };
@@ -328,4 +330,6 @@ pub extern "C" fn vkt_capabilities() -> u32 {
         | (((c.max_shared_memory >= 32 * 1024) as u32) << 6)
         | ((rt.ctx.integrated as u32) << 7)
         | ((c.shader_int64 as u32) << 8)
+        | ((c.f16_widen_hw as u32) << 9)
+        | (((c.f16_narrow_rte != 0) as u32) << 10)
 }
