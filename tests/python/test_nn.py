@@ -1905,3 +1905,40 @@ def test_direct_conv(route):
     if last == "skip":
         pytest.skip("no 16-lane subgroups with shuffles")
     assert float(last) <= 1.0
+
+
+TILE_BITS_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+if tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
+    print("skip")
+    raise SystemExit
+torch.manual_seed(0)
+h = hashlib.sha256()
+for dtype in (torch.float32, torch.float16, torch.bfloat16):
+    # (each over 2048 output positions, the direct kernel's minimum)
+    for n, cin, cout, k, pad, dil, spatial in [(2, 7, 13, 3, 1, 1, (40, 64)), (1, 5, 9, 5, 2, 2, (40, 64)),
+                                               (2, 3, 21, 7, 3, 1, (1500,)), (1, 2, 5, 3, 1, 1, (6, 10, 40))]:
+        conv = [F.conv1d, F.conv2d, F.conv3d][len(spatial) - 1]
+        x = torch.randn((n, cin) + spatial).to(dtype).to("vk")
+        w = torch.randn((cout, cin) + (k,) * len(spatial)).to(dtype).to("vk")
+        b = torch.randn(cout).to(dtype).to("vk")
+        h.update(conv(x, w, b, 1, pad, dil).cpu().view(torch.uint8).numpy().tobytes())
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(h.hexdigest())
+"""
+
+
+def test_direct_conv_tiles_same_bits():
+    # conv4s.slang's tiles (TORCH_VK_CONV4S_TILE; r4n1 for 16-bit storage on
+    # Intel, M193) sum each output in the same order: the same bits from each
+    digests = set()
+    for tile in ("r8n1", "r4n1", "r4n2"):
+        out = subprocess.run([sys.executable, "-c", TILE_BITS_SCRIPT],
+                             env=dict(os.environ, TORCH_VK_CONV="direct", TORCH_VK_CONV4S_TILE=tile),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        last = last_line(out.stdout)
+        if last == "skip":
+            pytest.skip("no 16-lane subgroups with shuffles")
+        digests.add(last)
+    assert len(digests) == 1, digests
