@@ -485,16 +485,18 @@ int64_t lu_panel_rows() {
 }
 
 // Matrices of at most 16 rows and columns, and of at most 64 when there
-// are fewer than 4, factor in one dispatch, several to a workgroup with
-// their rows in registers (getrf.slang's SMALL; M185): for 4 or more
-// larger ones PANEL was faster on the HD 530 (up to 2.2x at 64 x 64).
-// TORCH_VK_LU_SMALL=0 takes the panel route below.
+// are fewer than 4 or on AMD GPUs, factor in one dispatch, several to a
+// workgroup with their rows in registers (getrf.slang's SMALL; M185, M196):
+// for 4 or more larger ones PANEL was faster on the HD 530 (up to 2.2x at
+// 64 x 64), SMALL on the AMD iGPU at every size measured. TORCH_VK_LU_SMALL=0
+// takes the panel route below.
 bool lu_small(int64_t batch, int64_t m, int64_t n) {
   static const bool on = [] {
     const char* e = std::getenv("TORCH_VK_LU_SMALL");
     return e == nullptr || std::string(e) != "0";
   }();
-  return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4);
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4 || amd);
 }
 
 struct GetrfTallParams {
