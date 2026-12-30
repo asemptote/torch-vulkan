@@ -962,6 +962,68 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
   return true;
 }
 
+int64_t gemm_piece();
+
+}  // namespace
+
+// c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k] and b [B, k, n] on
+// gemmsg.slang's 16-bit instances, with the bits of the float32 route on
+// widened copies, at::bmm(a, b).sum(0) rounded once: each product's float32
+// sums, split along k as the float32 product would be (M171) or whole (the
+// split mode's unscaled float32 sums, alpha being 1), into a float32 [B, m,
+// n] that sum(0) adds up in float32 and c's copy rounds once (the weight
+// gradients of pointwise convolutions, M192). False where the float32
+// product would take another route (gemm_vectors, gemv, pieces) or this
+// does not run; nothing is written then.
+bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c) {
+  at::ScalarType t = c.scalar_type();
+  uint32_t lanes = subgroup_lanes(at::kFloat);
+  if ((t != at::kHalf && t != at::kBFloat16) || lanes == 0 || storage_label(t) == nullptr || a.scalar_type() != t ||
+      b.scalar_type() != t || a.dim() != 3 || b.dim() != 3 || c.dim() != 2) {
+    return false;
+  }
+  int64_t batch = a.size(0), m = a.size(1), k = a.size(2), n = b.size(2), piece = gemm_piece();
+  if (batch == 0 || k == 0 || m <= 8 || n <= 8 || b.size(0) != batch || b.size(1) != k || c.size(0) != m ||
+      c.size(1) != n || batch > std::min(piece, kMaxGroups) || m > piece || n > piece) {
+    return false;
+  }
+  for (const at::Tensor* x : {&a, &b, &c}) {
+    if (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31)) {
+      return false;
+    }
+  }
+  std::string kernel = std::string("gemmsg_") + storage_label(t);
+  if (vkt_kernel_subgroup_size(kernel.c_str()) != lanes) {
+    return false;
+  }
+  int64_t tile_m = kSgThreads / lanes * kSgRows, tile_n = lanes * 4;
+  int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
+  if (sx > kMaxGroups || sy > kMaxGroups) {
+    return false;
+  }
+  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t splits = split_pieces(
+      long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
+                    long_k_pieces_sg(sg_groups)),
+      k, kc, kSgSplitAlign);
+  at::Tensor prod = at::empty({batch, m, n}, c.options().dtype(at::kFloat));
+  GemmParams p = gemm_params(a, b, prod, nullptr, 1.0, 0.0);
+  std::vector<uint32_t> spec = {0u, 0u};
+  if (splits > 1) {
+    if (!split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, prod, nullptr, 1.0, 0.0, at::kFloat)) {
+      return false;
+    }
+  } else {
+    p.kc = static_cast<uint32_t>(ceil_div(k, 32) * 32);  // (one piece: all of k)
+    spec[1] = 1;
+    dispatch(kernel, spec, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(batch));
+  }
+  c.copy_(prod.sum(0));
+  return true;
+}
+
+namespace {
+
 // gemm() for a product whose grid fits one dispatch (see gemm below).
 bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, const at::Tensor* cin, double alpha,
                 double beta) {

@@ -160,7 +160,8 @@ struct Conv4sTile {
   const char* label;
   int64_t rows, cols;
 };
-constexpr Conv4sTile kConv4sR8N1 = {"r8n1", 16, 64}, kConv4sR4N2 = {"r4n2", 8, 128}, kConv4sR8N2 = {"r8n2", 16, 128};
+constexpr Conv4sTile kConv4sR8N1 = {"r8n1", 16, 64}, kConv4sR4N2 = {"r4n2", 8, 128}, kConv4sR8N2 = {"r8n2", 16, 128},
+                     kConv4sR4N1 = {"r4n1", 8, 64};
 
 bool arm_gpu() {
   VK_PER_DEVICE(bool, arm, vkt_vendor_id() == 0x13B5);
@@ -197,12 +198,37 @@ bool conv16_gemmsg(at::ScalarType t) {
   return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
 }
 
+// TORCH_VK_CONV16=widen1x1: 16-bit pointwise convolutions on gemmsg GPUs
+// as before M192, on widened copies (forward and weight gradient).
+bool conv16_pointwise() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_CONV16");
+    return env == nullptr || std::strcmp(env, "widen1x1") != 0;
+  }();
+  return on;
+}
+
 // The tile, from docs/log/M47's sweeps: on Mali 4 rows x 8 columns per lane
 // (more rows spill float32 accumulators there), elsewhere (Intel) 8 x 4,
-// and 8 x 8 for float16 arithmetic.
-const Conv4sTile& conv4s_tile(bool half_math) {
+// and 8 x 8 for float16 arithmetic; on Intel 4 x 4 for float16 and bfloat16
+// storage (docs/log/M193: widening their pieces per tap, 8 rows spilled
+// accumulators in the HD 530's inner loop; 4 rows took 16-29% less time,
+// though 2-D convolutions still trail float32's 8 x 4). The tiles sum each
+// output in the same order: the bits do not depend on the tile.
+// TORCH_VK_CONV4S_TILE=r8n1, r4n2 or r4n1 (16-bit storage only) chooses
+// one, for comparisons.
+const Conv4sTile& conv4s_tile(at::ScalarType t, bool half_math) {
+  static const char* env = std::getenv("TORCH_VK_CONV4S_TILE");
+  bool storage16 = !half_math && (t == at::kHalf || t == at::kBFloat16);
+  if (env != nullptr && !half_math) {
+    if (std::strcmp(env, "r8n1") == 0) return kConv4sR8N1;
+    if (std::strcmp(env, "r4n2") == 0) return kConv4sR4N2;
+    if (std::strcmp(env, "r4n1") == 0 && storage16) return kConv4sR4N1;
+  }
   if (arm_gpu()) return kConv4sR4N2;
-  return half_math ? kConv4sR8N2 : kConv4sR8N1;
+  if (half_math) return kConv4sR8N2;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return storage16 && intel ? kConv4sR4N1 : kConv4sR8N1;
 }
 
 // Whether a stride-1 convolution of type t with kw inner taps runs as
@@ -279,7 +305,7 @@ at::Tensor conv_direct(const at::Tensor& x_in, const at::Tensor& w, const std::o
   if (N * nv < 2048) return {};
   int64_t KH = s >= 2 ? w.size(-2) : 1, KD = s == 3 ? w.size(2) : 1, KO = KD * KH;
   int64_t off_h = s >= 2 ? dilation[s - 2] * Wp : 0, off_d = s == 3 ? dilation[0] * Hp * Wp : 0;
-  const Conv4sTile& tile = conv4s_tile(half_math);
+  const Conv4sTile& tile = conv4s_tile(t, half_math);
   int64_t cols = tile.cols;
   int64_t reach = ceil_div(nv, cols) * cols + (KD - 1) * off_d + (KH - 1) * off_h + (KW + 8) * DW + 32;
   int64_t slack = std::max<int64_t>(0, reach - plane);
@@ -836,7 +862,7 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   bool half = t == at::kHalf || t == at::kBFloat16;
   int64_t Co = w.size(0);
   if (!pointwise_on() || groups != 1 || Co < 8 || Co > 16 || s < 1 || !at::isFloatingType(t) ||
-      w.scalar_type() != t || (half && !coop_matmul16(t)) ||
+      w.scalar_type() != t || (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
       (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
     return {};
   }
@@ -1446,12 +1472,11 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
   at::ScalarType t = x.scalar_type();
   int64_t s = x.dim() - 2, N = x.size(0), C = x.size(1), Co = g.size(1), L = 1;
   bool half = t == at::kHalf || t == at::kBFloat16;
-  if (on && half && !coop_matmul16(t) && conv16_gemmsg(t) && g.scalar_type() == t) {
-    // (16-bit on gemmsg: the float32 route's, as widening took it, rounded once)
-    at::Tensor gw = pointwise_weight_grad(x.to(at::kFloat), g.to(at::kFloat), wsize, stride, pad, groups);
-    return gw.defined() ? gw.to(t) : gw;
-  }
-  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t))) ||
+  // (16-bit on gemmsg: the float32 route's bits, as widening took it,
+  // rounded once: by gemmsg_bmm_sum on the 16-bit operands where it runs,
+  // else on widened copies, M192)
+  bool gemmsg16 = half && !coop_matmul16(t) && conv16_gemmsg(t);
+  if (!on || groups != 1 || N < 2 || !(t == at::kFloat || t == at::kDouble || (half && coop_matmul16(t)) || gemmsg16) ||
       g.scalar_type() != t) {
     return {};
   }
@@ -1463,6 +1488,13 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
     return {};
   }
   at::Tensor xm = x.contiguous().view({N, C, L}), gm = g.contiguous().view({N, Co, L});
+  if (gemmsg16) {
+    at::Tensor gw = at::empty({Co, C}, x.options());
+    if (conv16_pointwise() && gemmsg_bmm_sum(gm, xm.transpose(1, 2), gw)) {
+      return gw.view(wsize);
+    }
+    return at::bmm(gm.to(at::kFloat), xm.transpose(1, 2).to(at::kFloat)).sum(0).to(t).view(wsize);
+  }
   if (half) {
     at::Tensor gw = at::empty({Co, C}, x.options());
     return coop_bmm_sum(gm, xm.transpose(1, 2), gw) ? gw.view(wsize) : at::Tensor();

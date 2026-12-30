@@ -208,8 +208,15 @@ impl KernelCache {
         // Only kernels that read it get the mode (not, say, the
         // cooperative-matrix products or native float16 arithmetic).
         let f16_hw = caps.f16_widen_hw && has_spec_id(&words, F16_HW_CONSTANT);
-        if f16_hw {
+        // Float32 narrowed to float16 by the GPU's conversion (M174):
+        // F16_NARROW_HW, constant_id 101, with RoundingModeRTE 16 (and the
+        // widths the device ties to it).
+        let f16_narrow = caps.f16_narrow_rte != 0 && has_spec_id(&words, F16_NARROW_CONSTANT);
+        if f16_hw || f16_narrow {
             add_f16_preserve(&mut words, caps.nan_preserve_f16);
+        }
+        if f16_narrow {
+            add_rounding_rte(&mut words, caps.f16_narrow_rte);
         }
         let d = &self.ctx.device;
         unsafe {
@@ -220,6 +227,10 @@ impl KernelCache {
             if f16_hw {
                 // (an entry for an id the shader does not use is ignored)
                 entries.push(vk::SpecializationMapEntry::default().constant_id(F16_HW_CONSTANT).offset(data.len() as u32).size(4));
+                data.extend(1u32.to_ne_bytes());
+            }
+            if f16_narrow {
+                entries.push(vk::SpecializationMapEntry::default().constant_id(F16_NARROW_CONSTANT).offset(data.len() as u32).size(4));
                 data.extend(1u32.to_ne_bytes());
             }
             let spec_info = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
@@ -294,7 +305,7 @@ const CAP_BFLOAT16_COOPERATIVE_MATRIX: u32 = 5118; // BFloat16CooperativeMatrixK
 
 /// Kernels (by name prefix, first match) written for a fixed subgroup size,
 /// with the size each prefers.
-const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32)];
+const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32), ("getrf_tall", 16)];
 
 /// Kernels (by name prefix) written for exactly this many lanes, which also
 /// run on devices without size control whose only subgroup size it is.
@@ -422,8 +433,26 @@ pub fn add_f16_preserve(words: &mut Vec<u32>, nan: bool) {
     }
 }
 
-/// The specialization constant `_store16.slang`'s F16_HW reads.
+/// Adds `OpExecutionMode RoundingModeRTE` for each float width whose bit
+/// (16, 32, 64) is set in `widths` to every entry point, for kernels that
+/// narrow float32 to float16 with the GPU's conversion (`_half.slang`'s
+/// F16_NARROW_HW, docs/log/M174): without it the conversion's rounding is
+/// the driver's choice.
+pub fn add_rounding_rte(words: &mut Vec<u32>, widths: u32) {
+    for width in [16, 32, 64] {
+        if widths & width != 0 {
+            add_float_mode(words, ROUNDING_RTE_MODE, width, ROUNDING_RTE_CAPABILITY);
+        }
+    }
+}
+
+/// The specialization constant `_half.slang`'s F16_HW reads.
 const F16_HW_CONSTANT: u32 = 100;
+/// The one its F16_NARROW_HW reads.
+const F16_NARROW_CONSTANT: u32 = 101;
+
+const ROUNDING_RTE_MODE: u32 = 4462;
+const ROUNDING_RTE_CAPABILITY: u32 = 4467;
 
 const DENORM_PRESERVE_MODE: u32 = 4459;
 const DENORM_PRESERVE_CAPABILITY: u32 = 4464;
@@ -525,8 +554,8 @@ impl Drop for KernelCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_f16_preserve, add_nan_preserve_f64, declared_capabilities, has_spec_id, strip_denorm_preserve, CAP_FLOAT64,
-                F16_HW_CONSTANT, SPIRV};
+    use super::{add_f16_preserve, add_nan_preserve_f64, add_rounding_rte, declared_capabilities, has_spec_id, strip_denorm_preserve,
+                CAP_FLOAT64, F16_HW_CONSTANT, F16_NARROW_CONSTANT, SPIRV};
 
     // Header + OpCapability Shader + OpCapability DenormPreserve +
     // OpExecutionMode %4 DenormPreserve 32 + ... 64 + OpNop.
@@ -634,18 +663,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn adds_rounding_modes() {
+        let main = u32::from_le_bytes(*b"main");
+        let mut w = module();
+        w.splice(9..9, [(5 << 16) | 15, 5, 4, main, 0]);
+        add_rounding_rte(&mut w, 16 | 64);
+        assert!(w.windows(4).any(|m| m == [(4 << 16) | 16, 4, 4462, 16]), "{w:?}");
+        assert!(w.windows(4).any(|m| m == [(4 << 16) | 16, 4, 4462, 64]), "{w:?}");
+        assert!(!w.windows(4).any(|m| m == [(4 << 16) | 16, 4, 4462, 32]), "{w:?}");
+        assert_eq!(declared_capabilities(&w).iter().filter(|&&c| c == 4467).count(), 1);
+    }
+
+    /// The kernels that narrow through `_store16.slang`'s store16 and the
+    /// casts to float16 read F16_NARROW_HW; the cooperative-matrix and
+    /// native float16 kernels, which keep `to_half`, and bfloat16 do not.
+    #[test]
+    fn float16_narrowing_switch() {
+        let reads = |name: &str| {
+            let spirv = SPIRV.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name}")).1;
+            has_spec_id(&ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap(), F16_NARROW_CONSTANT)
+        };
+        for name in ["unary_f16", "binary_f16", "reduce_f16", "layernorm_f16", "cast_f32_f16", "cast_f64_f16"] {
+            assert!(reads(name), "{name}");
+        }
+        for name in ["unary_bf16", "cast_f32_bf16", "cast_f16_f32", "splitk_f16"] {
+            assert!(!reads(name), "{name}");
+        }
+    }
+
     /// The shaders' `// skip:` lines leave out the variants the host never
     /// launches, and only those (build.rs).
     #[test]
     fn skipped_variants() {
         let has = |name: &str| SPIRV.iter().any(|(n, _)| *n == name);
         for name in ["optim_f64_bf16", "fft_reg_c128_e16", "cast_f32_f32", "cast_bf16_bf16", "conv4s_f16h_d1_r8n1",
-                     "conv4s_f32_d2_r8n2", "conv4s_bf16_d5_r8n2"] {
+                     "conv4s_f32_d2_r8n2", "conv4s_bf16_d5_r8n2", "conv4s_f32_d1_r4n1", "conv4s_f16h_d1_r4n1"] {
             assert!(!has(name), "{name} compiled");
         }
         for name in ["optim_f32_bf16", "optim_f64_t", "fft_reg_c64_e16", "fft_reg_c128_e8", "cast_f32_f64", "cast_b8_u8",
                      "cast_bf16_f16", "conv4s_f16h_d1_r8n2", "conv4s_f16h_d5_r4n2", "conv4s_f32_d1_r8n1",
-                     "conv4s_bf16_d3_r4n2"] {
+                     "conv4s_bf16_d3_r4n2", "conv4s_bf16_d2_r4n1", "conv4s_f16_d5_r4n1"] {
             assert!(has(name), "{name} missing");
         }
     }

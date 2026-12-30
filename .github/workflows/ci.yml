@@ -2,12 +2,16 @@
 # implementation of Vulkan, with the validation layer on.
 name: ci
 
+# A pull request always runs this workflow, so the "test" check that main
+# requires always reports. When a PR changes only documentation (the patterns
+# in the `changes` job below), the `test` job is skipped, which GitHub counts
+# as passing; any other file runs every test. Pushes to main still skip
+# documentation-only commits outright.
 on:
   push:
     branches: [main]
     paths-ignore: ["**.md", "docs/**", "LICENSE*", "NOTICE"]
   pull_request:
-    paths-ignore: ["**.md", "docs/**", "LICENSE*", "NOTICE"]
 
 # A newer push to the same PR supersedes a running check. On main a running
 # check finishes (only a queued one is replaced by the newest), so a busy day
@@ -40,7 +44,42 @@ env:
   MKL_CBWR: "AVX2"
 
 jobs:
+  # Whether the change touches anything but documentation. Any doubt (a
+  # failed API call, an empty file list, a push) counts as code, so a code
+  # change can't skip the tests through an error here. A renamed file counts
+  # under both its names.
+  changes:
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          code=true
+          if [ "${{ github.event_name }}" = "pull_request" ] &&
+             files=$(gh api "repos/${{ github.repository }}/pulls/$PR/files" --paginate \
+                       --jq '.[] | .filename, (.previous_filename // empty)') &&
+             [ -n "$files" ]; then
+            code=false
+            while IFS= read -r f; do
+              case "$f" in
+                *.md|docs/*|LICENSE*|NOTICE) ;;
+                *) code=true; echo "code: $f" ;;
+              esac
+            done <<< "$files"
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
   test:
+    needs: changes
+    # Skipped only on an explicit "false": if the `changes` job itself fails,
+    # its output is empty and the tests still run.
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4

@@ -98,12 +98,13 @@ def test_solve_triangular(upper, unit):
 
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
-@pytest.mark.parametrize("shape", [(1, 65, 1), (2, 130, 3), (1, 200, 8), (3, 129, 9), (1, 300, 64), (2, 100, 70)])
+@pytest.mark.parametrize("shape", [(1, 65, 1), (2, 130, 3), (1, 200, 8), (3, 129, 9), (1, 300, 64), (2, 100, 70),
+                                   (1, 300, 100), (2, 260, 130), (3, 200, 1)])
 def test_solve_triangular_shapes_and_layouts(dtype, shape):
-    # Right-hand sides up to 64 columns with matrices of more than one 64 x 64
-    # block take shaders/trsv.slang; others block inverses and products
-    # (M131). Row- and column-major matrices (lu_factor's are column-major),
-    # both sides, both triangles, unit diagonals.
+    # Right-hand sides up to 64 columns (128 on AMD) with matrices of more
+    # than one 64 x 64 block take shaders/trsv.slang; others block inverses
+    # and products (M131, M188). Row- and column-major matrices (lu_factor's
+    # are column-major), both sides, both triangles, unit diagonals.
     B, n, k = shape
     tol = dict(rtol=1e-9, atol=1e-9) if dtype in (torch.float64, torch.complex128) else dict(rtol=2e-4, atol=2e-4)
     mk = make_complex if dtype.is_complex else make
@@ -153,12 +154,15 @@ def test_lu_solve_small_broadcast_batch():
     check(s, torch.linalg.solve(a, rhs), rtol=1e-4, atol=1e-4)
 
 
-@pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}, {"TORCH_VK_LU_SOLVE_SMALL": "0"}],
-                         ids=["trsv_cols", "lu_solve_small"])
+@pytest.mark.parametrize("route", [{"TORCH_VK_TRSV_COLS": "0"}, {"TORCH_VK_TRSV_COLS": "0", "TORCH_VK_TRSM_FUSED": "0"},
+                                   {"TORCH_VK_TRSV_COLS": "100000"}, {"TORCH_VK_TRI_INV_SHARED": "0"},
+                                   {"TORCH_VK_LU_SOLVE_SMALL": "0"}],
+                         ids=["products", "products_unfused", "substitution", "tri_inv_global", "lu_solve_small"])
 def test_solve_triangular_routes(route):
-    # (developer switches: block inverses and products for every solve, and
-    # for small LU solves too (M184); the solve tests above in a fresh
-    # process)
+    # (developer switches: block inverses and products for every solve, with
+    # the inverses in one launch or (unfused) one per block; or substitution
+    # for every solve of more than one block; or small LU solves by the
+    # triangles (M184); the solve tests above in a fresh process)
     import os
     import subprocess
     import sys
@@ -169,6 +173,45 @@ def test_solve_triangular_routes(route):
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
                          env=dict(os.environ, **route), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+_BLOCK_INVERSES = r"""
+import sys, torch, torch_vulkan
+g = torch.Generator().manual_seed(0)
+out = {}
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128):
+    for B, n in ((1, 1), (5, 3), (7, 16), (3, 31), (2, 45), (4, 46), (3, 63), (2, 64), (2, 100)):
+        a = torch.randn(B, n, n, generator=g, dtype=torch.float64).to(dt) + 4 * torch.eye(n, dtype=dt)
+        b = torch.randn(B, n, 2, generator=g, dtype=torch.float64).to(dt)
+        a, b = a.to("vk"), b.to("vk")
+        for up in (False, True):
+            for unit in (False, True):
+                t = a.triu() if up else a.tril()
+                out[f"{dt} {n} {up} {unit}"] = torch.linalg.solve_triangular(t, b, upper=up, unitriangular=unit).cpu()
+        out[f"{dt} {n} inv"] = torch.linalg.inv(a).cpu()
+        out[f"{dt} {n} lu"] = torch.linalg.lu_factor(a)[0].cpu()
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_block_inverses_in_shared_memory_match_tri_inv(tmp_path):
+    # Block inverses (triangular solves, inv, blocked LU) through
+    # shaders/trinv.slang, with the columns in shared memory, give
+    # factor.slang's TRI_INV results bit for bit (M195); TORCH_VK_TRI_INV_SHARED=0
+    # forces TRI_INV, as on devices without the shared memory.
+    import os
+    import subprocess
+    import sys
+
+    res = []
+    for flag in ("1", "0"):
+        path = tmp_path / f"out{flag}.pt"
+        run = subprocess.run([sys.executable, "-c", _BLOCK_INVERSES, str(path)], capture_output=True, text=True,
+                             env=dict(os.environ, TORCH_VK_TRI_INV_SHARED=flag), timeout=600)
+        assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
+        res.append(torch.load(path))
+    for k in res[0]:
+        assert res[0][k].numpy().tobytes() == res[1][k].numpy().tobytes(), k
 
 
 @pytest.mark.parametrize("dtype", NUMERIC + [torch.bool, torch.complex64])
