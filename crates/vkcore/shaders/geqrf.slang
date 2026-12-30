@@ -8,8 +8,9 @@
 //
 // Matrices are row-major and batched (matrix z at a + z * sa, entry (i, j) at
 // [i * ld + j]); the panel is columns [k, k + b), b <= 64, rows [k, rows);
-// tau[z * ntau + j]. Rows are split in blocks of RW, one per workgroup, from
-// row j. Per matrix, refl[z * 4 ...] holds column j's beta, the scale of x
+// tau[z * ntau + j]. Rows are split in blocks of `chunks` chunks of RW, one
+// block per workgroup, from row j (M180: few workgroups, as each forms the
+// reflector from every row and adds up every workgroup's partial sums). Per matrix, refl[z * 4 ...] holds column j's beta, the scale of x
 // and tau, for UPD.
 //
 // OP (GEQRF_*), step j, grid (groups, batch):
@@ -73,6 +74,8 @@ struct Params
     uint j;
     uint groups;
     uint ntau;
+    uint chunks;  // chunks of RW rows per workgroup (M180)
+    uint pad;
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -188,17 +191,24 @@ void dot(uint t, uint gx, uint z)
     T sc = sref[1], tj = sref[2];
     if (is_zero(tj) || j + 1 >= cend)
         return;  // (uniform: H = I, or no later column in the panel)
-    // v for this workgroup's rows, then partial sums of v^H a[:, c]
-    uint r0 = j + gx * RW, r1 = min(r0 + RW, m);
-    for (uint i = r0 + t; i < r1; i += WG)
-        sv[i - r0] = i == j ? ONE : mul(a[i * ld + j], sc);
-    barrier();
+    // v for this workgroup's rows, a chunk at a time, and partial sums of
+    // v^H a[:, c]
     uint co = t % PB, lane = t / PB, c = j + 1 + co;
     T acc = ZERO;
-    if (c < cend)
+    for (uint q = 0; q < p.chunks; q++)
     {
-        for (uint i = r0 + lane; i < r1; i += LANES)
-            acc += mul(cj(sv[i - r0]), a[i * ld + c]);
+        uint r0 = j + (gx * p.chunks + q) * RW, r1 = min(r0 + RW, m);
+        if (r0 >= m)
+            break;  // (uniform)
+        for (uint i = r0 + t; i < r1; i += WG)
+            sv[i - r0] = i == j ? ONE : mul(a[i * ld + j], sc);
+        barrier();
+        if (c < cend)
+        {
+            for (uint i = r0 + lane; i < r1; i += LANES)
+                acc += mul(cj(sv[i - r0]), a[i * ld + c]);
+        }
+        barrier();  // (sv read before the next chunk's)
     }
     sval[t] = acc;
     barrier();
@@ -218,8 +228,8 @@ void upd(uint t, uint gx, uint z)
     T beta = p.refl[z * 4], sc = p.refl[z * 4 + 1], tj = p.refl[z * 4 + 2];
     if (is_zero(tj))
         return;  // (uniform: H = I leaves the column as it is)
-    uint groups = (m - j + RW - 1) / RW;
-    uint r0 = j + gx * RW, r1 = min(r0 + RW, m);
+    uint n = RW * p.chunks, groups = (m - j + n - 1) / n;
+    uint b0 = j + gx * n, b1 = min(b0 + n, m);  // this workgroup's rows
     if (j + 1 < cend)
     {
         // w_c = conj(tau) v^H a[:, c], the partial sums in a fixed order
@@ -230,20 +240,24 @@ void upd(uint t, uint gx, uint z)
                 s += p.part[(z * p.groups + g) * PB + t];
             sval[t] = mul(cj(tj), s);
         }
-        for (uint i = r0 + t; i < r1; i += WG)
-            sv[i - r0] = i == j ? ONE : mul(a[i * ld + j], sc);
-        barrier();
         uint co = t % PB, lane = t / PB, c = j + 1 + co;
-        if (c < cend)
+        for (uint r0 = b0; r0 < b1; r0 += RW)
         {
-            T w = sval[co];
-            for (uint i = r0 + lane; i < r1; i += LANES)
-                a[i * ld + c] = a[i * ld + c] - mul(sv[i - r0], w);
+            uint r1 = min(r0 + RW, b1);
+            for (uint i = r0 + t; i < r1; i += WG)
+                sv[i - r0] = i == j ? ONE : mul(a[i * ld + j], sc);
+            barrier();
+            if (c < cend)
+            {
+                T w = sval[co];
+                for (uint i = r0 + lane; i < r1; i += LANES)
+                    a[i * ld + c] = a[i * ld + c] - mul(sv[i - r0], w);
+            }
+            barrier();
         }
-        barrier();
     }
     // column j: v's tail (x scaled) below the diagonal, beta on it
-    for (uint i = r0 + t; i < r1; i += WG)
+    for (uint i = b0 + t; i < b1; i += WG)
         a[i * ld + j] = i == j ? beta : mul(a[i * ld + j], sc);
 }
 

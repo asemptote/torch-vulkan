@@ -643,6 +643,14 @@ const char* accum_label(at::ScalarType t) {
   }
 }
 
+// segreduce's instance for dst and vals of type t: accum_label's, or for
+// float16 and bfloat16 the 16-bit instances, which fold in float32 and round
+// once, as the float32 kernel on widened copies did (M170).
+const char* seg_label(at::ScalarType t) {
+  if (t == at::kHalf || t == at::kBFloat16) return storage_label(t);
+  return accum_label(t);
+}
+
 // Also bool, the small types (through their widened type) and, for sums,
 // complex (through the real and imaginary parts).
 bool accum_supported(at::ScalarType t, bool sum_only) {
@@ -689,7 +697,7 @@ void accumulate(const at::Tensor& dst_view, const at::Tensor& offsets, const at:
     return;
   }
   at::ScalarType t = dst_view.scalar_type();
-  if (accum_label(t) == nullptr) {
+  if (seg_label(t) == nullptr) {
     // The whole storage as a flat tensor, so that dst_view's strides and
     // offset (and the offsets) carry over to a widened or real copy.
     int64_t itemsize = static_cast<int64_t>(dst_view.element_size());
@@ -729,18 +737,19 @@ void accumulate(const at::Tensor& dst_view, const at::Tensor& offsets, const at:
   p.n = static_cast<uint32_t>(n);
   uint32_t groups = 0;
   check(vkt_grid_1d(p.n, &groups, &p.stride));
-  dispatch(std::string("segreduce_") + accum_label(dst_view.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
+  dispatch(std::string("segreduce_") + seg_label(dst_view.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
 }
 
 // result[k] = sum of vals' rows i with keys[i] == k, in i order (as the
 // CPU's sequential loops): keys [T] int64 (outside [0, num_rows): skipped),
-// vals [T, W] float32/float64 contiguous; result [num_rows, W]. One sort of
-// the T keys, then segreduce over rows of W; scale_by_count scales each row
+// vals [T, W] float contiguous (16-bit: folded in float32, rounded once);
+// result [num_rows, W] of vals' dtype. One sort of the T keys, then
+// segreduce over rows of W; scale_by_count scales each row
 // by 1 / (its key's count). (embedding's backward; grid_sampler's backward
 // through the torch_vulkan::sum_rows_by_key op)
 at::Tensor sum_rows_by_key(const at::Tensor& keys, const at::Tensor& vals, int64_t num_rows, bool scale_by_count) {
   TORCH_CHECK(keys.dim() == 1 && vals.dim() == 2 && vals.size(0) == keys.size(0) && num_rows >= 0 &&
-                  (keys.scalar_type() == at::kLong) && accum_label(vals.scalar_type()) != nullptr &&
+                  (keys.scalar_type() == at::kLong) && seg_label(vals.scalar_type()) != nullptr &&
                   at::isFloatingType(vals.scalar_type()) && is_vk(keys) && is_vk(vals),
               "sum_rows_by_key: expected int64 keys [T] and float vals [T, W] on vk, got ", keys.sizes(), " ",
               keys.scalar_type(), " and ", vals.sizes(), " ", vals.scalar_type());
@@ -769,7 +778,7 @@ at::Tensor sum_rows_by_key(const at::Tensor& keys, const at::Tensor& vals, int64
     p.scale_by_count = scale_by_count ? 1u : 0u;
     uint32_t groups = 0;
     check(vkt_grid_1d(static_cast<uint64_t>(n * width), &groups, &p.stride));
-    dispatch(std::string("segreduce_") + accum_label(v.scalar_type()), {op::SEGREDUCE_SUM, 0u}, p, groups);
+    dispatch(std::string("segreduce_") + seg_label(v.scalar_type()), {op::SEGREDUCE_SUM, 0u}, p, groups);
   }
   return result.narrow(0, 0, num_rows);
 }
@@ -783,14 +792,17 @@ at::Tensor sum_rows_by_key_op(const at::Tensor& keys, const at::Tensor& vals, in
 // padding_idx (or indices out of range); scale_grad_by_freq scales each row
 // by 1 / (its index's count). One sort of the indices (not of every
 // element's offset, as index_put_ with accumulate would), then segreduce
-// over rows. PyTorch's decomposition took ~70 kernels.
+// over rows. PyTorch's decomposition took ~70 kernels. 16-bit grad_output:
+// read as it is and the result rounded once (M170), not widened copies.
 at::Tensor embedding_dense_backward(const at::Tensor& grad_output, const at::Tensor& indices, int64_t num_weights,
                                     int64_t padding_idx, bool scale_grad_by_freq) {
   at::TensorArg indices_arg(indices, "indices", 2);
   at::checkScalarTypes("embedding_backward", indices_arg, {at::kLong, at::kInt});
   at::ScalarType t = grad_output.scalar_type();
   int64_t n = indices.numel(), width = grad_output.dim() > 0 ? grad_output.size(-1) : 1;
-  bool kernel = is_vk(grad_output) && is_vk(indices) && (t == at::kFloat || (t == at::kDouble && vkt_has_float64())) &&
+  bool kernel = is_vk(grad_output) && is_vk(indices) &&
+                (t == at::kFloat || (t == at::kDouble && vkt_has_float64()) ||
+                 (at::isReducedFloatingType(t) && seg_label(t) != nullptr)) &&
                 grad_output.dim() > 0 && n * width < kKernelOffsets && num_weights >= 0 &&
                 (num_weights + 1024) * width < kKernelOffsets;  // (sum_rows_by_key's offsets)
   if (!kernel) {
@@ -813,7 +825,7 @@ bool accumulate_rows(const at::Tensor& dst, const at::Tensor& offsets, const at:
   at::ScalarType t = dst.scalar_type();
   int64_t n = offsets.numel();
   if (at::isComplexType(t) || n * width >= kKernelOffsets || !offsets_fit(dst)) return false;
-  if (accum_label(t) == nullptr) {
+  if (seg_label(t) == nullptr) {
     // (bool as int32, the small types widened, as accumulate)
     at::ScalarType wide = t == at::kBool ? at::kInt : widened(t);
     if (accum_label(wide) == nullptr) return false;
@@ -834,7 +846,7 @@ bool accumulate_rows(const at::Tensor& dst, const at::Tensor& offsets, const at:
   p.width = static_cast<uint32_t>(width);
   uint32_t groups = 0;
   check(vkt_grid_1d(static_cast<uint64_t>(n * width), &groups, &p.stride));
-  dispatch(std::string("segreduce_") + accum_label(t), {op, include_self ? 1u : 0u}, p, groups);
+  dispatch(std::string("segreduce_") + seg_label(t), {op, include_self ? 1u : 0u}, p, groups);
   return true;
 }
 
@@ -963,7 +975,7 @@ bool scatter_accumulate(const at::Tensor& self, int64_t dim, const at::Tensor& i
 // 100k x 64 index_add took 270 ms, nearly all of it that sort (#167).
 bool accumulate_rows(const at::Tensor& out, int64_t dim, const at::Tensor& index, const at::Tensor& source,
                      uint32_t op, bool include_self) {
-  if (out.dim() == 0 || !out.is_contiguous() || accum_label(out.scalar_type()) == nullptr ||
+  if (out.dim() == 0 || !out.is_contiguous() || seg_label(out.scalar_type()) == nullptr ||
       source.dim() != out.dim() || !storage_fits(out)) {
     return false;
   }
@@ -993,7 +1005,7 @@ bool accumulate_rows(const at::Tensor& out, int64_t dim, const at::Tensor& index
   p.width = static_cast<uint32_t>(width);
   uint32_t groups = 0;
   check(vkt_grid_1d(static_cast<uint64_t>(k * width), &groups, &p.stride));
-  dispatch(std::string("segreduce_") + accum_label(out.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
+  dispatch(std::string("segreduce_") + seg_label(out.scalar_type()), {op, include_self ? 1u : 0u}, p, groups);
   return true;
 }
 

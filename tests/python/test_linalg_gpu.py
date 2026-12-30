@@ -128,7 +128,7 @@ def test_cholesky_family_and_triangular(dtype, shape):
 
 
 @pytest.mark.parametrize("dtype", FLOATS)
-@pytest.mark.parametrize("shape", [(6, 4), (4, 6), (3, 5, 5), (90, 70), (70, 130)])
+@pytest.mark.parametrize("shape", [(6, 4), (4, 6), (3, 5, 5), (90, 70), (70, 130), (600, 70)])
 def test_qr_family(dtype, shape):
     a = make(shape, dtype)
     va = a.to("vk")
@@ -377,6 +377,22 @@ def test_forced_routes(switch, sel):
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           f"({sel}) and not test_forced_routes"],
                          env=dict(os.environ, **{switch: "1"}), capture_output=True, text=True, timeout=1200)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+def test_qr_panel_routes():
+    # (developer switch: the QR panel's DOT and UPD on one workgroup per
+    # matrix, taking every chunk of 256 rows (M180); the QR tests above in a
+    # fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if "TORCH_VK_QR_GROUPS" in os.environ:
+        pytest.skip("the switch is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_qr_family or test_lstsq"],
+                         env=dict(os.environ, TORCH_VK_QR_GROUPS="1"), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 

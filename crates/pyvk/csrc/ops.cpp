@@ -839,6 +839,93 @@ at::Tensor huber_loss_backward(const at::Tensor& grad, const at::Tensor& self, c
   return huber_loss_backward_out(grad, self, target, reduction, delta, out);
 }
 
+// ---------------------------------------------------------------- element-wise losses
+
+// The mean or sum of an element-wise loss, as the CPU's apply_loss_reduction.
+at::Tensor apply_loss_reduction(const at::Tensor& loss, int64_t reduction) {
+  if (reduction == at::Reduction::Mean) return loss.mean();
+  if (reduction == at::Reduction::Sum) return loss.sum();
+  return loss;
+}
+
+// mse_loss, smooth_l1_loss, huber_loss and binary_cross_entropy_with_logits: the loss
+// of each element by one binary kernel (the CPU's formula), then the mean or
+// sum: 3 launches for 4M float32 values, where PyTorch's decompositions took
+// 10 or 11 (M119). Undefined where the binary kernel does not apply (not
+// floating point); the caller runs the CPU's.
+at::Tensor binary_loss(uint32_t code, const at::Tensor& self, const at::Tensor& target, int64_t reduction,
+                       std::vector<at::Scalar> params) {
+  at::Tensor loss = at::empty({0}, self.options().dtype(at::result_type(self, target)));
+  if (!act_param_gpu(code, self, target, loss, std::move(params))) {
+    return {};
+  }
+  return apply_loss_reduction(loss, reduction);
+}
+
+at::Tensor mse_loss(const at::Tensor& self, const at::Tensor& target, int64_t reduction) {
+  if (at::Tensor r = binary_loss(op::BINARY_MSE, self, target, reduction, {}); r.defined()) {
+    return r;
+  }
+  return on_cpu("aten::mse_loss", "", self, target, reduction)[0].toTensor();
+}
+
+// grad_input = norm (input - target) grad, norm 2 / n for the mean and 2
+// otherwise, as the CPU's kernel: the difference, then one binary launch.
+at::Tensor& mse_loss_backward_out(const at::Tensor& grad, const at::Tensor& self, const at::Tensor& target,
+                                  int64_t reduction, at::Tensor& grad_input) {
+  at::Tensor d = at::sub(self, target);
+  double norm = reduction == at::Reduction::Mean ? 2.0 / static_cast<double>(self.numel()) : 2.0;
+  if (!act_param_gpu(op::BINARY_MSE_BACKWARD, grad.expand(d.sizes()), d, grad_input, {0.0, norm})) {
+    on_cpu("aten::mse_loss_backward", "grad_input", grad, self, target, reduction, grad_input);
+  }
+  return grad_input;
+}
+
+at::Tensor mse_loss_backward(const at::Tensor& grad, const at::Tensor& self, const at::Tensor& target,
+                             int64_t reduction) {
+  at::Tensor out = at::empty({0}, self.options().dtype(at::result_type(grad, self)));
+  return mse_loss_backward_out(grad, self, target, reduction, out);
+}
+
+at::Tensor smooth_l1_loss(const at::Tensor& self, const at::Tensor& target, int64_t reduction, double beta) {
+  TORCH_CHECK(beta >= 0, "smooth_l1_loss does not support negative values for beta.");
+  if (at::Tensor r = binary_loss(op::BINARY_SMOOTH_L1, self, target, reduction, {beta}); r.defined()) {
+    return r;
+  }
+  return on_cpu("aten::smooth_l1_loss", "", self, target, reduction, beta)[0].toTensor();
+}
+
+at::Tensor huber_loss(const at::Tensor& self, const at::Tensor& target, int64_t reduction, double delta) {
+  TORCH_CHECK(delta > 0, "huber_loss does not support non-positive values for delta.");
+  if (at::Tensor r = binary_loss(op::BINARY_HUBER, self, target, reduction, {delta}); r.defined()) {
+    return r;
+  }
+  return on_cpu("aten::huber_loss", "", self, target, reduction, delta)[0].toTensor();
+}
+
+// With pos_weight or weight, the CPU's composition (Loss.cpp) of vk ops.
+at::Tensor binary_cross_entropy_with_logits(const at::Tensor& self, const at::Tensor& target,
+                                            const std::optional<at::Tensor>& weight,
+                                            const std::optional<at::Tensor>& pos_weight, int64_t reduction) {
+  bool has_weight = weight.has_value() && weight->defined();
+  bool has_pos = pos_weight.has_value() && pos_weight->defined();
+  if (!has_weight && !has_pos) {
+    if (at::Tensor r = binary_loss(op::BINARY_BCE_WITH_LOGITS, self, target, reduction, {}); r.defined()) {
+      return r;
+    }
+  }
+  at::Tensor log_sigmoid_input = at::log_sigmoid(self);
+  if (has_pos) {
+    at::Tensor log_weight = (*pos_weight - 1).mul(target).add_(1);
+    log_sigmoid_input.mul_(log_weight);
+  }
+  at::Tensor loss = (1 - target).mul_(self).sub_(log_sigmoid_input);
+  if (has_weight) {
+    loss.mul_(*weight);
+  }
+  return apply_loss_reduction(loss, reduction);
+}
+
 at::Tensor& hardtanh_backward_out(const at::Tensor& grad, const at::Tensor& self, const at::Scalar& min_val,
                                   const at::Scalar& max_val, at::Tensor& grad_input) {
   if (!act_param_gpu(op::BINARY_HARDTANH_BACKWARD, grad, self, grad_input, {min_val, max_val})) {
@@ -1163,6 +1250,12 @@ TORCH_LIBRARY_IMPL(aten, PrivateUse1, lib) {
   m.impl("log_sigmoid_backward", &vk::log_sigmoid_backward);
   m.impl("log_sigmoid_backward.grad_input", &log_sigmoid_backward_out);
   m.impl("softplus_backward", &vk::softplus_backward);
+  m.impl("mse_loss", &vk::mse_loss);
+  m.impl("mse_loss_backward", &vk::mse_loss_backward);
+  m.impl("mse_loss_backward.grad_input", &vk::mse_loss_backward_out);
+  m.impl("smooth_l1_loss", &vk::smooth_l1_loss);
+  m.impl("huber_loss", &vk::huber_loss);
+  m.impl("binary_cross_entropy_with_logits", &vk::binary_cross_entropy_with_logits);
   m.impl("smooth_l1_loss_backward", &vk::smooth_l1_loss_backward);
   m.impl("smooth_l1_loss_backward.grad_input", &vk::smooth_l1_loss_backward_out);
   m.impl("huber_loss_backward", &vk::huber_loss_backward);

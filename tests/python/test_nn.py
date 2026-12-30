@@ -1141,6 +1141,56 @@ def test_batch_norm_statistics_in_parts(shape, dtype, wdtype):
         scale = want.abs().max().item() + 1
         torch.testing.assert_close(got.cpu().float() / scale, want / scale, **gtol)
 
+
+@pytest.mark.parametrize("shape", [(4, 64, 28, 28), (3, 3, 20, 30), (2, 96, 7, 9), (1, 8, 300, 300)], ids=str)
+@pytest.mark.parametrize("dtype,wdtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16),
+                                          (torch.bfloat16, torch.float32), (torch.float16, torch.float16)], ids=str)
+@pytest.mark.parametrize("training", [True, False], ids=["train", "eval"])
+def test_batch_norm_channels_last(shape, dtype, wdtype, training):
+    # Channels-last inputs take normgrad.slang's kernels as [N H W, C, 1]
+    # (_COLS: neighbouring threads on neighbouring channels), no copies or
+    # float32 element-wise launches (M113): the output and the input's
+    # gradient channels last, in a few launches; as a contiguous input gives
+    # them, but for the order of the float32 sums, and against the CPU in
+    # float32
+    x = make(shape, torch.float32, 16) * 3 + 20
+    gy = make(shape, torch.float32, 19)
+    c = shape[1]
+    w, b = make((c,), torch.float32, 17), make((c,), torch.float32, 18)
+
+    def run(cl):
+        mf = torch.channels_last if cl else torch.contiguous_format
+        xv = x.to(dtype).to("vk").to(memory_format=mf).requires_grad_()
+        wv, bv = w.to(wdtype).to("vk").requires_grad_(), b.to(wdtype).to("vk").requires_grad_()
+        rmv, rvv = (torch.zeros(c) + 19).to(wdtype).to("vk"), (torch.ones(c) * 9).to(wdtype).to("vk")
+        gv = gy.to(dtype).to("vk").to(memory_format=mf)
+        with on_gpu():
+            out, n_fwd = launches(lambda: F.batch_norm(xv, rmv, rvv, wv, bv, training=training))
+            _, n_bwd = launches(lambda: out.backward(gv))
+        if cl:
+            assert out.is_contiguous(memory_format=mf) and xv.grad.is_contiguous(memory_format=mf)
+            # (the backward's one-launch coefficients where the weight is the
+            # input's dtype, in training; else separate launches, as contiguous)
+            assert n_fwd <= 4 and (n_bwd <= 4 or not training or wdtype != dtype), (n_fwd, n_bwd)
+        return [t.detach().cpu().float() for t in (out, xv.grad, wv.grad, bv.grad, rmv, rvv)]
+
+    got, want = run(True), run(False)
+    # (16-bit: 2 ulps of the format; float32: sums of up to 90000 values in
+    # another order)
+    tol = 2 * torch.finfo(dtype).eps if dtype != torch.float32 else 1e-5
+    for gt, wt in zip(got, want):
+        scale = wt.abs().max().item() + 1
+        torch.testing.assert_close(gt / scale, wt / scale, atol=tol, rtol=0)
+    if dtype == torch.float32:
+        xc, wc, bc = (t.clone().requires_grad_() for t in (x, w, b))
+        rm, rv = torch.zeros(c) + 19, torch.ones(c) * 9
+        ref = F.batch_norm(xc, rm, rv, wc, bc, training=training)
+        ref.backward(gy)
+        for gt, wt in zip(got, (ref, xc.grad, wc.grad, bc.grad, rm, rv)):
+            scale = wt.abs().max().item() + 1
+            torch.testing.assert_close(gt / scale, wt.detach() / scale, atol=1e-4, rtol=0)
+
+
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
     for dtype in (torch.int64, torch.uint8, torch.bool):
@@ -1614,6 +1664,61 @@ def test_rms_norm_and_robust_loss_backward_kernels(dtype):
                     out.backward(torch.ones_like(out))
                 grads.append(xx.grad.cpu())
             torch.testing.assert_close(grads[1], grads[0])
+
+
+_ELEMENTWISE_LOSSES = {
+    "mse": lambda a, t, r: F.mse_loss(a, t, reduction=r),
+    "smooth_l1": lambda a, t, r: F.smooth_l1_loss(a, t, reduction=r, beta=0.7),
+    "smooth_l1_beta0": lambda a, t, r: F.smooth_l1_loss(a, t, reduction=r, beta=0.0),
+    "huber": lambda a, t, r: F.huber_loss(a, t, reduction=r, delta=1.3),
+    "bce_with_logits": lambda a, t, r: F.binary_cross_entropy_with_logits(a, t.sigmoid(), reduction=r),
+    "bce_with_logits_weights": lambda a, t, r: F.binary_cross_entropy_with_logits(
+        a, t.sigmoid(), weight=t.abs()[:1], pos_weight=t.abs()[0] + 0.5, reduction=r),
+}
+
+
+@pytest.mark.parametrize("reduction", ["mean", "sum", "none"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16], ids=str)
+@pytest.mark.parametrize("name", list(_ELEMENTWISE_LOSSES))
+def test_elementwise_losses_in_one_kernel(name, dtype, reduction):
+    # (the loss of each element by one binary kernel, the CPU's formula, then
+    # the mean or sum (M119): values and gradients as the CPU's, a broadcast
+    # target, and 2 launches for a mean or sum where the decompositions took
+    # 10 or more)
+    fn = _ELEMENTWISE_LOSSES[name]
+    x = make((37, 50), torch.float32, 1).to(dtype)
+    t = make((37, 50), torch.float32, 2).to(dtype)
+    if name.startswith("bce"):
+        x[0, :4] = torch.tensor([-200.0, 200.0, 0.0, -0.0]).to(dtype)  # (log_sigmoid's tails)
+    res = []
+    for dev in ("cpu", "vk"):
+        xd = x.to(dev).detach().requires_grad_()  # (a leaf on each device)
+        with on_gpu() if dev == "vk" else contextlib.nullcontext():
+            y = fn(xd, t.to(dev), reduction)
+            y.backward(torch.ones_like(y))
+        res.append((y.detach().cpu(), xd.grad.cpu()))
+    (y_c, g_c), (y_v, g_v) = res
+    assert y_v.dtype == y_c.dtype and y_v.shape == y_c.shape
+    tol = dict(rtol=1e-5, atol=1e-5) if dtype == torch.float32 else dict(rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(y_v, y_c, **tol)
+    torch.testing.assert_close(g_v, g_c, **tol)
+    # (beta = 0 is l1_loss in torch.nn.functional, not smooth_l1_loss)
+    if not name.endswith(("weights", "beta0")) and reduction != "none":
+        xv, tv_ = x.to("vk"), t.to("vk")
+        if name.startswith("bce"):
+            tv_ = tv_.sigmoid()
+            fn2 = lambda: F.binary_cross_entropy_with_logits(xv, tv_, reduction=reduction)
+        else:
+            fn2 = lambda: fn(xv, tv_, reduction)
+        _, n = launches(fn2)
+        assert n == 2, n
+    # a broadcast target (not for BCE: torch.nn.functional requires equal sizes)
+    if name.startswith("bce"):
+        return
+    tb = t[:1]
+    with on_gpu():
+        got = fn(x.to("vk"), tb.to("vk"), reduction)
+    torch.testing.assert_close(got.cpu(), fn(x, tb, reduction), **tol)
 
 
 DIRECT_CONV_SCRIPT = r"""
