@@ -68,11 +68,11 @@ write `y` once (this GPU's cache holds few of the rows in flight), so what
 goes is two launches and the row values' writes and reads. A GPU whose
 cache holds the rows in flight would read `x` once; that is unmeasured.
 
-On the Intel GPU every fused kernel runs at a third to a quarter of eager's
-speed, with or without this change (GPT-2's GELU, 2048 × 3072 float32: 118
+On the Intel GPU every fused kernel runs three to five times slower than
+eager, with or without this change (GPT-2's GELU, 2048 × 3072 float32: 118
 ms fused against 32 eager, forward). The interpreter's registers are an
-array indexed by numbers from the program, which Intel's compiler keeps in
-scratch memory; M151's measurements were on AMD and NVIDIA only.
+array indexed by numbers from the program, which Intel's compiler appears
+to keep in scratch memory; M151's measurements were on AMD and NVIDIA only.
 
 When M153 was first written (before the correctly rounded `exp`, `log`
 and `tanh` of M141-M147 joined the shared op switches) the AMD figures were
