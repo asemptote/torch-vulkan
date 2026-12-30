@@ -42,23 +42,45 @@ first run's shape (`x * rstd * w`), the three become one call of
 
 ## Measurements
 
-AMD Radeon integrated GPU (Windows), RMSNorm as above, the fastest of 5
-blocks of 20 calls, ms, against M152's three kernels (the same build, the
-merge turned off):
+RMSNorm as above, ms, the three builds compiled side by side in one process
+and timed in turns, the best of 5 rounds (M152's three kernels: the same
+build with the merge turned off). Forward, then forward and backward.
+
+AMD Radeon integrated GPU (Windows):
 
 | | eager | M152 (3 kernels) | one kernel |
 |---|--:|--:|--:|
-| float32 4096 × 4096, forward | 8.10 | 5.05 | 4.90 |
-| float32 16384 × 1024, forward | 8.28 | 5.14 | 4.72 |
-| bfloat16 4096 × 4096, forward | 5.16 | 4.98 | 4.62 |
-| float32 4096 × 4096, forward and backward | 34.6 | 23.9 | 23.9 |
+| float32 4096 × 4096 | 8.12 / 34.4 | 6.07 / 27.4 | 6.42 / 27.8 |
+| float32 16384 × 1024 | 8.32 / 34.8 | 6.54 / 28.3 | 6.33 / 28.4 |
+| bfloat16 4096 × 4096 | 5.24 / 20.6 | 5.87 / 23.3 | 5.90 / 23.6 |
 
-The gain is small on this GPU because it saves little memory traffic: both
-versions read `x` twice and write `y` once, the second read here coming from
-memory (its cache holds few of the rows in flight), and what goes is two launches and
-the row values' writes and reads. A GPU whose cache holds the rows in flight
-reads `x` once; that is unmeasured (the cluster was unreachable). Training
-does not change: the forward was not the slow part of the step.
+Intel HD Graphics 530 (Linux, Mesa):
+
+| | eager | M152 (3 kernels) | one kernel |
+|---|--:|--:|--:|
+| float32 4096 × 4096 | 36.6 / 122 | 133 / 530 | 135 / 540 |
+| float32 16384 × 1024 | 41.6 / 133 | 135 / 534 | 142 / 549 |
+| bfloat16 4096 × 4096 | 38.5 / 126 | 164 / 636 | 158 / 638 |
+
+On the AMD GPU the one kernel is within a few per cent of M152's three,
+faster for short rows and slower for long ones: both read `x` twice and
+write `y` once (this GPU's cache holds few of the rows in flight), so what
+goes is two launches and the row values' writes and reads. A GPU whose
+cache holds the rows in flight would read `x` once; that is unmeasured.
+
+On the Intel GPU every fused kernel runs at a third to a quarter of eager's
+speed, with or without this change (GPT-2's GELU, 2048 × 3072 float32: 118
+ms fused against 32 eager, forward). The interpreter's registers are an
+array indexed by numbers from the program, which Intel's compiler keeps in
+scratch memory; M151's measurements were on AMD and NVIDIA only.
+
+When M153 was first written (before the correctly rounded `exp`, `log`
+and `tanh` of M141-M147 joined the shared op switches) the AMD figures were
+lower and the one kernel was ahead throughout: forward 4.90 against 5.05 ms
+(4096 × 4096), 4.72 against 5.14 (16384 × 1024), 4.62 against 4.98
+(bfloat16). The larger switch costs every fused kernel there (M152's
+reduction of squares alone: 1.38 ms then, 2.14 now), and the two-pass
+kernel more.
 
 The first version ran the tail's ops for every element of the second pass,
 to keep one loop: RMSNorm's forward took 7.5 ms against M152's 5.0, since
