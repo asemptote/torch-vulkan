@@ -83,6 +83,43 @@ def test_lu_panel_pivots(dtype, case, shape):
     torch.testing.assert_close((P @ L @ U) / size, a / size, **tol(real, 100))
 
 
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("case", ["random", "ties", "zero column", "zeros", "no pivoting"])
+@pytest.mark.parametrize("shape", [(1, 1), (5, 2, 2), (300, 8, 8), (7, 16, 16), (5, 3, 16), (3, 33, 33), (3, 64, 64),
+                                   (64, 10), (10, 64), (2, 5, 7), (2, 7, 5), (2, 65, 64), (5, 17, 17)])
+def test_lu_small_pivots(dtype, case, shape):
+    # matrices of at most 16 rows and columns, or of 64 when fewer than 4, in
+    # one dispatch, several to a workgroup (getrf.slang's SMALL, M185;
+    # (2, 65, 64) and (5, 17, 17) take the panels): LAPACK's pivots, info
+    # and factors, as test_lu_panel_pivots
+    a = make_complex(shape, dtype, 6) if dtype.is_complex else make(shape, dtype, 6)
+    n = min(shape[-2:])
+    if case == "ties":
+        a = torch.randint(-2, 3, shape, generator=torch.Generator().manual_seed(7)).to(dtype)
+    elif case == "zero column":
+        a[..., n // 2] = 0
+    elif case == "zeros":
+        a = torch.zeros(shape, dtype=dtype)
+    elif case == "no pivoting":
+        a[..., :n, :n] += n * torch.eye(n, dtype=dtype)
+    pivot = case != "no pivoting"
+    with on_gpu():
+        vlu, vpiv, vinfo = torch.linalg.lu_factor_ex(a.to("vk"), pivot=pivot)
+    lu, piv, info = vlu.cpu(), vpiv.cpu(), vinfo.cpu()
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    if pivot:
+        wlu, wpiv, winfo = torch.linalg.lu_factor_ex(a)
+        if case != "ties":  # (small integer matrices, some singular: a zero pivot or a rounding error)
+            assert torch.equal(info, winfo)
+            assert torch.equal(piv, wpiv)
+            check(vlu, wlu, **tol(real, 100))
+    else:
+        assert torch.equal(piv, torch.arange(1, piv.shape[-1] + 1, dtype=piv.dtype).expand_as(piv))
+    P, L, U = torch.lu_unpack(lu, piv)
+    size = max(float(a.abs().max()), 1.0)
+    torch.testing.assert_close((P @ L @ U) / size, a / size, **tol(real, 100))
+
+
 @pytest.mark.parametrize("dtype", FLOATS)
 @pytest.mark.parametrize("shape", [(5, 3), (3, 6), (2, 7, 7), (80, 70)])
 def test_rectangular_lu_and_unpack(dtype, shape):
@@ -476,12 +513,15 @@ def test_qr_panel_routes(switches):
 
 @pytest.mark.parametrize("switches", [{"TORCH_VK_LU_PANEL_ROWS": "0"},
                                       {"TORCH_VK_LU_PANEL_ROWS": "0", "TORCH_VK_LU_GROUPS": "3"},
-                                      {"TORCH_VK_LU_GROUPS": "1"}],
-                         ids=["columns", "three_groups", "one_group"])
+                                      {"TORCH_VK_LU_GROUPS": "1"},
+                                      {"TORCH_VK_LU_SMALL": "0", "TORCH_VK_LU_PANEL_ROWS": "0"},
+                                      {"TORCH_VK_LU_SMALL": "0"}],
+                         ids=["columns", "three_groups", "one_group", "small_by_columns", "small_by_panel"])
 def test_lu_panel_routes(switches):
     # (developer switches: a dispatch per column for every panel, and START
     # and STEP on three workgroups or one, each taking several chunks of 32
-    # rows (M137); the LU tests above in a fresh process)
+    # rows (M137); small matrices by the panels instead of SMALL (M185),
+    # by PANEL or a dispatch per column; the LU tests above in a fresh process)
     import os
     import subprocess
     import sys
@@ -489,6 +529,6 @@ def test_lu_panel_routes(switches):
     if any(k in os.environ for k in switches):
         pytest.skip("a switch is set: the tests above take that route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_lu_panel_pivots or test_rectangular_lu"],
+                          "test_lu_panel_pivots or test_lu_small_pivots or test_rectangular_lu"],
                          env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]

@@ -203,15 +203,28 @@ impl KernelCache {
         if caps.nan_preserve_f64 && declared.contains(&CAP_FLOAT64) {
             add_nan_preserve_f64(&mut words);
         }
+        // Float16 widened by the GPU's conversion rather than in software
+        // (docs/log/M173): `_store16.slang`'s F16_HW, constant_id 100.
+        // Only kernels that read it get the mode (not, say, the
+        // cooperative-matrix products or native float16 arithmetic).
+        let f16_hw = caps.f16_widen_hw && has_spec_id(&words, F16_HW_CONSTANT);
+        if f16_hw {
+            add_f16_preserve(&mut words, caps.nan_preserve_f16);
+        }
         let d = &self.ctx.device;
         unsafe {
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
-            let entries: Vec<_> =
+            let mut entries: Vec<_> =
                 (0..spec.len() as u32).map(|i| vk::SpecializationMapEntry::default().constant_id(i).offset(i * 4).size(4)).collect();
-            let data: Vec<u8> = spec.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            let mut data: Vec<u8> = spec.iter().flat_map(|v| v.to_ne_bytes()).collect();
+            if f16_hw {
+                // (an entry for an id the shader does not use is ignored)
+                entries.push(vk::SpecializationMapEntry::default().constant_id(F16_HW_CONSTANT).offset(data.len() as u32).size(4));
+                data.extend(1u32.to_ne_bytes());
+            }
             let spec_info = vk::SpecializationInfo::default().map_entries(&entries).data(&data);
             let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
-            if !spec.is_empty() {
+            if !entries.is_empty() {
                 stage = stage.specialization_info(&spec_info);
             }
             // Kernels written for subgroups run with a fixed number of lanes,
@@ -304,6 +317,22 @@ pub fn kernel_subgroup_size(caps: &crate::context::Capabilities, name: &str) -> 
     subgroup_preference(name).map_or(0, |s| caps.subgroup_size_for(s))
 }
 
+/// Whether a SPIR-V module has a specialization constant `id`
+/// (`OpDecorate %c SpecId id`).
+pub fn has_spec_id(words: &[u32], id: u32) -> bool {
+    const OP_DECORATE: u32 = 71;
+    const SPEC_ID: u32 = 1;
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        if words[i] & 0xffff == OP_DECORATE && count == 4 && i + 3 < words.len() && words[i + 2] == SPEC_ID && words[i + 3] == id {
+            return true;
+        }
+        i += count.max(1);
+    }
+    false
+}
+
 /// The capabilities a SPIR-V module declares (its `OpCapability` operands).
 pub fn declared_capabilities(words: &[u32]) -> Vec<u32> {
     let mut caps = Vec::new();
@@ -325,8 +354,6 @@ pub fn declared_capabilities(words: &[u32]) -> Vec<u32> {
 /// must not see that request, and then flushes denormals to zero instead.
 pub fn strip_denorm_preserve(words: &mut Vec<u32>, width32: bool, width64: bool) {
     const OP_EXECUTION_MODE: u32 = 16;
-    const DENORM_PRESERVE_MODE: u32 = 4459;
-    const DENORM_PRESERVE_CAPABILITY: u32 = 4464;
     if (!width32 && !width64) || words.len() < 5 {
         return;
     }
@@ -380,17 +407,43 @@ pub fn strip_denorm_preserve(words: &mut Vec<u32>, width32: bool, width64: bool)
 /// Without it Mesa's ANV lowers a float64 1.0 / NaN to 0 (its software
 /// reciprocal assumes finite inputs), so sigmoid(NaN) or i0e(NaN) came out 0.
 pub fn add_nan_preserve_f64(words: &mut Vec<u32>) {
+    add_float_mode(words, NAN_PRESERVE_MODE, 64, NAN_PRESERVE_CAPABILITY);
+}
+
+/// Adds `OpExecutionMode DenormPreserve 16` (and, where the device keeps
+/// them, `SignedZeroInfNanPreserve 16`) to every entry point, for kernels
+/// that widen float16 with the GPU's own conversion (`_store16.slang`'s
+/// F16_HW, docs/log/M173): without the mode, whether float16 denormals
+/// survive the conversion is the driver's choice.
+pub fn add_f16_preserve(words: &mut Vec<u32>, nan: bool) {
+    add_float_mode(words, DENORM_PRESERVE_MODE, 16, DENORM_PRESERVE_CAPABILITY);
+    if nan {
+        add_float_mode(words, NAN_PRESERVE_MODE, 16, NAN_PRESERVE_CAPABILITY);
+    }
+}
+
+/// The specialization constant `_store16.slang`'s F16_HW reads.
+const F16_HW_CONSTANT: u32 = 100;
+
+const DENORM_PRESERVE_MODE: u32 = 4459;
+const DENORM_PRESERVE_CAPABILITY: u32 = 4464;
+const NAN_PRESERVE_MODE: u32 = 4461;
+const NAN_PRESERVE_CAPABILITY: u32 = 4466;
+
+/// Adds the float-controls execution mode `mode` for float `width` to every
+/// entry point that does not have it yet, with `capability` (and the
+/// `SPV_KHR_float_controls` extension) if the module does not declare them.
+fn add_float_mode(words: &mut Vec<u32>, mode: u32, width: u32, capability: u32) {
     const OP_ENTRY_POINT: u32 = 15;
     const OP_EXECUTION_MODE: u32 = 16;
     const OP_EXTENSION: u32 = 10;
-    const NAN_PRESERVE_MODE: u32 = 4461;
-    const NAN_PRESERVE_CAPABILITY: u32 = 4466;
     if words.len() < 5 {
         return;
     }
     let (mut last_capability, mut last_mode, mut first_entry) = (None, None, None);
     let mut entries = Vec::new();
-    let mut has_extension = false;
+    let mut done = Vec::new();
+    let (mut has_capability, mut has_extension) = (false, false);
     let mut i = 5;
     while i < words.len() {
         let count = (words[i] >> 16) as usize;
@@ -401,9 +454,7 @@ pub fn add_nan_preserve_f64(words: &mut Vec<u32>) {
         let inst = &words[i..i + count];
         match opcode {
             OP_CAPABILITY if count == 2 => {
-                if inst[1] == NAN_PRESERVE_CAPABILITY {
-                    return;  // (already declared)
-                }
+                has_capability |= inst[1] == capability;
                 last_capability = Some(i + count);
             }
             OP_EXTENSION if extension_name(&inst[1..]) == "SPV_KHR_float_controls" => has_extension = true,
@@ -411,14 +462,23 @@ pub fn add_nan_preserve_f64(words: &mut Vec<u32>) {
                 entries.push(inst[2]);
                 first_entry.get_or_insert(i);
             }
-            OP_EXECUTION_MODE => last_mode = Some(i + count),
+            OP_EXECUTION_MODE => {
+                if count == 4 && inst[2] == mode && inst[3] == width {
+                    done.push(inst[1]);
+                }
+                last_mode = Some(i + count);
+            }
             _ => {}
         }
         i += count;
     }
     let (Some(cap_at), Some(entry_at)) = (last_capability, first_entry) else { return };
+    entries.retain(|id| !done.contains(id));
+    if entries.is_empty() {
+        return;  // (already there)
+    }
     // Later positions first, so earlier ones stay valid.
-    let modes: Vec<u32> = entries.iter().flat_map(|&id| [(4 << 16) | OP_EXECUTION_MODE, id, NAN_PRESERVE_MODE, 64]).collect();
+    let modes: Vec<u32> = entries.iter().flat_map(|&id| [(4 << 16) | OP_EXECUTION_MODE, id, mode, width]).collect();
     let mode_at = last_mode.unwrap_or_else(|| {
         // (after the entry points)
         let mut j = entry_at;
@@ -428,7 +488,10 @@ pub fn add_nan_preserve_f64(words: &mut Vec<u32>) {
         j
     });
     words.splice(mode_at..mode_at, modes);
-    let mut header = vec![(2 << 16) | OP_CAPABILITY, NAN_PRESERVE_CAPABILITY];
+    let mut header = Vec::new();
+    if !has_capability {
+        header.extend([(2 << 16) | OP_CAPABILITY, capability]);
+    }
     if !has_extension {
         let mut name: Vec<u8> = b"SPV_KHR_float_controls".to_vec();
         name.resize((name.len() / 4 + 1) * 4, 0);
@@ -462,7 +525,8 @@ impl Drop for KernelCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_nan_preserve_f64, declared_capabilities, strip_denorm_preserve, CAP_FLOAT64, SPIRV};
+    use super::{add_f16_preserve, add_nan_preserve_f64, declared_capabilities, has_spec_id, strip_denorm_preserve, CAP_FLOAT64,
+                F16_HW_CONSTANT, SPIRV};
 
     // Header + OpCapability Shader + OpCapability DenormPreserve +
     // OpExecutionMode %4 DenormPreserve 32 + ... 64 + OpNop.
@@ -533,6 +597,41 @@ mod tests {
         let n = w.len();
         add_nan_preserve_f64(&mut w);  // (once only)
         assert_eq!(w.len(), n);
+    }
+
+    #[test]
+    fn adds_float16_preservation_beside_the_others() {
+        // module() + OpEntryPoint GLCompute %4 "main": DenormPreserve is
+        // declared (for 32 and 64); the 16-bit mode is added once, the
+        // capability not again.
+        let main = u32::from_le_bytes(*b"main");
+        let mut w = module();
+        w.splice(9..9, [(5 << 16) | 15, 5, 4, main, 0]);
+        add_f16_preserve(&mut w, true);
+        assert!(w.windows(4).any(|m| m == [(4 << 16) | 16, 4, 4459, 16]), "{w:?}");
+        assert!(w.windows(4).any(|m| m == [(4 << 16) | 16, 4, 4461, 16]), "{w:?}");
+        assert_eq!(declared_capabilities(&w).iter().filter(|&&c| c == 4464).count(), 1);
+        assert!(declared_capabilities(&w).contains(&4466));
+        let n = w.len();
+        add_f16_preserve(&mut w, true);  // (once only)
+        assert_eq!(w.len(), n);
+    }
+
+    /// The float16 kernels that widen through `_store16.slang` (or splitk's
+    /// Cin) read F16_HW; the casts, which keep the bits path, and bfloat16
+    /// kernels do not.
+    #[test]
+    fn float16_widening_switch() {
+        let reads = |name: &str| {
+            let spirv = SPIRV.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name}")).1;
+            has_spec_id(&ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap(), F16_HW_CONSTANT)
+        };
+        for name in ["unary_f16", "binary_f16", "reduce_f16", "layernorm_f16", "splitk_f16"] {
+            assert!(reads(name), "{name}");
+        }
+        for name in ["unary_bf16", "unary_f32", "cast_f16_f32"] {
+            assert!(!reads(name), "{name}");
+        }
     }
 
     /// The shaders' `// skip:` lines leave out the variants the host never

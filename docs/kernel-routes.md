@@ -72,7 +72,13 @@ stride exceeds 1 or a dilation of at least the stride leaves the phases as
 many taps as the kernel; then by zero insertion: the input with zeros
 inserted, convolved with the flipped weight. Either way the convolutions
 take the forward routes above. Phases were measured on the Mali-G57,
-HD 530, lavapipe and L40S (M46). The weight gradient is im2col columns
+HD 530, lavapipe and L40S (M46). Strided depthwise convolutions' input
+gradients are instead gathered in one `dwconv` launch: an invocation per
+input element (M96), or on AMD and Intel per block of stride-many elements
+(M191); so are grouped convolutions' with up to 16 input channels a group
+on AMD and 4 on Intel (M191). `TORCH_VK_DW_INPUT_GRAD` (`0` off, `elem`,
+`block`) and `TORCH_VK_GRP_INPUT_GRAD` (the grouped limit; 0 off) switch
+them. The weight gradient is im2col columns
 and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
 (`TORCH_VK_DWCONV=0`: the columns); in float16 and bfloat16 where `convcm`
 runs, `convcmw`: the same implicit product with the sum over positions in
@@ -117,7 +123,7 @@ as a reference for tests; it is not a route.
 | `svd` | one-sided Jacobi, its sweeps in one kernel (`factor` SVD_SMALL) or a dispatch per round (`factor` SVD_ROUND); bidiagonalisation, divide and conquer on the Golub-Kahan tridiagonal, then orthonormalisation (Newton-Schulz, or Householder QR when far from orthonormal) | the smaller dim 3 to 64 and at most 2^15 entries: Jacobi in one kernel; else the smaller dim < 32: Jacobi by rounds; else bidiagonalisation, Jacobi if it fails | `TORCH_VK_SVD_JACOBI=1`, `TORCH_VK_SVD_SMALL=0` | HD 530 and AMD iGPU (M182); 32 not stated (M28 measured the H100 NVL and L40S at n = 1024 and 4096) |
 | Triangular solves (`solve_triangular`, `lu_solve`, `solve`, `cholesky_solve`, ...) | one dispatch per 64 x 64 diagonal block (`trsv`); block inverses (`factor`) and products | n > 64 and at most 64 right-hand sides: `trsv`; else inverses and products | `TORCH_VK_TRSV_COLS=n` (`0`: inverses and products always) | L40S, HD 530 (M131) |
 | `lu_solve` (and `solve`, `inv`, ...) of at most 64 rows | interchanges and both substitutions in one dispatch (`factor` LU_SOLVE); the interchanges (`factor` LASWP), then block inverses and products per triangle | at most two workgroups of columns (256 / the rows' next power of two each; 8 right-hand sides for 64 rows): LU_SOLVE | `TORCH_VK_LU_SOLVE_SMALL=0` | HD 530 and AMD iGPU (M184) |
-| `lu_factor` (and `solve`, `inv`, `det`, ...) panels | a dispatch per column over many workgroups (`getrf` STEP); the whole panel on one workgroup per matrix (`getrf` PANEL) | panels of at most 128 rows, or 256 with 4 or more matrices: PANEL; else STEP, on at most the GPU's compute units (at least 16) workgroups per matrix for fewer than 4 matrices, or 8 shared by the batch where the count is unknown | `TORCH_VK_LU_PANEL_ROWS=n` (`0`: STEP always), `TORCH_VK_LU_GROUPS=n` | HD 530 (M133); HD 530 and AMD iGPU (M137) |
+| `lu_factor` (and `solve`, `inv`, `det`, ...) panels | the whole factorisation in one dispatch, several matrices to a workgroup (`getrf` SMALL); a dispatch per column over many workgroups (`getrf` STEP); the whole panel on one workgroup per matrix (`getrf` PANEL) | at most 16 rows and columns, or 64 with fewer than 4 matrices: SMALL; else panels of at most 128 rows, or 256 with 4 or more matrices: PANEL; else STEP, on at most the GPU's compute units (at least 16) workgroups per matrix for fewer than 4 matrices, or 8 shared by the batch where the count is unknown | `TORCH_VK_LU_SMALL=0`, `TORCH_VK_LU_PANEL_ROWS=n` (`0`: STEP always), `TORCH_VK_LU_GROUPS=n` | HD 530 (M133); HD 530 and AMD iGPU (M137, M185) |
 | `geqrf` (and `qr`, `lstsq`, ...) panels | a dispatch per column (`geqrf` START, then STEP); two (DOT, UPD) | STEP always, on at most as many workgroups per matrix as LU's STEP, each taking several chunks of 256 rows | `TORCH_VK_QR_STEP=0` (DOT and UPD), `TORCH_VK_QR_GROUPS=n` | HD 530 and AMD iGPU (M180, M181) |
 
 Cholesky and `eig` have one route each.
@@ -184,7 +190,7 @@ cover each route by shape.
 `TORCH_VK_GEMM_TILE`, `TORCH_VK_GEMM_GROUP`, `TORCH_VK_COMPUTE_UNITS`,
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
-`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
+`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_SMALL`, `TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
 `TORCH_VK_SVD_JACOBI`, `TORCH_VK_SVD_SMALL`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`, `TORCH_VK_LU_SOLVE_SMALL`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
 (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`). A forced route still

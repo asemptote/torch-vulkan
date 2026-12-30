@@ -386,6 +386,19 @@ int64_t lu_panel_rows() {
   return n;
 }
 
+// Matrices of at most 16 rows and columns, and of at most 64 when there
+// are fewer than 4, factor in one dispatch, several to a workgroup with
+// their rows in registers (getrf.slang's SMALL; M185): for 4 or more
+// larger ones PANEL was faster on the HD 530 (up to 2.2x at 64 x 64).
+// TORCH_VK_LU_SMALL=0 takes the panel route below.
+bool lu_small(int64_t batch, int64_t m, int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4);
+}
+
 struct Lu {
   at::Tensor lu;     // [B, m, n]
   at::Tensor piv;    // [B, min(m, n)] int32, 1-based
@@ -400,6 +413,32 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
   r.piv = at::empty({B, kmax}, a.options().dtype(at::kInt));
   r.info = at::zeros({B}, a.options().dtype(at::kInt));
   if (B == 0 || kmax == 0) {
+    return r;
+  }
+  std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
+  uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
+  if (lu_small(B, m, n)) {
+    GetrfParams g{};
+    g.a = gpu_address(r.lu);
+    g.piv = gpu_address(r.piv);
+    g.info = gpu_address(r.info);
+    g.rows = static_cast<uint32_t>(m);
+    g.cols = static_cast<uint32_t>(n);
+    g.ld = static_cast<uint32_t>(r.lu.stride(1));
+    g.sa = static_cast<uint32_t>(r.lu.stride(0));
+    g.spiv = static_cast<uint32_t>(kmax);
+    g.chunks = bz;  // (SMALL: the batch)
+    int64_t np = 1, nc = 1;
+    while (np < m) np <<= 1;
+    while (nc < n) nc <<= 1;
+    // C columns per thread (up to 8, more only where 256 threads need it:
+    // fewer threads per matrix and more matrices per workgroup were faster
+    // on both GPUs, M185), nc / C threads per row, np nc / C per matrix;
+    // C <= np keeps the workgroup's pivot rows (per x n) within 256
+    int64_t cols = std::max(np * nc / 256, std::min<int64_t>({8, nc, np}));
+    int64_t per = 256 / (np * (nc / cols));  // matrices per workgroup
+    dispatch(kernel, {op::GETRF_SMALL, unit, static_cast<uint32_t>(cols)}, g,
+             static_cast<uint32_t>((B + per - 1) / per), 1u);
     return r;
   }
   // the panels on many workgroups (shaders/getrf.slang), a column per dispatch
@@ -420,8 +459,6 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
   g.sa = static_cast<uint32_t>(r.lu.stride(0));
   g.spiv = static_cast<uint32_t>(kmax);
   g.groups = static_cast<uint32_t>(groups);
-  std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
-  uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
   for (int64_t k = 0; k < kmax; k += kBlock) {
     int64_t b = std::min(kBlock, kmax - k);
     g.k = static_cast<uint32_t>(k);
