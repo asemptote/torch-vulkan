@@ -938,10 +938,14 @@ at::Tensor conv_grouped_weight_grad_tiles(const at::Tensor& x_in, const at::Tens
     const char* e = std::getenv("TORCH_VK_GWG_PER");
     return e != nullptr ? int64_t(std::atoll(e)) : int64_t(0);
   }();
-  static const bool on = [] {
+  // (by default on AMD and Intel, where it was measured: M194;
+  // TORCH_VK_GWG=1 wherever it runs, =0 never)
+  static const int env = [] {
     const char* e = std::getenv("TORCH_VK_GWG");
-    return e == nullptr || std::strcmp(e, "0") != 0;
+    return e == nullptr ? -1 : std::strcmp(e, "0") == 0 ? 0 : 1;
   }();
+  VK_PER_DEVICE(bool, measured, vkt_vendor_id() == 0x1002 || vkt_vendor_id() == 0x8086);
+  bool on = env == 1 || (env == -1 && measured);
   at::ScalarType t = x_in.scalar_type();
   if (!on || x_in.dim() != 4 || !(t == at::kFloat || t == at::kHalf || t == at::kBFloat16) ||
       g_in.scalar_type() != t || dwconv_label(t) == nullptr || groups < 2) {

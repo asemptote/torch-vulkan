@@ -1,10 +1,10 @@
 // axis T: f32=float f16=float bf16=float
 // axis M: m4=int m8=int
 //
-// The weight's gradient of a 2-D grouped convolution with 9 to 32 input
-// and output channels a group (ResNeXt's 3 x 3 layers of 16 and 32), as a
-// product per group over the output positions with the im2col columns built
-// in shared memory (M194):
+// The weight's gradient of a 2-D grouped convolution with up to 32 input
+// and output channels a group, more than 8 of either (ResNeXt's 3 x 3
+// layers of 16 and 32), as a product per group over the output positions
+// with the im2col columns built in shared memory (M194):
 //
 //   gw[g Cog + m, c, t] = sum_{n, o} gy[n, g Cog + m, o] x[n, g Cg + c, i(o, t)]
 //
