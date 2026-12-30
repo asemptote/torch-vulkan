@@ -170,6 +170,40 @@ def test_eigh(dtype, shape):
     check_close(a @ v, v * w.unsqueeze(-2), dtype)
 
 
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(300, 3, 3), (7, 2, 2), (65535, 3, 3)])
+def test_eigh_small_batches(dtype, shape):
+    # 3 x 3: Jacobi with the sweeps in the kernel (EIG_SMALL, M183), up to
+    # the most matrices one dispatch takes; 2 x 2: a dispatch per half round
+    if shape[0] > 300 and dtype != torch.float32:
+        pytest.skip("one dtype is enough for the largest batch")
+    gen = make_complex if dtype.is_complex else make
+    a = hermitian(gen(shape, dtype, 3), False)
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    with on_gpu():
+        w, v = torch.linalg.eigh(a.to("vk"))
+    w, v = w.cpu(), v.cpu()
+    check_close(w, torch.linalg.eigvalsh(a), real, 100)
+    eye = torch.eye(shape[-1], dtype=dtype).expand_as(a)
+    check_close(v.mH @ v, eye, real, 100)
+    check_close(a @ v, v * w.unsqueeze(-2).to(dtype), real, 100)
+
+
+def test_eigh_small_route():
+    # (developer switch: Jacobi with a dispatch per half round, M183; the
+    # tests above in a fresh process)
+    import os
+    import subprocess
+    import sys
+
+    if os.environ.get("TORCH_VK_EIGH_SMALL"):
+        pytest.skip("TORCH_VK_EIGH_SMALL is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_eigh and not test_eigh_small_route"],
+                         env=dict(os.environ, TORCH_VK_EIGH_SMALL="0"), capture_output=True, text=True, timeout=1200)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 def hermitian(a, upper):
     t = a.triu(1) if upper else a.tril(-1)
     return t + t.mH + torch.diag_embed(a.diagonal(0, -2, -1).real.to(a.dtype))
