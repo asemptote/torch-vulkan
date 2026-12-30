@@ -72,7 +72,13 @@ stride exceeds 1 or a dilation of at least the stride leaves the phases as
 many taps as the kernel; then by zero insertion: the input with zeros
 inserted, convolved with the flipped weight. Either way the convolutions
 take the forward routes above. Phases were measured on the Mali-G57,
-HD 530, lavapipe and L40S (M46). The weight gradient is im2col columns
+HD 530, lavapipe and L40S (M46). Strided depthwise convolutions' input
+gradients are instead gathered in one `dwconv` launch: an invocation per
+input element (M96), or on AMD and Intel per block of stride-many elements
+(M191); so are grouped convolutions' with up to 16 input channels a group
+on AMD and 4 on Intel (M191). `TORCH_VK_DW_INPUT_GRAD` (`0` off, `elem`,
+`block`) and `TORCH_VK_GRP_INPUT_GRAD` (the grouped limit; 0 off) switch
+them. The weight gradient is im2col columns
 and `bmm`, or `dwconv`'s weight-gradient mode for a depthwise convolution
 (`TORCH_VK_DWCONV=0`: the columns); in float16 and bfloat16 where `convcm`
 runs, `convcmw`: the same implicit product with the sum over positions in
