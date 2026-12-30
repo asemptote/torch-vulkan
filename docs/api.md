@@ -320,7 +320,8 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_SVD_JACOBI=1` | kernel | `svd`: one-sided Jacobi instead of bidiagonalisation for every size. |
 | `TORCH_VK_LU_PANEL_ROWS=n` | kernel | LU panels of at most `n` rows (up to 256; default 128, 256 with 4 or more matrices) run on one workgroup per matrix (`getrf.slang`'s PANEL), taller ones with a dispatch per column (`0`: always the latter). |
 | `TORCH_VK_LU_GROUPS=n` | kernel | LU panels' column-per-dispatch STEPs on at most `n` workgroups per matrix, each taking as many 32-row chunks as that needs (default: the GPU's compute units, at least 16, for fewer than 4 matrices and no limit for more; 8 shared by the batch where the count is unknown). |
-| `TORCH_VK_QR_GROUPS=n` | kernel | QR panels' DOT and UPD on at most `n` workgroups per matrix, each taking as many 256-row chunks as that needs (default: as `TORCH_VK_LU_GROUPS`). |
+| `TORCH_VK_QR_GROUPS=n` | kernel | QR panels on at most `n` workgroups per matrix, each taking as many 256-row chunks as that needs (default: as `TORCH_VK_LU_GROUPS`). |
+| `TORCH_VK_QR_STEP=0` | kernel | QR panels with two dispatches per column (`geqrf.slang`'s DOT and UPD) instead of one (START, then a STEP per column). |
 | `TORCH_VK_SPMM=0` | kernel | Sparse @ dense products in float32 and float64 by gathered rows and sums, as other dtypes, instead of `spmm.slang`'s thread per output element. |
 | `TORCH_VK_LU_SOLVE_SMALL=0` | kernel | `lu_solve` (and `solve`, `inv`, ...) of matrices of at most 64 rows with few right-hand sides (two workgroups' worth: 8 for 64 rows) by the interchanges, then each triangle's block inverse and product, instead of in one dispatch (`factor.slang`'s LU_SOLVE). |
 | `TORCH_VK_TRSV_COLS=n` | kernel | Triangular solves of matrices larger than 64 x 64 with at most `n` right-hand sides use one dispatch per diagonal block (`trsv.slang`), others block inverses and products (default 64; `0`: always the latter). |

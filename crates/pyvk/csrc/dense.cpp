@@ -577,9 +577,20 @@ at::Tensor block_t_gemm(const at::Tensor& v_in, const at::Tensor& tau_panel) {
 
 struct GeqrfParams {
   uint64_t a, tau, part, refl;
-  uint32_t rows, ld, sa, k, b, j, groups, ntau, chunks, pad;
+  uint32_t rows, ld, sa, k, b, j, groups, ntau, chunks, pgroups;
+  uint64_t pnorm, prow;
 };
-static_assert(sizeof(GeqrfParams) == 72, "must match shaders/geqrf.slang");
+static_assert(sizeof(GeqrfParams) == 88, "must match shaders/geqrf.slang");
+
+// The QR panel with a dispatch per column (START, then STEP; M181) rather
+// than two (DOT and UPD). TORCH_VK_QR_STEP=0 takes the latter.
+bool qr_one_dispatch() {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_QR_STEP");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on;
+}
 constexpr int64_t kGeqrfRows = 256;  // RW in shaders/geqrf.slang
 
 // The QR panel's DOT and UPD on at most this many workgroups per matrix,
@@ -605,13 +616,17 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
     return tau;
   }
   int64_t groups = std::min((m + kGeqrfRows - 1) / kGeqrfRows, qr_groups(B));
-  at::Tensor part = at::empty({B, groups, kBlock}, a3.options());
+  at::Tensor part = at::empty({B, 2, groups, kBlock}, a3.options());
+  at::Tensor pnorm = at::empty({B, 2, groups, 2}, a3.options().dtype(c10::toRealValueType(a3.scalar_type())));
+  at::Tensor prow = at::empty({B, 2, kBlock}, a3.options());
   at::Tensor refl = at::empty({B, 4}, a3.options());
   GeqrfParams g{};
   g.a = gpu_address(a3);
   g.tau = gpu_address(tau);
   g.part = gpu_address(part);
   g.refl = gpu_address(refl);
+  g.pnorm = gpu_address(pnorm);
+  g.prow = gpu_address(prow);
   g.rows = static_cast<uint32_t>(m);
   g.ld = static_cast<uint32_t>(a3.stride(1));
   g.sa = static_cast<uint32_t>(a3.stride(0));
@@ -623,13 +638,29 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
     int64_t b = std::min(kBlock, kmax - k);
     g.k = static_cast<uint32_t>(k);
     g.b = static_cast<uint32_t>(b);
-    for (int64_t j = k; j < k + b; ++j) {
-      g.j = static_cast<uint32_t>(j);
+    // rows from j in chunks of kGeqrfRows, `chunks` per workgroup
+    auto grid = [&](int64_t j) {
       int64_t chunks = ((m - j + kGeqrfRows - 1) / kGeqrfRows + groups - 1) / groups;
       g.chunks = static_cast<uint32_t>(chunks);
-      uint32_t gx = static_cast<uint32_t>((m - j + kGeqrfRows * chunks - 1) / (kGeqrfRows * chunks));
-      dispatch(kernel, {op::GEQRF_DOT}, g, gx, bz);
-      dispatch(kernel, {op::GEQRF_UPD}, g, gx, bz);
+      return static_cast<uint32_t>((m - j + kGeqrfRows * chunks - 1) / (kGeqrfRows * chunks));
+    };
+    if (qr_one_dispatch()) {
+      g.j = static_cast<uint32_t>(k);
+      uint32_t gx = grid(k);
+      dispatch(kernel, {op::GEQRF_START}, g, gx, bz);
+      for (int64_t j = k; j < k + b; ++j) {
+        g.j = static_cast<uint32_t>(j);
+        g.pgroups = gx;
+        gx = grid(j);
+        dispatch(kernel, {op::GEQRF_STEP}, g, gx, bz);
+      }
+    } else {
+      for (int64_t j = k; j < k + b; ++j) {
+        g.j = static_cast<uint32_t>(j);
+        uint32_t gx = grid(j);
+        dispatch(kernel, {op::GEQRF_DOT}, g, gx, bz);
+        dispatch(kernel, {op::GEQRF_UPD}, g, gx, bz);
+      }
     }
     if (k + b < n) {
       // A2 <- H^H A2 = A2 - V T^H (V^H A2)
