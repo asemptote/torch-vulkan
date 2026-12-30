@@ -151,6 +151,24 @@ def test_qr_family(dtype, shape):
     check(om[1], torch.ormqr(wqr, wtau, wc, transpose=True), **tol(dtype, 10))
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+@pytest.mark.parametrize("shape", [(64, 64), (600, 70)])
+def test_qr_subnormal_columns(dtype, shape):
+    # Below the diagonal only subnormals (flushed to zero by some GPUs): each
+    # workgroup's part of a column's norm has a subnormal largest entry, which
+    # once made a reflector NaN (M181). R is the upper triangle, Q the identity.
+    torch.manual_seed(0)
+    a = torch.randn(shape, dtype=dtype)
+    a = a.triu() + 1e-41 * torch.randn(shape, dtype=dtype).tril(-1)
+    with on_gpu():
+        q, r = torch.linalg.qr(a.to("vk"))
+    q, r = q.cpu(), r.cpu()
+    assert torch.isfinite(torch.view_as_real(q) if q.is_complex() else q).all()
+    assert torch.isfinite(torch.view_as_real(r) if r.is_complex() else r).all()
+    torch.testing.assert_close(r.abs(), a.triu()[: r.shape[0]].abs(), rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(q.abs(), torch.eye(*q.shape, dtype=torch.float32), rtol=1e-5, atol=1e-5)
+
+
 @pytest.mark.parametrize("dtype", FLOATS)
 @pytest.mark.parametrize("shape", [(5, 5), (2, 9, 9), (64, 64), (1, 1)])
 def test_eigh(dtype, shape):
@@ -380,19 +398,23 @@ def test_forced_routes(switch, sel):
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
-def test_qr_panel_routes():
-    # (developer switch: the QR panel's DOT and UPD on one workgroup per
-    # matrix, taking every chunk of 256 rows (M180); the QR tests above in a
-    # fresh process)
+@pytest.mark.parametrize("switches", [{"TORCH_VK_QR_GROUPS": "1"},
+                                      {"TORCH_VK_QR_STEP": "0"},
+                                      {"TORCH_VK_QR_STEP": "0", "TORCH_VK_QR_GROUPS": "1"}],
+                         ids=["one_group", "two_dispatches", "two_dispatches_one_group"])
+def test_qr_panel_routes(switches):
+    # (developer switches: the QR panel on one workgroup per matrix, taking
+    # every chunk of 256 rows (M180), and with two dispatches per column, DOT
+    # and UPD, rather than one (M181); the QR tests above in a fresh process)
     import os
     import subprocess
     import sys
 
-    if "TORCH_VK_QR_GROUPS" in os.environ:
-        pytest.skip("the switch is set: the tests above take that route already")
+    if any(k in os.environ for k in ("TORCH_VK_QR_GROUPS", "TORCH_VK_QR_STEP")):
+        pytest.skip("a QR switch is set: the tests above take that route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_qr_family or test_lstsq"],
-                         env=dict(os.environ, TORCH_VK_QR_GROUPS="1"), capture_output=True, text=True, timeout=900)
+                          "test_qr_family or test_qr_subnormal or test_lstsq"],
+                         env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
