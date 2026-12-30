@@ -178,6 +178,8 @@ impl KernelCache {
             (CAP_STORAGE_8BIT, caps.storage_buffer_8bit, "storageBuffer8BitAccess"),
             (CAP_SUBGROUP_BALLOT, caps.subgroup_ops.contains(vk::SubgroupFeatureFlags::BALLOT), "subgroup ballots"),
             (CAP_SUBGROUP_SHUFFLE, caps.subgroup_ops.contains(vk::SubgroupFeatureFlags::SHUFFLE), "subgroup shuffles"),
+            (CAP_SUBGROUP_VOTE, caps.subgroup_ops.contains(vk::SubgroupFeatureFlags::VOTE), "subgroup votes"),
+            (CAP_SUBGROUP_ARITHMETIC, caps.subgroup_ops.contains(vk::SubgroupFeatureFlags::ARITHMETIC), "subgroup arithmetic"),
             (CAP_COOPERATIVE_MATRIX, caps.cooperative_matrix_f16 || caps.cooperative_matrix_bf16, "cooperative matrices (VK_KHR_cooperative_matrix)"),
             (CAP_BFLOAT16_TYPE, caps.cooperative_matrix_bf16, "bfloat16 (VK_KHR_shader_bfloat16)"),
             (CAP_BFLOAT16_COOPERATIVE_MATRIX, caps.cooperative_matrix_bf16, "bfloat16 cooperative matrices"),
@@ -299,13 +301,15 @@ const CAP_STORAGE_16BIT: u32 = 4433;
 const CAP_STORAGE_8BIT: u32 = 4448;
 const CAP_SUBGROUP_BALLOT: u32 = 64;  // GroupNonUniformBallot (broadcasts)
 const CAP_SUBGROUP_SHUFFLE: u32 = 65; // GroupNonUniformShuffle
+const CAP_SUBGROUP_VOTE: u32 = 62; // GroupNonUniformVote
+const CAP_SUBGROUP_ARITHMETIC: u32 = 63; // GroupNonUniformArithmetic
 const CAP_COOPERATIVE_MATRIX: u32 = 6022; // CooperativeMatrixKHR
 const CAP_BFLOAT16_TYPE: u32 = 5116; // BFloat16TypeKHR
 const CAP_BFLOAT16_COOPERATIVE_MATRIX: u32 = 5118; // BFloat16CooperativeMatrixKHR
 
 /// Kernels (by name prefix, first match) written for a fixed subgroup size,
 /// with the size each prefers.
-const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32)];
+const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32), ("getrf_tall", 16), ("getrf_small", 16)];
 
 /// Kernels (by name prefix) written for exactly this many lanes, which also
 /// run on devices without size control whose only subgroup size it is.
@@ -322,6 +326,11 @@ fn exact_subgroup(name: &str) -> Option<u32> {
 /// The subgroup size kernel `name` runs with: 0 for kernels not written for
 /// subgroups, and for those where the device cannot run them.
 pub fn kernel_subgroup_size(caps: &crate::context::Capabilities, name: &str) -> u32 {
+    // (getrf_small: votes and arithmetic too)
+    let ops = vk::SubgroupFeatureFlags::VOTE | vk::SubgroupFeatureFlags::ARITHMETIC;
+    if name.starts_with("getrf_small") && !caps.subgroup_ops.contains(ops) {
+        return 0;
+    }
     if let Some(s) = exact_subgroup(name) {
         return caps.subgroup_size_exact(s);
     }
@@ -698,12 +707,12 @@ mod tests {
     fn skipped_variants() {
         let has = |name: &str| SPIRV.iter().any(|(n, _)| *n == name);
         for name in ["optim_f64_bf16", "fft_reg_c128_e16", "cast_f32_f32", "cast_bf16_bf16", "conv4s_f16h_d1_r8n1",
-                     "conv4s_f32_d2_r8n2", "conv4s_bf16_d5_r8n2"] {
+                     "conv4s_f32_d2_r8n2", "conv4s_bf16_d5_r8n2", "conv4s_f32_d1_r4n1", "conv4s_f16h_d1_r4n1"] {
             assert!(!has(name), "{name} compiled");
         }
         for name in ["optim_f32_bf16", "optim_f64_t", "fft_reg_c64_e16", "fft_reg_c128_e8", "cast_f32_f64", "cast_b8_u8",
                      "cast_bf16_f16", "conv4s_f16h_d1_r8n2", "conv4s_f16h_d5_r4n2", "conv4s_f32_d1_r8n1",
-                     "conv4s_bf16_d3_r4n2"] {
+                     "conv4s_bf16_d3_r4n2", "conv4s_bf16_d2_r4n1", "conv4s_f16_d5_r4n1"] {
             assert!(has(name), "{name} missing");
         }
     }
