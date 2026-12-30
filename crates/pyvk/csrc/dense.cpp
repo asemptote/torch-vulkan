@@ -1161,8 +1161,9 @@ bool bidiag_svd(const at::Tensor& a3, bool full, at::Tensor& sigma, at::Tensor& 
 }
 
 // One-sided Jacobi with the sweeps in the kernel (factor.slang's SVD_SMALL)
-// for m x n matrices (m >= n) of at most 64 columns and 2^15 entries, which
-// it takes from 32 columns up too, instead of bidiagonalisation (M182);
+// for m x n matrices (m >= n) of 3 to 64 columns and at most 2^15 entries,
+// which it takes from 32 columns up too, instead of bidiagonalisation (M182;
+// with 2 columns, a single pair, large batches were faster by rounds);
 // TORCH_VK_SVD_SMALL=0 takes a dispatch per round and a host read per sweep,
 // and bidiagonalisation from 32 columns, for every size.
 bool svd_small(int64_t m, int64_t n) {
@@ -1170,7 +1171,7 @@ bool svd_small(int64_t m, int64_t n) {
     const char* e = std::getenv("TORCH_VK_SVD_SMALL");
     return e == nullptr || std::string(e) != "0";
   }();
-  return on && n <= 64 && m * n <= (int64_t(1) << 15);
+  return on && n >= 3 && n <= 64 && m * n <= (int64_t(1) << 15);
 }
 
 // One-sided Jacobi SVD of a3 [B, m, n], m >= n (overwritten):

@@ -33,7 +33,7 @@ On both GPUs SVD_SMALL also beat bidiagonalisation from 32 to 64 columns
 while the matrix was small. On the HD 530 a single 1024 x 64 matrix took
 41 ms by Jacobi against 36 by bidiagonalisation (float64: 80 against 51),
 while 1024 x 32 and 256 x 64 were faster by Jacobi. Jacobi in one kernel
-now takes matrices of at most 64 columns and 2^15 entries;
+now takes matrices of 3 to 64 columns and at most 2^15 entries;
 bidiagonalisation the larger ones from 32 columns; SVD_ROUND the larger
 ones below 32. One-sided Jacobi is also the more accurate of the two for
 small singular values.
@@ -43,6 +43,15 @@ columns as before. `test_svd_small_batches` covers batches in several
 dispatches. `test_forced_routes[svd_rounds]` reruns the SVD tests with
 the switch, and `test_svd_bidiagonal` adds 600 x 60 and 70 x 600, which
 still go to bidiagonalisation.
+
+## Two columns
+
+With 2 columns a matrix has one pair, and SVD_SMALL's workgroup per matrix
+did not pay: 60000 matrices of 2 x 2 took 145 ms against 118 by rounds on
+the HD 530 (float64: 278 against 240), and 14.7 against 12.9 on the AMD
+iGPU (float64: 48.8 against 42.1). They stay with SVD_ROUND. (3 x 3 came
+out about even on both GPUs: 1085 against 1161 ms and 123 against 130 in
+float32, 1415 against 1321 and 211 against 199 in float64.)
 
 ## Measurements
 
