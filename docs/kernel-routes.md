@@ -139,6 +139,8 @@ Cholesky and `eig` have one route each. More matrices than one launch takes
 (and `cholesky_solve`'s), and the LU family's (`lu_factor`, `lu`, `lu_unpack`,
 `solve`, `inv`, `det`, `slogdet`, `lu_solve`; pieces as equal as can be, so
 each matrix takes the route, and gets the results, of a batch of one launch).
+The LU family's pieces are also of at most 2^28 units of work (M201), so
+that no dispatch takes long enough to trip a GPU watchdog on a slow GPU.
 
 ## Attention
 
