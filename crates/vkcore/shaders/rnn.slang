@@ -85,9 +85,9 @@ void lstm_forward(uint i, uint row, uint j)
             v = v + LOAD(p.bias1[q * h + j]) + LOAD(p.bias2[q * h + j]);
         gate[q] = v;
     }
-    T ig = m_sigmoid(gate[0]), fg = m_sigmoid(gate[1]), cg = m_tanh(gate[2]), og = m_sigmoid(gate[3]);
+    T ig = m_sigmoid(gate[0]), fg = m_sigmoid(gate[1]), cg = m_tanh_cr(gate[2]), og = m_sigmoid(gate[3]);
     T cy = fg * LOAD(p.c[i]) + ig * cg;
-    T hy = og * m_tanh(cy);
+    T hy = og * m_tanh_cr(cy);
     p.out0[i] = STORE(hy);
     p.out1[i] = STORE(cy);
     p.ws[g0] = STORE(ig);
@@ -101,7 +101,7 @@ void lstm_backward(uint i, uint row, uint j)
     uint h = p.h, g0 = row * 4u * h + j;
     T ig = LOAD(p.ws[g0]), fg = LOAD(p.ws[g0 + h]), cg = LOAD(p.ws[g0 + 2u * h]), og = LOAD(p.ws[g0 + 3u * h]);
     T cx = LOAD(p.c[i]);
-    T tcy = m_tanh(LOAD(p.d[i]));
+    T tcy = m_tanh_cr(LOAD(p.d[i]));
     T gcy = HAS_B != 0 ? LOAD(p.b[i]) : T(0);
     T go = T(0);
     if (HAS_A != 0)
@@ -135,7 +135,7 @@ void gru_forward(uint i, uint row, uint j)
     }
     T r = m_sigmoid(in_[0] + hid[0]);
     T z = m_sigmoid(in_[1] + hid[1]);
-    T ng = m_tanh(in_[2] + r * hid[2]);
+    T ng = m_tanh_cr(in_[2] + r * hid[2]);
     T hx = LOAD(p.c[i]);
     p.out0[i] = STORE(ng + z * (hx - ng));
     uint w0 = row * 5u * h + j;

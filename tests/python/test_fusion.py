@@ -16,6 +16,13 @@ from torch_vulkan import _fusion
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
+@pytest.fixture(autouse=True)
+def fusing(monkeypatch):
+    """Fusion on every device, Intel's too (where backend "vk" would run the
+    ops eagerly by default: docs/log/M198)."""
+    monkeypatch.setenv("TORCH_VK_FUSION", "1")
+
+
 @pytest.fixture
 def made(monkeypatch):
     """The kernels each compiled graph got, in order."""
@@ -52,6 +59,18 @@ def reductions(monkeypatch):
 
 def new_gelu(x):  # (GPT-2's, as Hugging Face writes it: seven element-wise ops)
     return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
+
+
+@pytest.mark.parametrize("vendor, env, fused", [(0x1002, "", True), (0x10DE, "", True), (0x8086, "", False),
+                                                (0x8086, "1", True), (0x1002, "0", False)])
+def test_eager_where_fusion_does_not_pay(made, monkeypatch, vendor, env, fused):
+    monkeypatch.setenv("TORCH_VK_FUSION", env)
+    monkeypatch.setattr(_fusion._native, "vendor_id", lambda: vendor)
+    x = torch.randn(4, 96, device="vk")
+    assert _fusion.fusion_pays([x]) == fused
+    y = torch.compile(new_gelu, backend="vk")(x)
+    assert made == ([1] if fused else [])  # (eagerly: fuse() never runs)
+    torch.testing.assert_close(y, new_gelu(x))
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])

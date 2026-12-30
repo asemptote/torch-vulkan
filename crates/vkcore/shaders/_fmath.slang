@@ -46,6 +46,12 @@ float m_log2_cr(float x) { return log2_cr32(x); }
 float m_log10_cr(float x) { return log10_cr32(x); }
 float m_expm1_cr(float x) { return expm1_cr32(x); }
 float m_log1p_cr(float x) { return log1p_cr32(x); }
+// sinh, cosh and tanh: correctly rounded too, for the ops and inside mish,
+// gelu's tanh form and the RNN cells, which are the CPU's formulas over vk's
+// own ops (M69, M147); m_tanh (Cephes, ~1 ulp) stays for the backward kernels
+float m_sinh_cr(float x) { return sinh_cr32(x); }
+float m_cosh_cr(float x) { return cosh_cr32(x); }
+float m_tanh_cr(float x) { return tanh_cr32(x); }
 float m_log2(float x) { return log2(x); }
 float m_log10(float x) { return m_log(x) * M_INV_LN10; }
 float m_log1p(float x) { return log1p32(x); }
@@ -445,6 +451,9 @@ double m_log2_cr(double x) { return log2_cr64(x); }
 double m_log10_cr(double x) { return log10_cr64(x); }
 double m_expm1_cr(double x) { return expm1_cr64(x); }
 double m_log1p_cr(double x) { return log1p_cr64(x); }
+double m_sinh_cr(double x) { return sinh64(x); }  // (float64: not yet correctly rounded)
+double m_cosh_cr(double x) { return cosh64(x); }
+double m_tanh_cr(double x) { return tanh64(x); }
 double m_log2(double x) { return log2_64(x); }
 double m_log10(double x) { return log10_64(x); }
 double m_log1p(double x) { return log1p64(x); }

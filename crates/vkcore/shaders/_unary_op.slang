@@ -44,7 +44,7 @@ T unary_op(int op, T x)
     case UNARY_LOG: return m_log_cr(x);
     case UNARY_SIN: return m_sin(x);
     case UNARY_COS: return m_cos(x);
-    case UNARY_TANH: return m_tanh(x);
+    case UNARY_TANH: return m_tanh_cr(x);
     case UNARY_SIGMOID: return m_sigmoid(x);
     case UNARY_EXP2: return m_exp2_cr(x);
     case UNARY_LOG2: return m_log2_cr(x);
@@ -52,8 +52,8 @@ T unary_op(int op, T x)
     case UNARY_ASIN: return m_asin(x);
     case UNARY_ACOS: return m_acos(x);
     case UNARY_ATAN: return m_atan(x);
-    case UNARY_SINH: return m_sinh(x);
-    case UNARY_COSH: return m_cosh(x);
+    case UNARY_SINH: return m_sinh_cr(x);
+    case UNARY_COSH: return m_cosh_cr(x);
     case UNARY_ASINH: return m_asinh(x);
     case UNARY_ACOSH: return m_acosh(x);
     case UNARY_ATANH: return m_atanh(x);
@@ -70,11 +70,11 @@ T unary_op(int op, T x)
     // log1p(e^x), which overflows to x * tanh(inf) = x as the CPU's does;
     // with the exp, log1p and expm1 ops' correctly rounded functions)
     case UNARY_SILU: return m_div(x, T(1) + m_exp_cr(-x));
-    case UNARY_MISH: return x * m_tanh(m_log1p_cr(m_exp_cr(x)));
+    case UNARY_MISH: return x * m_tanh_cr(m_log1p_cr(m_exp_cr(x)));
     case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf(x * LIT(0.7071067811865476)));
     case UNARY_GELU_TANH: {
         T inner = LIT(0.7978845608028654) * (x + LIT(0.044715) * (x * x * x));  // (the CPU's order)
-        return T(0.5) * x * (T(1) + m_tanh(inner));
+        return T(0.5) * x * (T(1) + m_tanh_cr(inner));
     }
     case UNARY_LOG_SIGMOID: return -m_softplus(-x);
     case UNARY_SOFTPLUS: {  // beta = alpha, threshold = beta

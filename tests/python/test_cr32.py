@@ -1,4 +1,5 @@
-"""Correctly rounded float32 exp, log, exp2, log2, log10, expm1 and log1p
+"""Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
+cosh and tanh
 (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
 edges of the ranges, against the correctly rounded result (float64 rounded
 once, mpmath where float64 alone could round the wrong way).
@@ -30,6 +31,11 @@ def sample(fn, n=1 << 20, seed=0):
         lo, sub, hi = {"exp": (-104, -87, 89), "exp2": (-150, -126, 128), "expm1": (-18, -10, 89)}[fn]
         x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(lo, hi, n // 4), unif(lo, sub, n // 8),
                             unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.04, 0.04, n // 8)])
+    elif fn in ("sinh", "cosh", "tanh"):
+        # the overflow ends (sinh, cosh) or 1 (tanh), the switch to e^x/2 at
+        # 17.5, and around 0 (the 2^-12 shortcut, expm1's series below 2^-5)
+        x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(-90, 90, n // 4), unif(-20, 20, n // 8),
+                            unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.07, 0.07, n // 8)])
     elif fn == "log1p":
         x = np.concatenate([x[np.isfinite(x) & (x > -1)], unif(-1, -0.98, n // 8), unif(-0.04, 0.04, n // 4),
                             unif(-2.0**-10, 2.0**-10, n // 8)])
@@ -40,6 +46,10 @@ def sample(fn, n=1 << 20, seed=0):
     return x[keep]
 
 
+HYP_EDGES = [b | sign for b in (0x39800000, 0x397fffff, 0x39800001, 0x3d000000, 0x3c800000, 0x418c0000, 0x418bffff,
+                                  0x418c0001, 0x42b30000, 0x42b2d4fb, 0x42b2d4fc, 0x42b2d4fd, 0x41102cb3, 0x41102cb2,
+                                  0x41102cb4, 0x4111999a, 0x7f7fffff, 0x00000001, 0x3f800000)
+             for sign in (0, 0x80000000)]
 LOG_EDGES = [0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x3f7fffff, 0x3f800001, 0x3f7c0000, 0x3f820000,
              0x3f7bffff, 0x3f820001, 0x402df854, 0x3fc00000, 0x3fbfffff, 0x41200000, 0x42c80000, 0x4e6e6b28,
              0x00400000, 0x40000000, 0x3f000000]
@@ -55,6 +65,12 @@ EDGES = {
     # -1 and above, 2^-25 and +-2^-6, around them, large values
     "log1p": [0xbf800000, 0xbf7fffff, 0xbf000000, 0x33000000, 0xb3000000, 0x33000001, 0xb3000001, 0x3c800000,
               0xbc800000, 0x3c7fffff, 0xbc7fffff, 0x3c800001, 0x7f7fffff, 0x4b800000, 0x00000001, 0x80000001],
+    # 2^-12 and below, 2^-5 (twice that for tanh), 17.5 and 89.5 (the
+    # branches), the overflow threshold 89.41599 (sinh, cosh) and around it,
+    # where tanh reaches 1 (9.0109) and its cut-off 9.1, the extremes
+    "sinh": HYP_EDGES,
+    "cosh": HYP_EDGES,
+    "tanh": HYP_EDGES,
     "log": LOG_EDGES,
     "log2": LOG_EDGES,
     "log10": LOG_EDGES,

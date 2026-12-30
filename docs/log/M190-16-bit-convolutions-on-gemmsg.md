@@ -83,6 +83,12 @@ gemmsg kernels are shared with the 16-bit matrix products (M128, M171). A
 per-kernel trace of both modes on that GPU would say which kernel it is.
 If it is fixed, the default could include Intel.
 
+M193 looked: `conv4s_bf16` spilled accumulators in its inner loop, and a
+smaller tile for 16-bit storage fixed most of that; `gemmsg_bf16` is still
+8–12% slower than `gemmsg_f32` there, cause not found. With M193 the
+16-bit route is within 5% of the widened one on Intel, either way, so the
+default stays AMD-only.
+
 ## Tests
 
 `test_conv16_bits_of_the_float32_route` takes 13 convolutions in bfloat16
