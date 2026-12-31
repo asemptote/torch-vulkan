@@ -450,6 +450,59 @@ def test_conv_depthwise2d_weight_grad():
     assert "[torch_vulkan] dw2dw_" in out.stderr
 
 
+def dw2d_backward16():
+    """For 16-bit cases of DW2D_CASES and DW2DX_CASES, all three gradients on
+    vk against the float32 route's on the widened tensors, rounded once:
+    equal (for test_conv_depthwise2d_backward_16bit). Each 16-bit backward
+    between "=== backward" and "=== end" lines on stderr, for the trace."""
+    cases = [(n, c, h, w_, k, s, (pad, pad), dt) for n, c, h, w_, k, s, pad, _, dt in DW2D_CASES]
+    cases += [(n, c, h, w_, k, 2, pad, dt) for n, c, h, w_, k, pad, dt in DW2DX_CASES]
+    for n, c, h, w_, k, s, pad, dt in cases:
+        for dtype in (torch.float16, torch.bfloat16):
+            x = make((n, c, h, w_), torch.float32).to(dtype).to("vk")
+            w = make((c, 1, k, k), torch.float32, 1).to(dtype).to("vk")
+            ho, wo = (h + 2 * pad[0] - k) // s + 1, (w_ + 2 * pad[1] - k) // s + 1
+            g = make((n, c, ho, wo), torch.float32, 2).to(dtype).to("vk")
+            args = ([c], [s, s], list(pad), [1, 1], False, [0, 0], c, [True, True, True])
+            want = torch.ops.aten.convolution_backward(g.float(), x.float(), w.float(), *args)
+            tv.synchronize()
+            print("backward", flush=True)
+            sys.stderr.write("=== backward\n")
+            sys.stderr.flush()
+            got = torch.ops.aten.convolution_backward(g, x, w, *args)
+            tv.synchronize()
+            sys.stderr.write("=== end\n")
+            sys.stderr.flush()
+            for a, b in zip(got, want, strict=True):
+                assert a.dtype == dtype
+                same = torch.equal(a.cpu().view(torch.int16), b.to(dtype).cpu().view(torch.int16))
+                assert same, (n, c, h, w_, k, s, pad, dtype)
+
+
+def test_conv_depthwise2d_backward_16bit():
+    # convolution_backward of 2-D depthwise convolutions in float16 and
+    # bfloat16 that the dw2d kernels take runs them in 16-bit storage (M238),
+    # not the float32 kernels on widened tensors: with the same bits as
+    # those and a rounding cast, on the kernels' 16-bit variants; in a
+    # subprocess with TORCH_VK_DW2D=1 and MODE 4 the strided input gradient's
+    # route
+    script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
+              "import test_nn as t\n"
+              "t.dw2d_backward16()\n"
+              "print('ok')\n")
+    out = subprocess.run([sys.executable, "-c", script],
+                         env=dict(os.environ, TORCH_VK_DW2D="1", TORCH_VK_TRACE="1", TORCH_VK_DW_INPUT_GRAD="block"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-3000:]
+    assert last_line(out.stdout) == "ok"
+    runs = [r.split("=== end")[0] for r in out.stderr.split("=== backward")[1:]]
+    assert len(runs) == out.stdout.count("backward") > 0
+    for r in runs:
+        # (the dw2d kernels' 16-bit variants, none of their float32 ones)
+        kernels = [line.split()[1] for line in r.splitlines() if line.startswith("[torch_vulkan] dw2d")]
+        assert len(kernels) >= 2 and not any("_f32_" in k for k in kernels), r
+
+
 def test_subprocesses_reference_on_one_thread():
     # On Termux the scripts that tests run in a subprocess compute their CPU
     # references with one thread too (conftest.py): OpenBLAS there is not
