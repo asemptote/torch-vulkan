@@ -3012,24 +3012,86 @@ void eig_multishift_qr(const std::string& kernel, const at::Tensor& h, const at:
       at::Tensor sub = at::abs(h.diagonal(-1).narrow(0, hi - m, m));
       mu = (d + sub.to(h.scalar_type()) * 0.75).contiguous();
     } else {
-      // (the trailing block's eigenvalues: QR on a copy, 4 m sweeps a dispatch)
-      at::Tensor sm = h.narrow(0, hi - m + 1, m).narrow(1, hi - m + 1, m).clone(at::MemoryFormat::Contiguous);
-      at::Tensor sz = at::zeros({m, m}, h.options());
+      // Aggressive early deflation (zlaqr3's, the trailing run only): the
+      // bottom nw x nw window to Schur form T = V^H H_w V by QR on a copy;
+      // the spike h[kw, kw - 1] V[0, :]^H; its trailing entries below
+      // ulp |t_ii| deflate. The rest of the window back to Hessenberg form
+      // (HESSENBERG on the spike and T's undeflated block), and V applied
+      // to the rest of H and Z (APPLY). T's undeflated eigenvalues are the
+      // shifts (M225).
+      int64_t nw = std::min<int64_t>(N - 1, 3 * m / 2), kw = hi - nw + 1;
+      at::Tensor t = h.narrow(0, kw, nw).narrow(1, kw, nw).clone(at::MemoryFormat::Contiguous);
+      at::Tensor v = at::eye(nw, h.options());
       at::Tensor ss = at::zeros({4}, state.options());
-      ss.fill_(static_cast<int>(m - 1));
-      ss.narrow(0, 1, 3).zero_();
+      ss.narrow(0, 0, 1).fill_(static_cast<int>(nw - 1));
       EigParams q{};
-      q.a = gpu_address(sm);
-      q.z = gpu_address(sz);
+      q.a = gpu_address(t);
+      q.z = gpu_address(v);
       q.state = gpu_address(ss);
-      q.n = static_cast<uint32_t>(m);
-      q.budget = static_cast<uint32_t>(4 * m);
-      for (int r = 0; r < 8; ++r) {
+      q.n = static_cast<uint32_t>(nw);
+      q.budget = static_cast<uint32_t>(4 * nw);
+      bool ok = false;
+      for (int r = 0; r < 8 && !ok; ++r) {
         dispatch(kernel, {op::EIG_QR}, q, 1);
-        if (ss[0].item<int>() < 0) break;
+        ok = ss[0].item<int>() < 0;
       }
-      mu = sm.diagonal().clone();
-      // (largest first, as zlaqr0 sorts them)
+      int64_t nd = 0;
+      if (ok) {
+        bool f32 = h.scalar_type() == at::kComplexFloat;
+        double ulp = f32 ? 5.9604644775390625e-8 : 1.1102230246251565e-16;
+        double smlnum = (f32 ? 1.17549435e-38 : 2.2250738585072014e-308) * (static_cast<double>(nw) / ulp);
+        at::Tensor spike = h.narrow(0, kw, 1).narrow(1, kw - 1, 1).reshape({}) * at::conj_physical(v.select(0, 0));
+        auto abs1 = [](const at::Tensor& x) { return at::view_as_real(x).abs().sum(-1); };
+        at::Tensor small = at::le(abs1(spike), at::clamp_min(abs1(t.diagonal()) * ulp, smlnum));
+        nd = small.flip(0).to(at::kInt).cumprod(0).sum().item<int64_t>();
+        if (nd > 0) {
+          int64_t k = nw - nd;
+          if (k >= 2) {
+            // ([0 0; s T] reduced to Hessenberg form: its first column maps s
+            // to a multiple of e_1, the rest is gehd2's on T's leading k x k)
+            at::Tensor b = at::zeros({k + 1, k + 1}, h.options());
+            b.narrow(0, 1, k).select(1, 0).copy_(spike.narrow(0, 0, k));
+            b.narrow(0, 1, k).narrow(1, 1, k).copy_(t.narrow(0, 0, k).narrow(1, 0, k));
+            at::Tensor zb = at::empty({k + 1, k + 1}, h.options()), vb = at::empty({k + 1}, h.options());
+            EigParams r{};
+            r.a = gpu_address(b);
+            r.z = gpu_address(zb);
+            r.aux = gpu_address(vb);
+            r.n = static_cast<uint32_t>(k + 1);
+            dispatch(kernel, {op::EIG_HESSENBERG}, r, 1);
+            at::Tensor qk = zb.narrow(0, 1, k).narrow(1, 1, k);
+            t.narrow(0, 0, k).narrow(1, 0, k).copy_(b.narrow(0, 1, k).narrow(1, 1, k));
+            spike.narrow(0, 0, k).copy_(b.narrow(0, 1, k).select(1, 0));
+            at::Tensor tr = t.narrow(0, 0, k).narrow(1, k, nd);
+            tr.copy_(at::mm(at::conj_physical(qk).t(), tr));
+            at::Tensor vl = v.narrow(1, 0, k);
+            vl.copy_(at::mm(vl, qk));
+          }
+          spike.narrow(0, k, nd).zero_();
+          h.narrow(0, kw, nw).narrow(1, kw, nw).copy_(t);
+          h.narrow(0, kw, nw).select(1, kw - 1).copy_(spike);
+          // (V applied to H's rows of the window right of it, its columns
+          // above it, and Z's columns)
+          u.narrow(0, 0, nw * nw).copy_(v.reshape({nw * nw}));
+          int64_t ts = f32 ? 16 : 8;
+          int64_t right = (n - kw - nw + ts - 1) / ts, above = (kw + ts - 1) / ts, zr = (n + ts - 1) / ts;
+          p.l = static_cast<uint32_t>(kw);
+          p.w0 = 0;
+          p.wc = static_cast<uint32_t>(nw);
+          p.k = static_cast<uint32_t>(right);
+          p.budget = static_cast<uint32_t>(above);
+          dispatch(kernel, {op::EIG_APPLY}, p, static_cast<uint32_t>(right + above + zr));
+          hi -= nd;
+          N = hi - l + 1;
+          // (deflate again before a sweep where this window deflated over
+          // 14%: zlaqr0's nibble)
+          if (100 * nd > 14 * nw || N < 48) continue;
+          m = std::min(m, eig_shift_count(N));
+        }
+      }
+      // (the bottom m of T's undeflated eigenvalues, largest first, as
+      // zlaqr0 sorts them)
+      mu = t.diagonal().narrow(0, nw - nd - m, m).clone();
       at::Tensor order = std::get<1>(at::sort(at::abs(mu), 0, true));
       mu = mu.index_select(0, order).contiguous();
     }
