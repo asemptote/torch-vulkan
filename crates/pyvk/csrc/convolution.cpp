@@ -1011,6 +1011,67 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   return y.view(shape);
 }
 
+// shaders/dw2dw.slang's Params.
+struct Dw2dwParams {
+  uint64_t x, gy, part;
+  uint32_t C, H, W, Ho, Wo;
+  int32_t ph, pw;
+  uint32_t blocks, per, total, kc, db, dow, pad_;
+};
+static_assert(sizeof(Dw2dwParams) == 80, "must match shaders/dw2dw.slang");
+
+// The weight's gradient of a depthwise convolution that dw2d_forward takes
+// (x [N, C, H, W], g [N, C, Ho, Wo], weight [C, 1, K, K]) by
+// shaders/dw2dw.slang: a workgroup per (piece of the strips, channel) sums
+// every tap in one pass over x and g, in float32; the pieces are summed
+// here and rounded once (M235). Enough pieces for about 1024 workgroups.
+// Where dw2d_wanted(). Undefined where it does not apply.
+at::Tensor dw2d_weight_grad(const at::Tensor& x_in, const at::Tensor& g_in, at::IntArrayRef wsize,
+                            at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                            at::IntArrayRef dilation, int64_t groups) {
+  at::ScalarType t = x_in.scalar_type();
+  if (x_in.dim() != 4 || (t != at::kFloat && t != at::kHalf && t != at::kBFloat16) || g_in.scalar_type() != t ||
+      dwconv_label(t) == nullptr || !dw2d_wanted()) {
+    return {};
+  }
+  int64_t N = x_in.size(0), C = x_in.size(1), K = wsize[2], Ho = g_in.size(2), Wo = g_in.size(3);
+  if (wsize[0] != C || wsize[1] != 1 || groups != C || wsize[3] != K || (K != 3 && K != 5 && K != 7) ||
+      dilation[0] != 1 || dilation[1] != 1 || stride[0] != stride[1] || (stride[0] != 1 && stride[0] != 2) ||
+      g_in.size(1) != C || Ho < 1 || Wo < 1 || C > 65535) {
+    return {};
+  }
+  int64_t blocks = ceil_div(Ho, kDw2dStrip), per = blocks * Wo, total = N * per;
+  if (total >= (int64_t(1) << 31) || x_in.numel() >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31)) {
+    return {};
+  }
+  int64_t pieces = std::clamp<int64_t>(ceil_div(int64_t{1024}, C), 1, std::min<int64_t>(ceil_div(total, int64_t{64}), 65535));
+  int64_t kc = ceil_div(total, pieces);
+  pieces = ceil_div(total, kc);
+  at::Tensor x = x_in.contiguous(), g = g_in.contiguous();
+  at::Tensor parts = at::empty({pieces, C, 1, K, K}, x.options().dtype(at::kFloat));
+  Dw2dwParams p{};
+  p.x = gpu_address(x);
+  p.gy = gpu_address(g);
+  p.part = gpu_address_out(parts);
+  p.C = static_cast<uint32_t>(C);
+  p.H = static_cast<uint32_t>(x.size(2));
+  p.W = static_cast<uint32_t>(x.size(3));
+  p.Ho = static_cast<uint32_t>(Ho);
+  p.Wo = static_cast<uint32_t>(Wo);
+  p.ph = static_cast<int32_t>(pad[0].first);
+  p.pw = static_cast<int32_t>(pad[1].first);
+  p.blocks = static_cast<uint32_t>(blocks);
+  p.per = static_cast<uint32_t>(per);
+  p.total = static_cast<uint32_t>(total);
+  p.kc = static_cast<uint32_t>(kc);
+  p.db = static_cast<uint32_t>(64 / Wo);
+  p.dow = static_cast<uint32_t>(64 % Wo);
+  dispatch(std::string("dw2dw_") + dwconv_label(t) + "_k" + std::to_string(K) + "s" + std::to_string(stride[0]), {},
+           p, static_cast<uint32_t>(pieces), static_cast<uint32_t>(C));
+  at::Tensor gw = pieces > 1 ? parts.sum(0) : parts.select(0, 0);
+  return gw.to(t);
+}
+
 // Input channels per group (and output channels per group) up to which a
 // grouped 2-D convolution's weight gradient is summed directly
 // (conv_grouped_weight_grad), not by im2col columns and a batched product
@@ -1879,6 +1940,9 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     return gw;
   }
   if (at::Tensor gw = conv_grouped_weight_grad_tiles(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
+    return gw;
+  }
+  if (at::Tensor gw = dw2d_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
   if (at::Tensor gw = conv_grouped_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {

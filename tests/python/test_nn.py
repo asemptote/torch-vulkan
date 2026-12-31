@@ -426,6 +426,44 @@ def test_conv_depthwise2d_bit_identical():
             assert a == b, (i, a, b)
 
 
+def dw2d_weight_grads():
+    """Checks the weight's gradient of each of DW2D_CASES on vk against
+    float64 (for test_conv_depthwise2d_weight_grad): within one rounding to
+    the dtype plus n eps32 sum |g x| per tap, n the longest chain of float32
+    additions dw2dw.slang makes (a lane's strips' taps, then 64 lanes, then
+    the pieces), less than N Ho Wo / 16 + 64 + 1024."""
+    for n, c, h, w_, k, s, pad, _, dt in DW2D_CASES:
+        dtype = getattr(torch, dt)
+        x = make((n, c, h, w_), torch.float32).to(dtype)
+        w = make((c, 1, k, k), torch.float32, 1).to(dtype)
+        y = F.conv2d(x.double(), w.double(), None, s, pad, 1, c)
+        g = make(y.shape, torch.float32, 2).to(dtype)
+        args = (None, [s, s], [pad, pad], [1, 1], False, [0, 0], c, [False, True, False])
+        want = torch.ops.aten.convolution_backward(g.double(), x.double(), w.double(), *args)[1]
+        mag = torch.ops.aten.convolution_backward(g.double().abs(), x.double().abs(), w.double(), *args)[1]
+        got = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), *args)[1].cpu().double()
+        chain = y.shape[0] * y.shape[2] * y.shape[3] / 16 + 64 + 1024
+        bound = chain * 2.0 ** -24 * mag + torch.finfo(dtype).eps / 2 * want.abs()
+        err = (got - want).abs()
+        assert bool((err <= bound * 1.01 + 1e-30).all()), (n, c, h, w_, k, s, pad, dt, float((err - bound).max()))
+
+
+def test_conv_depthwise2d_weight_grad():
+    # the weight's gradient of 2-D depthwise convolutions by
+    # shaders/dw2dw.slang (M235; on Intel GPUs by default), every tap summed
+    # in one pass over x and g, in float32, against float64; in a
+    # subprocess with TORCH_VK_DW2D=1 (and checked to have run there)
+    script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
+              "import test_nn as t\n"
+              "t.dw2d_weight_grads()\n"
+              "print('ok')\n")
+    out = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, TORCH_VK_DW2D="1", TORCH_VK_TRACE="1"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-3000:]
+    assert last_line(out.stdout) == "ok"
+    assert "[torch_vulkan] dw2dw_" in out.stderr
+
+
 def test_subprocesses_reference_on_one_thread():
     # On Termux the scripts that tests run in a subprocess compute their CPU
     # references with one thread too (conftest.py): OpenBLAS there is not
