@@ -921,7 +921,7 @@ mod tests {
                     let (nops, nconst) = ((get(6) >> 4) & 63, (get(6) >> 13) & 63);
                     let p_end = (nconst + 2).min(nops);
                     let s_end = (p_end + 3).min(nops);
-                    values.extend([(10, p_end | s_end << 6 | 3 << 12 | 1 << 16 | 2 << 20), (11, 3 | 3 << 8), (12, 0b1100)]);
+                    values.extend([(10, p_end | s_end << 6 | 3 << 12 | 1 << 16 | 2 << 20), (11, 3 | 3 << 8), (12, 0b1100 | 1 << 16)]);
                 }
                 let values = &values;
                 // (with the float16 conversions the GPU does, as most

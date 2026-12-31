@@ -220,7 +220,9 @@ std::vector<at::Tensor> fused_reduce(at::TensorList inputs, at::IntArrayRef prog
 // of the prologue (ops nconst .. p_end) reduced over rows of `len`
 // innermost elements (kind 0 sum, 1 mean, 2 maximum) into register
 // red_dst; ops p_end .. s_end once per row, then the registers in
-// round_mask rounded to the dtype; the epilogue (ops s_end ..) per element.
+// round_mask rounded to the dtype; the epilogue (ops s_end ..) per element,
+// after reading back the prologue's outputs in round_mask >> 16 (bit k:
+// output k, into its register).
 // in_p, in_s and in_e: the inputs each phase reads (bit k: input k; the
 // scalar phase reads element `row` of each of its inputs, one per row).
 // Output k is made where `where[k]` says: 0 the epilogue, 1 the prologue
@@ -241,7 +243,7 @@ std::vector<at::Tensor> fused_row(at::TensorList inputs, at::IntArrayRef program
                   s_end <= program[1],
               "fused_row: phases ", p_end, ", ", s_end, " do not fit the program");
   TORCH_CHECK(in_p >= 0 && in_p < 256 && in_s >= 0 && in_s < 256 && in_e >= 0 && in_e < 256 && round >= 0 &&
-                  round < (1 << kRegs),
+                  round < (1 << (kRegs + kMaxOutputs)),
               "fused_row: input or register masks out of range");
   TORCH_CHECK(static_cast<int64_t>(where.size()) == nout, "fused_row: ", nout, " outputs, ", where.size(),
               " places");
@@ -250,6 +252,9 @@ std::vector<at::Tensor> fused_row(at::TensorList inputs, at::IntArrayRef program
     TORCH_CHECK(where[k] >= 0 && where[k] <= 2, "fused_row: output ", k, " made in phase ", where[k]);
     places |= static_cast<uint32_t>(where[k]) << (2 * k);
   }
+  for (int64_t k = 0; k < kMaxOutputs; ++k)
+    TORCH_CHECK(!((round >> (kRegs + k)) & 1) || (k < nout && where[k] == 1), "fused_row: output ", k,
+                " read back is not one the prologue makes");
   return run_fused(
       "fused_row", "fused_row_", inputs, program, sizes, nout, dtype, row_sizes, false, red_reg, 3,
       [&](const std::string& kernel, const std::vector<uint32_t>& base, FusedParams& p) {

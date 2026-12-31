@@ -39,6 +39,8 @@
 //   constant_id 11  inputs the prologue reads (8 bits) | the epilogue's
 //                   << 8 | each output's phase (2 bits) << 16
 //   constant_id 12  registers rounded to the dtype after the scalar phase
+//                   (16 bits) | the prologue's outputs the epilogue reads
+//                   back, into their registers (4 bits) << 16
 [vk::constant_id(10)] const uint S_ROW = 0u;
 [vk::constant_id(11)] const uint S_ROWIO = 0u;
 [vk::constant_id(12)] const uint S_ROUND = 0u;
@@ -108,6 +110,25 @@ void row_outputs(uint i, inout float r[REGS], uint phase)
     ROW_OUT(0) ROW_OUT(1) ROW_OUT(2) ROW_OUT(3)
 }
 
+#define ROW_RELOAD(k) \
+    if (OUT##k && ((S_ROUND >> (16 + k)) & 1u) != 0) \
+        r[OUTREG##k] = load_output(k, i);
+
+// Output k's element i: what this thread stored there in the prologue (the
+// same thread, the same index: program order makes it visible), rounded
+// as the separate kernels' store and load round it.
+[ForceInline]
+float load_output(uint k, uint i)
+{
+    switch (k)
+    {
+    case 0: return LOAD(p.out0[i]);
+    case 1: return LOAD(p.out1[i]);
+    case 2: return LOAD(p.out2[i]);
+    default: return LOAD(p.out3[i]);
+    }
+}
+
 #define ROUND_REG(k) \
     if (((S_ROUND >> k) & 1u) != 0) \
         r[k] = LOAD(STORE(r[k]));
@@ -158,6 +179,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
         {
             uint i = row * p.len + j;
             row_inputs(i, r, IN_E);
+            ROW_RELOAD(0) ROW_RELOAD(1) ROW_RELOAD(2) ROW_RELOAD(3)
             row_ops(r, S_END, NOPS);
             row_outputs(i, r, 0);
         }

@@ -647,14 +647,16 @@ def _is_value(x):
     return not isinstance(x, (bool, int, float))
 
 
-def _row_program(phases, inputs, red_node, reduced, outputs, carried):
+def _row_program(phases, inputs, red_node, reduced, outputs, carried, reload=()):
     """The op words (shaders/fused_row.slang) of `phases`, (prologue,
     scalar, epilogue) lists of (key, kind, code, operands, params), reading
     `inputs`: (words, output registers, constants, register reduced,
     register of the reduced value, registers the epilogue reads from the
     scalar phase), or None if they need more registers or ops than the
     kernel has. `carried`: the scalar phase's values (and the reduced
-    value) the epilogue reads, whose registers it may not take."""
+    value) the epilogue reads, whose registers it may not take; `reload`:
+    the prologue's outputs the epilogue reads back, into the registers the
+    prologue stored them from."""
     codes = _opcodes()
     reg = {x: k for k, x in enumerate(inputs)}
     consts, words = {}, []
@@ -673,9 +675,13 @@ def _row_program(phases, inputs, red_node, reduced, outputs, carried):
     keep = set(outputs) | {reduced} | set(carried)
     out_regs = {}
 
-    def phase(ops, first=None):
-        free = [r for r in range(REGS - 1, base - 1, -1) if r not in taken]
-        inside = {op[0] for op in ops} | ({first} if first is not None else set())
+    reserved = set()  # (the registers read back into, from the scalar phase on)
+
+    def phase(ops, first=None, fixed=()):
+        free = [r for r in range(REGS - 1, base - 1, -1) if r not in taken and r not in reserved]
+        for x in fixed:
+            reg[x] = out_regs[x]
+        inside = {op[0] for op in ops} | ({first} if first is not None else set()) | set(fixed)
         last = {}
         for i, op in enumerate(ops):
             for x in op[3]:
@@ -705,11 +711,12 @@ def _row_program(phases, inputs, red_node, reduced, outputs, carried):
     try:
         phase(p_ops)
         red_reg = reg[reduced]
+        reserved.update(out_regs[x] for x in reload)
         phase(s_ops, first=red_node)
         held = [reg[x] for x in carried]
         taken.update(held)
         red_dst = reg[red_node]
-        phase(e_ops)
+        phase(e_ops, fixed=reload)
     except _TooBig:
         return None
     if len(words) > MAX_OPS:
@@ -752,9 +759,13 @@ def _replace_row(gm, a, s, e, renamed):
     # recomputes the prologue values it reads, rounded as their store was
     p_out = [op.node for op in a.ops if read_outside(op.node)]
     p_ops = [plain(op) for op in _closure(a.ops, [reduced] + p_out, resolve)]
-    rounded = {x: _Rounded(x) for x in from_a}
-    e_ops = [plain(op) for op in _closure(a.ops, from_a, resolve)]
-    e_ops += [(rounded[x], ROUND, None, [x], ()) for x in from_a]
+    # (an output of the prologue's the epilogue reads back from memory, where
+    # the same thread stored it: rounded, and no work again)
+    reload = [x for x in from_a if x in p_out]
+    recompute = [x for x in from_a if x not in p_out]
+    rounded = {x: _Rounded(x) for x in recompute}
+    e_ops = [plain(op) for op in _closure(a.ops, recompute, resolve)]
+    e_ops += [(rounded[x], ROUND, None, [x], ()) for x in recompute]
     e_ops += [plain(op, [rounded.get(resolve(x), x) for x in op.operands]) for op in e.ops]
     s_list = [plain(op) for op in s_ops]
     s_out = [x for x in [red_node] + [op.node for op in s_ops] if read_outside(x)]
@@ -786,7 +797,7 @@ def _replace_row(gm, a, s, e, renamed):
         # (one element per row, broadcast along it, or one in all)
         if not (modes[k][0] == 1 or (modes[k][0] == 2 and modes[k][1] == length and modes[k][2] == rows)):
             return False
-    program = _row_program((p_ops, s_list, e_ops), inputs, red_node, reduced, outputs, carried)
+    program = _row_program((p_ops, s_list, e_ops), inputs, red_node, reduced, outputs, carried, reload)
     if program is None:
         return False
     op_words, out_regs, nconst, red_reg, red_dst, held = program
@@ -798,7 +809,7 @@ def _replace_row(gm, a, s, e, renamed):
     p_end = nconst + len(p_ops)
     s_end = p_end + len(s_list)
     mask = [sum(1 << k for k in used[ph]) for ph in (0, 1, 2)]
-    round_mask = sum(1 << r for r in set(held))
+    round_mask = sum(1 << r for r in set(held)) + sum(1 << (REGS + outputs.index(x)) for x in reload)
     row = [red_reg, kind, red_dst, p_end, s_end, mask[0], mask[1], mask[2], round_mask, length]
     # (after the epilogue's last op: every input is made before it, and
     # every reader of an output after it)
