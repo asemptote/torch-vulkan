@@ -60,7 +60,26 @@ acosh and atanh are unchanged (about 1 ulp); `m_asinh`, `m_acosh` and
 
 ## Checks
 
-TBD
+On the Intel HD 530 (Linux, Mesa; f87ae5a, built 31 Dec 14:38, the forced
+build 14:45) and the AMD Radeon (Windows; the same code, built 14:08 and
+14:14):
+
+- every input in each function's domain (`tools/dev/cr32_check.py`, at
+  most 2^22 inputs a dispatch): 0 wrong on both GPUs. mpmath decided the
+  inputs where the float64 reference was too close to a rounding boundary
+  to call: 3,250 for asinh, 1,480 for acosh and 254 for atanh;
+- every input again with the slow path forced (the rounding test set to 1,
+  at most 2^20 inputs a dispatch): 0 wrong on both;
+- `test_cr32.py`'s new tests (a sample of 2^20, the edges of each branch,
+  the special values, float16 and bfloat16) pass, also with the slow path
+  forced, and the whole file passes;
+- PyTorch's `test_unary_ufuncs.py -k "asinh or acosh or atanh"`: 820
+  passed, 24 skipped (HD 530).
+
+Fast-path failures over every input (a build whose slow path returns a
+sentinel, HD 530): asinh 18,034 of 4,278,190,080 (4.2 in a million), acosh
+8,235 of 1,073,741,824 (7.7), atanh 1,492 of 2,130,706,434 (0.7). The slow
+path is rare enough that its cost does not show.
 
 ## Speed
 

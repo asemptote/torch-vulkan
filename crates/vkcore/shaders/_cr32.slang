@@ -659,16 +659,19 @@ float tanh_cr32(float x)
 
 // ---------------------------------------------------------------- asinh, acosh, atanh
 
-// sqrt(w) for a double-float w > 0, about 2^-47 relative: the GPU's root (a
-// few ulps off at most), then two Newton steps on exact residuals (w.x - p.x
-// is exact: p = s^2 is within a factor of 2 of w.x)
+// sqrt(w) for a double-float w > 0, about 2^-47 relative: w.x times the
+// GPU's 1/sqrt (Vulkan allows 2 ulps), then two Newton steps on exact
+// residuals (w.x - p.x is exact: p = s^2 is within a factor of 2 of w.x),
+// multiplying by that 1/sqrt halved rather than dividing by 2s
 float2 ff_sqrt(float2 w)
 {
-    float s = sqrt(w.x);
+    float r = rsqrt(w.x);
+    float h = 0.5f * r;
+    float s = w.x * r;
     float2 p = two_prod32(s, s);
-    s += (((w.x - p.x) - p.y) + w.y) / (s + s);
+    s += (((w.x - p.x) - p.y) + w.y) * h;
     p = two_prod32(s, s);
-    return cr32_fast_two_sum(s, (((w.x - p.x) - p.y) + w.y) / (s + s));
+    return cr32_fast_two_sum(s, (((w.x - p.x) - p.y) + w.y) * h);
 }
 
 // sqrt(w) for a triple-float w > 0, about 2^-66: one more step, on the
@@ -681,19 +684,26 @@ float3 tf_sqrt(float3 w)
     return tf_add(st, float3(r.x / (s.x + s.x), 0.0f, 0.0f));
 }
 
+// ln(s + r) for a float s > 1 and a double-float r, |r| <= ulp(s): ln s +
+// ln(1 + d), d = r / s (|d| <= 2^-23) as a double-float from one reciprocal
+// and a correction on the exact residual, ln(1 + d) = d - d^2/2 (d^3/3 is
+// under 2^-70, against a result of at least 2^-13): about 2^-46 relative
+float2 cr32_ln_pair(float s, float2 r)
+{
+    float rs = 1.0f / s;
+    float q = r.x * rs;
+    float2 pq = two_prod32(q, s);
+    float q2 = (((r.x - pq.x) - pq.y) + r.y) * rs;  // (r.x - pq.x exact: pq.x is within a few ulps of r.x)
+    return ff_add(cr32_ln(s, false).xy, cr32_fast_two_sum(q, q2 - 0.5f * q * q));
+}
+
 // ln(1 + z) for a double-float z >= 2^-13 (|z.y| <= ulp(z.x) / 2): 1 + z =
-// s + r, s = 1 + z.x rounded, r its rounding error plus z.y (exact), so
-// ln(1 + z) = ln s + ln(1 + d), d = r / s (|d| <= 2^-23) as a double-float,
-// ln(1 + d) = d - d^2/2 (d^3/3 is under 2^-70, against a result of at least
-// 2^-13): about 2^-46 relative. As log1p_cr32 with z exact.
+// s + r, s = 1 + z.x rounded, r its rounding error plus z.y (exact). As
+// log1p_cr32 with z exact.
 float2 cr32_ln1p_ff(float2 z)
 {
     float2 s = two_sum32(1.0f, z.x);
-    float2 r = two_sum32(s.y, z.y);
-    float q = r.x / s.x;
-    float2 pq = two_prod32(q, s.x);
-    float q2 = (((r.x - pq.x) - pq.y) + r.y) / s.x;  // (r.x - pq.x exact: pq.x is within a few ulps of r.x)
-    return ff_add(cr32_ln(s.x, false).xy, cr32_fast_two_sum(q, q2 - 0.5f * q * q));
+    return cr32_ln_pair(s.x, two_sum32(s.y, z.y));
 }
 
 // the same for a triple-float z, about 2^-65: d - d^2/2 + d^3/3 (d^4/4 is
@@ -755,20 +765,26 @@ float ahyp_cr32(float x, int kind)
     else
     {
         float2 one = float2(1.0f, 0.0f);
-        float2 z;
+        float2 s;
         if (kind == 0)
         {
             float2 a2 = two_prod32(a, a);
-            z = ff_add(float2(a, 0.0f), ff_div(a2, ff_add(one, ff_sqrt(ff_add(one, a2)))));
+            float2 w = ff_sqrt(ff_add(one, a2));
+            if (a >= 0.5f)  // ln(a + sqrt(1 + a^2)) directly: no division (w's error is 2^-47 of a result >= 0.48)
+            {
+                w = ff_add(float2(a, 0.0f), w);
+                s = cr32_ln_pair(w.x, float2(w.y, 0.0f));
+            }
+            else
+                s = cr32_ln1p_ff(ff_add(float2(a, 0.0f), ff_div(a2, ff_add(one, w))));
         }
         else if (kind == 1)
         {
             float2 t = float2(x - 1.0f, 0.0f);
-            z = ff_add(t, ff_sqrt(ff_mul(t, ff_add(t, float2(2.0f, 0.0f)))));
+            s = cr32_ln1p_ff(ff_add(t, ff_sqrt(ff_mul(t, ff_add(t, float2(2.0f, 0.0f))))));
         }
         else
-            z = ff_div(float2(a + a, 0.0f), two_sum32(1.0f, -a));
-        float2 s = cr32_ln1p_ff(z);
+            s = cr32_ln1p_ff(ff_div(float2(a + a, 0.0f), two_sum32(1.0f, -a)));
         if (kind == 2) s *= 0.5f;
         r = cr32_round_any(s, 4.547473509e-13f, ok);  // 2^-41
         if (!ok)
