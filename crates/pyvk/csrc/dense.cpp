@@ -716,6 +716,30 @@ void lu_factor_into(const Lu& r, bool pivot) {
   }
 }
 
+// Matrices per launch of the batched LU routes, by an estimate of the
+// largest single dispatch's work: SMALL, getrf_small and PANEL take a matrix
+// (or a panel of at most 64 columns) in one dispatch, m min(n, 64)
+// min(m, n, 64) multiply-adds per matrix; the solve (LU_SOLVE, or a block
+// inverse and its products) n min(n, 64) (min(n, 64) + min(k, 64)). At most
+// lu_launch_work() such units (of 4-byte elements: twice for float64 and
+// complex64, four times for complex128) a launch: on the HD 530 PANEL took
+// 0.6 to 1 ns a unit (40 x 40), so a dispatch stays under 0.3 s there,
+// well under Windows' 2 s TDR (M201). At least 8 matrices, so
+// in_pieces leaves 4 or more in each piece, the routes of the whole batch.
+// TORCH_VK_LU_WORK=n sets the units (0: no limit but the launch's).
+int64_t lu_launch_work() {
+  static const int64_t n = [] {
+    const char* env = std::getenv("TORCH_VK_LU_WORK");
+    return env != nullptr && *env != '\0' ? std::atoll(env) : int64_t(1) << 28;
+  }();
+  return n;
+}
+int64_t work_matrices(int64_t work, at::ScalarType t) {
+  int64_t w = std::max<int64_t>(static_cast<int64_t>(c10::elementSize(t)) / 4, 1), budget = lu_launch_work();
+  if (budget <= 0) return std::numeric_limits<int64_t>::max();
+  return std::max<int64_t>(budget / std::max<int64_t>(work * w, 1), 8);
+}
+
 // [i, i + len) pieces of a batch of B, of at most `step` matrices, as equal
 // as can be (their sizes differ by at most one, so none is below half of
 // `step`: the routes chosen by batch size are those of the whole).
@@ -742,7 +766,9 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
   if (B == 0 || kmax == 0) {
     return r;
   }
-  in_pieces(B, chunk_matrices(m * n), [&](int64_t i, int64_t len) {
+  int64_t c = std::min<int64_t>(kmax, kBlock);
+  int64_t step = std::min(chunk_matrices(m * n), work_matrices(m * std::min<int64_t>(n, kBlock) * c, a.scalar_type()));
+  in_pieces(B, step, [&](int64_t i, int64_t len) {
     lu_factor_into(Lu{r.lu.narrow(0, i, len), r.piv.narrow(0, i, len), r.info.narrow(0, i, len)}, pivot);
   });
   return r;
@@ -828,7 +854,10 @@ at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tens
   if (B == 0) {
     return x;
   }
-  in_pieces(B, std::min(chunk_matrices(n * n), chunk_matrices(n * k)), [&](int64_t i, int64_t len) {
+  int64_t c = std::min<int64_t>(n, kBlock);
+  int64_t step = std::min({chunk_matrices(n * n), chunk_matrices(n * k),
+                           work_matrices(n * c * (c + std::min<int64_t>(k, kBlock)), x.scalar_type())});
+  in_pieces(B, step, [&](int64_t i, int64_t len) {
     lu_solve_into(lu3.narrow(0, i, len), piv.narrow(0, i, len), x.narrow(0, i, len), adjoint);
   });
   return x;

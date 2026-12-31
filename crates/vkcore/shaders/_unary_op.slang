@@ -75,7 +75,7 @@ T unary_op(int op, T x)
     case UNARY_LOG10: return m_log10_cr(x);
     case UNARY_LOG1P: return m_log1p_cr(x);
     case UNARY_EXPM1: return m_expm1_cr(x);
-    case UNARY_ERF: return m_erf(x);
+    case UNARY_ERF: return m_erf_cr(x);
     case UNARY_ERFC: return m_erfc(x);
     case UNARY_ERFINV: return m_erfinv(x);
     case UNARY_LGAMMA: return m_lgamma(x);
@@ -85,7 +85,7 @@ T unary_op(int op, T x)
     // with the exp, log1p and expm1 ops' correctly rounded functions; mish
     // and gelu's tanh form are above)
     case UNARY_SILU: return m_div(x, T(1) + m_exp_cr(-x));
-    case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf(x * LIT(0.7071067811865476)));
+    case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf_cr(x * LIT(0.7071067811865476)));
     case UNARY_LOG_SIGMOID: return -m_softplus(-x);
     case UNARY_SOFTPLUS: {  // beta = alpha, threshold = beta
         T b = T(alpha()), bx = b * x;

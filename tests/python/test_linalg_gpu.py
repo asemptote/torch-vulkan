@@ -652,3 +652,23 @@ def test_lu_family_more_matrices_than_a_launch(dtype):
         y = torch.cat([p[k].cpu() for p in parts])
         assert x.cpu().numpy().tobytes() == y.numpy().tobytes(), k
     check(whole[11], torch.linalg.inv(a.cpu()), rtol=1e-2, atol=1e-3)  # (some of the 70000 ill-conditioned)
+
+
+def test_lu_family_split_by_work():
+    # 4096 of 64 x 64 in float32 are 2^30 units of work (M201): four launches
+    # of 1024, each matrix's results those of a smaller batch
+    B, n = 4096, 64
+    g = torch.Generator().manual_seed(1)
+    a = (torch.randn(B, n, n, generator=g) + 2 * torch.eye(n)).to("vk")
+    b = torch.randn(B, n, 2, generator=g).to("vk")
+
+    def ops(a, b):
+        lu, piv = torch.linalg.lu_factor(a)
+        return [lu, piv, torch.linalg.solve(a, b), torch.linalg.inv(a), torch.linalg.det(a)]
+
+    with on_gpu():
+        whole = ops(a, b)
+        parts = [ops(a[i:i + 512], b[i:i + 512]) for i in range(0, B, 512)]
+    for k, x in enumerate(whole):
+        y = torch.cat([p[k].cpu() for p in parts])
+        assert x.cpu().numpy().tobytes() == y.numpy().tobytes(), k

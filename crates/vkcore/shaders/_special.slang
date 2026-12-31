@@ -83,7 +83,7 @@ FT cheb_i1e_B(FT x)
 #endif
 }
 
-FT zeta(FT x, FT q)  {
+[noinline] FT zeta(FT x, FT q)  {
   
   const FT MACHEP = FT(LIT(1.11022302462515654042E-16));
   const FT zero = FT(LIT(0.0));
@@ -158,7 +158,7 @@ FT zeta(FT x, FT q)  {
   return FT(s);
 }
 
-FT trigamma(FT x)  {
+[noinline] FT trigamma(FT x)  {
   FT sign = +1;
   FT result = 0;
   if (x < LIT(0.5)) {
@@ -176,7 +176,7 @@ FT trigamma(FT x)  {
   return sign * result;
 }
 
-FT calc_ndtri(FT y0) {
+[noinline] FT calc_ndtri(FT y0) {
 
   
   const FT s2pi = LIT(2.50662827463100050242E0);
@@ -488,7 +488,7 @@ static FT lanczos_sum_expg_scaled(FT x) {
   RATEVL(x, lanczos_sum_expg_scaled_num, 12, lanczos_sum_expg_scaled_denom, 12);
 }
 
-static FT _igam_helper_fac(FT a, FT x) {
+[noinline] static FT _igam_helper_fac(FT a, FT x) {
   
   
   
@@ -521,7 +521,7 @@ static FT _igam_helper_fac(FT a, FT x) {
   return res;
 }
 
-static FT _igam_helper_series(FT a, FT x) {
+[noinline] static FT _igam_helper_series(FT a, FT x) {
   
   const FT MACHEP = IS_F64 ?
     LIT(1.11022302462515654042E-16) : LIT(5.9604644775390625E-8);
@@ -551,7 +551,7 @@ static FT _igam_helper_series(FT a, FT x) {
   return (ans * ax / a);
 }
 
-static FT _igamc_helper_series(FT a, FT x) {
+[noinline] static FT _igamc_helper_series(FT a, FT x) {
   
   
 
@@ -577,7 +577,7 @@ static FT _igamc_helper_series(FT a, FT x) {
   return term - m_exp(a * logx - m_lgamma(a)) * sum;
 }
 
-static FT _igam_helper_asymptotic_series(FT a, FT x, bool igam) {
+[noinline] static FT _igam_helper_asymptotic_series(FT a, FT x, bool igam) {
   
   static const FT d[25][25] =
     {{-LIT(3.3333333333333333e-1), LIT(8.3333333333333333e-2), -LIT(1.4814814814814815e-2),
@@ -866,7 +866,7 @@ static FT _igam_helper_asymptotic_series(FT a, FT x, bool igam) {
   return res;
 }
 
-static FT _igamc_helper_continued_fraction(FT a, FT x) {
+[noinline] static FT _igamc_helper_continued_fraction(FT a, FT x) {
   
   int i;
   FT ans, ax, c, yc, r, t, y, z;
@@ -926,7 +926,7 @@ static FT _igamc_helper_continued_fraction(FT a, FT x) {
   return ans * ax;
 }
 
-static FT _calc_igammac_general(FT a, FT x) {
+[noinline] static FT _calc_igammac_general(FT a, FT x) {
   
   FT absxma_a;
 
@@ -973,7 +973,7 @@ static FT _calc_igammac_general(FT a, FT x) {
   }
 }
 
-FT calc_igammac(FT a, FT x) {
+[noinline] FT calc_igammac(FT a, FT x) {
   // (ATen's special cases, selected after the general part: #151)
   FT r = _calc_igammac_general(a, x);
   r = isinf(x) ? LIT(0.0) : r;
@@ -983,7 +983,7 @@ FT calc_igammac(FT a, FT x) {
   return (x < 0) || (a < 0) ? m_nan() : r;
 }
 
-static FT _calc_igamma_general(FT a, FT x) {
+[noinline] static FT _calc_igamma_general(FT a, FT x) {
   
   FT absxma_a;
   const FT SMALL = LIT(20.0);
@@ -1012,7 +1012,7 @@ static FT _calc_igamma_general(FT a, FT x) {
   return _igam_helper_series(a, x);
 }
 
-FT calc_igamma(FT a, FT x) {
+[noinline] FT calc_igamma(FT a, FT x) {
   // (ATen's special cases, selected after the general part: #151)
   FT r = _calc_igamma_general(a, x);
   r = isinf(x) ? LIT(1.0) : r;

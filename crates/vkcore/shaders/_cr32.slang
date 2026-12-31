@@ -656,3 +656,75 @@ float tanh_cr32(float x)
     }
     return x < 0.0f ? -r : r;
 }
+
+// ---------------------------------------------------------------- erf
+
+// erf a for 0 <= a <= 3.9192 by its Taylor series at c = i/8, the nearest
+// (|t| = |a - c| <= 1/16, t exact): the terms fall by about 2^-7 a degree
+// (M149). Fast path: f_10..f_6 in float, f_5..f_0 in double-float (about
+// 2^-47); slow path: f_15..f_11 in float, f_10..f_6 double-float, f_5..f_0
+// triple-float (about 2^-70). CR32_ERF holds each i's coefficients (33
+// floats: triples for k <= 5, pairs for 6..10, floats for 11..15).
+float erf_cr32(float x)
+{
+    if (isnan(x)) return x + x;
+    float a = abs(x);
+    float r;
+    bool ok;
+    if (a > 3.919205665588379f)  // (0x407ad444: the largest a with erf a below 1 - 2^-25)
+        r = 1.0f;
+    else if (a < 1.220703125e-4f)  // a < 2^-13: (2/sqrt(pi)) a (1 - a^2/3), the next term under 2^-54
+    {
+        if (a == 0.0f) return x;
+        // a = m 2^e, m in [1, 2) (subnormal a scaled by 2^24 first, exactly)
+        bool sub = a < 1.17549435e-38f;
+        uint ab = bit_cast<uint>(sub ? a * 16777216.0f : a);
+        int e = int(ab >> 23) - 127 - (sub ? 24 : 0);
+        float m = bit_cast<float>((ab & 0x007fffffu) | 0x3f800000u);
+        float a2 = a * a;  // (under 2^-26; 0 for the smallest a, where it no longer matters)
+        float2 y = ff_mul(ff_mul(cr32_f2(CR32_ERF[3], CR32_ERF[4]), float2(m, 0.0f)), two_sum32(1.0f, -a2 * 0.333333343f));
+        r = cr32_round(float3(y.x, y.y, 0.0f), e, 2.273736754e-13f, ok);  // 2^-42
+        if (!ok)
+        {
+            float3 q = tf_mul(tf_of(two_prod32(a, a)), cr32_inv_k(3));  // a^2 / 3
+            float3 w = tf_add(tf_add(float3(1.0f, 0.0f, 0.0f), -q), float3((a2 * a2) * 0.100000001f, 0.0f, 0.0f));
+            float3 yt = tf_mul(tf_mul(cr32_f3(CR32_ERF[3], CR32_ERF[4], CR32_ERF[5]), float3(m, 0.0f, 0.0f)), w);
+            r = cr32_round(yt, e, 0.0f, ok);
+        }
+    }
+    else
+    {
+        // the nearest i/8, so |t| <= 1/16 and t is exact: from a 16 (exact),
+        // not round(a 8), whose + 0.5 rounds a just under 1/16 up to i = 1
+        int i = (int(a * 16.0f) + 1) >> 1;
+        float t = a - float(i) * 0.125f;
+        int b = 33 * i;  // k <= 5 at b + 3k, 6..10 at b + 18 + 2(k - 6), 11..15 at b + 28 + k - 11
+        float p = cr32_f(CR32_ERF[b + 26]);
+        [ForceUnroll]
+        for (int k = 9; k >= 6; k--)
+            p = cr32_f(CR32_ERF[b + 18 + 2 * (k - 6)]) + t * p;
+        float2 y = float2(p, 0.0f);
+        [ForceUnroll]
+        for (int k = 5; k >= 0; k--)
+            y = ff_add(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul(y, float2(t, 0.0f)));
+        r = cr32_round_any(y, 2.273736754e-13f, ok);  // 2^-42
+        if (!ok)
+        {
+            float pt = cr32_f(CR32_ERF[b + 32]);
+            [ForceUnroll]
+            for (int k = 14; k >= 11; k--)
+                pt = cr32_f(CR32_ERF[b + 28 + k - 11]) + t * pt;
+            float2 d = float2(pt, 0.0f);
+            [ForceUnroll]
+            for (int k = 10; k >= 6; k--)
+                d = ff_add(cr32_f2(CR32_ERF[b + 18 + 2 * (k - 6)], CR32_ERF[b + 19 + 2 * (k - 6)]), ff_mul(d, float2(t, 0.0f)));
+            float3 yt = tf_of(d);
+            [ForceUnroll]
+            for (int k = 5; k >= 0; k--)
+                yt = tf_add(cr32_f3(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1], CR32_ERF[b + 3 * k + 2]),
+                            tf_mul(yt, float3(t, 0.0f, 0.0f)));
+            r = cr32_round3(yt.x, yt.y, yt.z);
+        }
+    }
+    return x < 0.0f ? -r : r;
+}
