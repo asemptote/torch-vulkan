@@ -141,6 +141,10 @@ Cholesky and `eig` have one route each. More matrices than one launch takes
 each matrix takes the route, and gets the results, of a batch of one launch).
 The LU family's pieces are also of at most 2^28 units of work (M201), so
 that no dispatch takes long enough to trip a GPU watchdog on a slow GPU.
+Solves (`solve_triangular`, `triangular_solve`, `cholesky_solve`, the LU
+family's, `ldl_solve`) take any number of matrices and right-hand sides: more
+columns of one matrix than a launch takes (2^30 elements) run in slabs of
+columns, each solved as on its own (M202).
 
 ## Attention
 
@@ -211,7 +215,7 @@ cover each route by shape.
 `TORCH_VK_GEMM_TILE`, `TORCH_VK_GEMM_GROUP`, `TORCH_VK_COMPUTE_UNITS`,
 `float32_matmul_precision`), `test_gemv4.py` (`TORCH_VK_GEMV`), `test_nn.py`
 (`TORCH_VK_CONV`, `TORCH_VK_DWCONV`), `test_attention.py` (`sdpa_kernel`,
-`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_LU_SMALL`, `TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_LU_TALL`, `TORCH_VK_LU_SMALL_SG`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
+`TORCH_VK_SDPA`), `test_linalg_gpu.py` (`TORCH_VK_DENSE_ELEMENTS`, `TORCH_VK_LU_WORK`, `TORCH_VK_LU_SMALL`, `TORCH_VK_LU_PANEL_ROWS`, `TORCH_VK_LU_GROUPS`, `TORCH_VK_LU_TALL`, `TORCH_VK_LU_SMALL_SG`, `TORCH_VK_QR_GROUPS`, `TORCH_VK_QR_STEP`, `TORCH_VK_EIGH_QL`, `TORCH_VK_EIGH_SMALL`,
 `TORCH_VK_SVD_JACOBI`, `TORCH_VK_SVD_SMALL`), `test_linalg.py` (`TORCH_VK_TRSV_COLS`, `TORCH_VK_TRSM_FUSED`, `TORCH_VK_TRI_INV_SHARED`, `TORCH_VK_LU_SOLVE_SMALL`), `test_sparse.py` (`TORCH_VK_SPMM`), `test_addressing.py`
 (`TORCH_VK_WIDE_ADDRESSES`), `test_fp16_arithmetic.py` and `test_sorting.py`
 (`TORCH_VK_RADIX_MIN`, `TORCH_VK_RADIX_TILE`, `TORCH_VK_SELECT_MIN`, `TORCH_VK_CUMBEST`). A forced route still
