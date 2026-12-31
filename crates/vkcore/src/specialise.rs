@@ -413,9 +413,11 @@ pub fn specialise(words: &[u32], values: &[(u32, u32)]) -> Option<Vec<u32>> {
     // One target for each selection whose decision is known, then the
     // blocks, phi entries and functions no longer reached.
     for f in functions.iter_mut() {
-        for b in f.blocks.iter_mut() {
+        let mut originals: HashMap<usize, Vec<u32>> = HashMap::new(); // (terminators rewritten, by block)
+        for (i, b) in f.blocks.iter_mut().enumerate() {
             let n = b.insts.len();
             let t = b.insts[n - 1].clone();
+            originals.insert(i, t.clone());
             let merge = b.merge().map(|m| m.to_vec());
             match opcode(&t) {
                 OP_SWITCH => {
@@ -441,8 +443,35 @@ pub fn specialise(words: &[u32], values: &[(u32, u32)]) -> Option<Vec<u32>> {
                 _ => {}
             }
         }
+        originals.retain(|&i, t| f.blocks[i].terminator() != t.as_slice());
         let index: HashMap<u32, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
         let empty = HashMap::new();
+        // A live header's merge block no longer reached (an `if` whose
+        // chosen side leaves through an outer construct's merge, as slang's
+        // early returns do): its predecessors' decisions are put back and
+        // left to the driver. (Mesa fails to build a pipeline whose
+        // selection has an unreachable merge, valid as it is.)
+        loop {
+            let live = reachable(f, &index, &empty);
+            let live_set: HashSet<usize> = live.iter().copied().collect();
+            let dead_merges: HashSet<u32> = live
+                .iter()
+                .filter_map(|&b| f.blocks[b].merge().map(|m| m[1]))
+                .filter(|m| index.get(m).is_some_and(|i| !live_set.contains(i)))
+                .collect();
+            let restore: Vec<usize> = originals
+                .iter()
+                .filter(|(_, t)| successors(t, &empty).iter().any(|s| dead_merges.contains(s)))
+                .map(|(&i, _)| i)
+                .collect();
+            if restore.is_empty() {
+                break;
+            }
+            for i in restore {
+                let t = originals.remove(&i).unwrap();
+                *f.blocks[i].insts.last_mut().unwrap() = t;
+            }
+        }
         let live = reachable(f, &index, &empty);
         let live_set: HashSet<usize> = live.iter().copied().collect();
         let mut keep_as: HashSet<usize> = HashSet::new(); // (dead, but a live header's merge block)
@@ -780,10 +809,37 @@ mod tests {
                 validate(val, &words, name);
             }
             let mut times = Vec::new();
+            // (the labels of blocks that are only OpUnreachable)
+            let unreachable = |w: &[u32]| {
+                let mut i = 5;
+                let mut label = None;
+                let mut found = HashSet::new();
+                while i < w.len() {
+                    match w[i] & 0xffff {
+                        OP_LABEL => label = Some(w[i + 1]),
+                        OP_UNREACHABLE => {
+                            found.extend(label);
+                        }
+                        _ => label = None,
+                    }
+                    i += (w[i] >> 16) as usize;
+                }
+                found
+            };
             for (what, values, keep) in &programs {
-                for (module, how) in [(&words, ""), (&amd, " (integer pointers)")] {
+                // (with the float16 conversions the GPU does, as most
+                // devices with float16 arithmetic get: kernels.rs's
+                // F16_HW and F16_NARROW, constant_id 100 and 101)
+                let mut f16_hw = values.clone();
+                f16_hw.extend([(100, 1), (101, 1)]);
+                for (module, values, how) in
+                    [(&words, values, ""), (&amd, values, " (integer pointers)"), (&words, &f16_hw, " (float16 conversions)")]
+                {
                     let t = std::time::Instant::now();
                     let pruned = specialise(module, values).unwrap_or_else(|| panic!("{name}, {what}{how}: not handled"));
+                    // (no selection left with an unreachable merge: Mesa
+                    // cannot build such a pipeline)
+                    assert!(unreachable(&pruned).is_subset(&unreachable(module)), "{name}, {what}{how}: a merge made unreachable");
                     let took = t.elapsed();
                     let kept = op_functions(&pruned);
                     // (slang inlines a few one-instruction ops, abs, floor,
