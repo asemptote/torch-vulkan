@@ -53,7 +53,8 @@ rounds agreed within 1%.
 bfloat16, same layers (12:12–12:19): MODE 4 41.3 ms, dw2dx 20.0, copy
 3.9. As with M236's weight gradients, bfloat16 takes far longer than
 float32 for half the bytes (and so does the stride-1 input gradient, 40
-ms against float32's 16); left for later.
+ms against float32's 16): the backward widens 16-bit tensors to float32
+here and casts back (M238).
 
 All of MobileNetV2's depthwise input gradients, float32: 71.4 ms with
 `TORCH_VK_DW2D=0`, 22.0 ms with it on (M235 and this); bfloat16 109.7 and
