@@ -37,6 +37,10 @@ pub struct KernelCache {
     /// Whether kernels make their 8- and 16-bit pointers from integers
     /// (push_pointers.rs: AMD).
     int_pointers: bool,
+    /// The fused kernels' slots modules, parsed once each for
+    /// specialise.rs (None: one the pass does not handle). Immutable once
+    /// parsed, and reached only through `&mut self`.
+    slots: HashMap<&'static str, Option<crate::specialise::Module>>,
 }
 
 // The pipeline cache on disk (docs/log/M53): one file per build of the
@@ -144,7 +148,7 @@ impl KernelCache {
                 .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(std::slice::from_ref(&range)), None)?;
             let cache = ctx.device.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default().initial_data(&initial), None)?;
             let int_pointers = crate::push_pointers::enabled(ctx.vendor_id, ctx.caps.shader_int64);
-            Ok(Self { ctx, layout, cache, cache_file, initial: fnv(&initial), kernels: HashMap::new(), int_pointers })
+            Ok(Self { ctx, layout, cache, cache_file, initial: fnv(&initial), kernels: HashMap::new(), int_pointers, slots: HashMap::new() })
         }
     }
 
@@ -164,7 +168,7 @@ impl KernelCache {
         if let Some(k) = self.kernels.get(&key) {
             return Ok(k.clone());
         }
-        let spirv = SPIRV.iter().find(|(n, _)| *n == name).ok_or_else(|| format!("unknown kernel {name}"))?.1;
+        let (name_static, spirv) = *SPIRV.iter().find(|(n, _)| *n == name).ok_or_else(|| format!("unknown kernel {name}"))?;
         let mut words = ash::util::read_spv(&mut std::io::Cursor::new(spirv))?;
         let caps = self.ctx.caps;
         let declared = declared_capabilities(&words);
@@ -189,6 +193,35 @@ impl KernelCache {
                 return Err(format!("kernel {name} needs {what}, which this device does not support").into());
             }
         }
+        // Float16 widened by the GPU's conversion rather than in software
+        // (docs/log/M173): `_store16.slang`'s F16_HW, constant_id 100.
+        // Only kernels that read it get the mode (not, say, the
+        // cooperative-matrix products or native float16 arithmetic).
+        let f16_hw = caps.f16_widen_hw && has_spec_id(&words, F16_HW_CONSTANT);
+        // Float32 narrowed to float16 by the GPU's conversion (M174):
+        // F16_NARROW_HW, constant_id 101, with RoundingModeRTE 16 (and the
+        // widths the device ties to it).
+        let f16_narrow = caps.f16_narrow_rte != 0 && has_spec_id(&words, F16_NARROW_CONSTANT);
+        // The fused kernels' PROG=slots variant, specialised to its program
+        // here rather than by the driver (specialise.rs, docs/log/M250),
+        // from its module as built (parsed once), before the rewrites
+        // below, which then see only the program's code; as it was if the
+        // pass does not handle it.
+        if name.ends_with("_slots") && prune_slots() {
+            let module = self.slots.entry(name_static).or_insert_with(|| crate::specialise::Module::parse(words.clone()));
+            if let Some(module) = module {
+                let mut values: Vec<(u32, u32)> = spec.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+                if f16_hw {
+                    values.push((F16_HW_CONSTANT, 1));
+                }
+                if f16_narrow {
+                    values.push((F16_NARROW_CONSTANT, 1));
+                }
+                if let Some(pruned) = module.specialise(&values) {
+                    words = pruned;
+                }
+            }
+        }
         if self.int_pointers {
             crate::push_pointers::integer_pointers(&mut words);
         }
@@ -205,35 +238,11 @@ impl KernelCache {
         if caps.nan_preserve_f64 && declared.contains(&CAP_FLOAT64) {
             add_nan_preserve_f64(&mut words);
         }
-        // Float16 widened by the GPU's conversion rather than in software
-        // (docs/log/M173): `_store16.slang`'s F16_HW, constant_id 100.
-        // Only kernels that read it get the mode (not, say, the
-        // cooperative-matrix products or native float16 arithmetic).
-        let f16_hw = caps.f16_widen_hw && has_spec_id(&words, F16_HW_CONSTANT);
-        // Float32 narrowed to float16 by the GPU's conversion (M174):
-        // F16_NARROW_HW, constant_id 101, with RoundingModeRTE 16 (and the
-        // widths the device ties to it).
-        let f16_narrow = caps.f16_narrow_rte != 0 && has_spec_id(&words, F16_NARROW_CONSTANT);
         if f16_hw || f16_narrow {
             add_f16_preserve(&mut words, caps.nan_preserve_f16);
         }
         if f16_narrow {
             add_rounding_rte(&mut words, caps.f16_narrow_rte);
-        }
-        // The fused kernels' PROG=slots variant, specialised to its program
-        // here rather than by the driver (specialise.rs, docs/log/M250);
-        // as it was if the pass does not handle it.
-        if name.ends_with("_slots") && prune_slots() {
-            let mut values: Vec<(u32, u32)> = spec.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
-            if f16_hw {
-                values.push((F16_HW_CONSTANT, 1));
-            }
-            if f16_narrow {
-                values.push((F16_NARROW_CONSTANT, 1));
-            }
-            if let Some(pruned) = crate::specialise::specialise(&words, &values) {
-                words = pruned;
-            }
         }
         let d = &self.ctx.device;
         unsafe {
