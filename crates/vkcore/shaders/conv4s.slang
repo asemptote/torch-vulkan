@@ -1,12 +1,13 @@
 // axis T: f32=float f16=half bf16=uint16_t f16h=half
-// axis D: d1=int d2=int d3=int d5=int
+// axis D: d1=int d2=int d3=int d5=int s2=int
 // axis TILE: r8n1=int r4n2=int r8n2=int r4n1=int
 // skip: T=f16h TILE=r8n1,r4n1
 // skip: T=f32,f16,bf16 TILE=r8n2
-// skip: T=f32 TILE=r4n1
+// skip: T=f32 TILE=r4n1 D=d1,d2,d3,d5
+// skip: D=s2 TILE=r4n2,r8n2
 // (the tiles csrc/convolution.cpp's conv4s_tile picks: r4n2 on Mali, else
 // r8n2 for float16 arithmetic, r4n1 for 16-bit storage on Intel, r8n1
-// otherwise)
+// otherwise; and for s2, r4n1 grouped, M205)
 //
 // Direct convolution (stride 1, 1 to 3 spatial dims) for GPUs with 16-lane
 // subgroups, on gemm4s.slang's scheme (A shared across a subgroup by
@@ -45,6 +46,14 @@
 // two taps' weights; the bias is added in float32 and the sum rounded once
 // more. Sums of many products lose accuracy and overflow past 65504.
 //
+// s2 (axis D): stride 2 along both dims of a 2-D convolution, dilation 1
+// (docs/log/M205). The virtual columns are then the output's, v = oh Wv +
+// ow (Wv = wp, Wo rounded up to a multiple of 4), and a lane's 4 columns
+// (one row: NC = 1) read the input from row 2 oh, column 2 ow (rows of
+// off_h values): 4 columns' taps 0 .. 3 are values 0 .. 9 of 3 pieces, tap
+// t of column j value 2 j + t, and the next group of taps starts a piece
+// on, as for d1.
+//
 // Needs exactly 16 lanes per subgroup (vkcore: EXACT_SUBGROUP_KERNELS).
 
 #include "_half.slang"
@@ -77,10 +86,17 @@
 #define DW 3
 #elif defined(D_d5)
 #define DW 5
+#elif defined(D_s2)
+#define DW 1
+#define STRIDE2 1
 #else
 #define DW 1
 #endif
+#if defined(STRIDE2)
+#define NW (2 * NC + 1)  // (4 NC columns' taps 0 .. 3: values 0 .. 8 NC + 1)
+#else
 #define NW ((3 * DW + 3) / 4 + NC)  // 4-value pieces of the input row a group reads
+#endif
 
 struct Params
 {
@@ -194,6 +210,19 @@ W4 window(W4 a, W4 b, int s)
     return W4(a.w, b.x, b.y, b.z);
 }
 
+// s2: values t, t + 2, t + 4, t + 6 of the 12 in a, b, c (tap t of 4
+// columns at stride 2).
+W4 window2(W4 a, W4 b, W4 c, int t)
+{
+    if (t == 0)
+        return W4(a.x, a.z, b.x, b.z);
+    if (t == 1)
+        return W4(a.y, a.w, b.y, b.w);
+    if (t == 2)
+        return W4(a.z, b.x, b.z, c.x);
+    return W4(a.w, b.y, b.w, c.y);
+}
+
 [shader("compute")]
 [numthreads(WX, WY, 1)]
 void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
@@ -202,7 +231,14 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     uint n = gid.z / p.groups, grp = gid.z % p.groups;
     uint g = gid.x * WX + lane;  // this lane's column group (of 4 NC columns)
     uint row0 = gid.y * (WY * R) + tid.y * R;
+#if defined(STRIDE2)
+    // (this lane's 4 columns: output row oh, columns ow .. ow + 3, from
+    // input row 2 oh, column 2 ow)
+    uint v0 = g * 4u, oh0 = v0 / p.wp, ow0 = v0 % p.wp;
+    S4* x4 = (S4*)p.x + (int(n) * p.x_sn + int(grp * p.cg * p.plane)) / 4 + int(2u * oh0 * uint(p.off_h) + 2u * ow0) / 4;
+#else
     S4* x4 = (S4*)p.x + (int(n) * p.x_sn + int(grp * p.cg * p.plane)) / 4 + int(g * NC);
+#endif
     // This lane's row of A (lanes past R repeat the rows, unused).
     uint arow = min(row0 + lane % R, p.cog - 1);
     S4* pa = (S4*)p.w + int(grp * p.cog + arow) * (p.w_sm / 4);
@@ -241,11 +277,15 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
                     [ForceUnroll]
                     for (int t = 0; t < 4; t++)
                     {
-                        const int e = t * DW, e4 = e >> 2, s = e & 3;
                         V4 bv[NC];
+#if defined(STRIDE2)
+                        bv[0] = widen(window2(win[0], win[1], win[2], t));
+#else
+                        const int e = t * DW, e4 = e >> 2, s = e & 3;
                         [ForceUnroll]
                         for (int j = 0; j < NC; j++)
                             bv[j] = widen(window(win[e4 + j], win[e4 + j + (s == 0 ? 0 : 1)], s));
+#endif
                         [ForceUnroll]
                         for (int i = 0; i < R; i++)
                         {
