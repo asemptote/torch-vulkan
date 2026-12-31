@@ -178,14 +178,14 @@ are about 1 ulp, like the CPU's own:
 - float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
   `cosh`, `tanh`, `erf`, and division, `sqrt` and `rsqrt`. (float16 and
   bfloat16 evaluate these in float32 and round that result once more.)
-- float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, and
-  division.
+- float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
+  `cosh`, `tanh`, and division.
 
 Functions built from these are the CPU's formulas over vk's own ops, so
 they give the same bits as composing the ops by hand: `silu`, `softplus`,
 `elu`, `mish`, `gelu` (both forms), the LSTM and GRU cells and float32
 `sigmoid` use the correctly rounded `exp`, `log1p`, `expm1`, `tanh` and
-(float32) `erf` (docs/log/M69, M147, M149).
+(float32) `erf` (docs/log/M69, M147, M148, M149).
 
 ## The CPU fallback
 
@@ -332,6 +332,8 @@ in [kernel-routes.md](kernel-routes.md).
 |---|---|---|
 | `TORCH_VK_GEMM=tiled`, `float4` or `subgroup` | kernel | The matrix-multiply kernel: `float4` is the default on Arm GPUs, `subgroup` on other GPUs with subgroup size control, `tiled` elsewhere. `float4` shares operands across subgroups where the GPU runs 16-lane subgroups (Mali's Valhall GPUs; `TORCH_VK_DISABLE=subgroups` turns that off), and there also runs float16 and bfloat16 products, computed in float32. By default float16 and bfloat16 products use cooperative matrices (tensor cores) where available; setting this variable runs them in float32 instead. |
 | `TORCH_VK_CONV=im2col` or `direct` | kernel | Stride-1 convolutions: `im2col` runs them as im2col columns and a matrix product, `direct` with the direct convolution kernel (`conv4s.slang`) wherever the GPU can run it (16-lane subgroups: Intel, Mali). By default, direct wherever it runs except on Mali, where only float16 arithmetic and float16 and bfloat16 with 5 or more inner taps take it; im2col elsewhere and where the direct kernel does not apply. `im2col` also turns off the implicit 16-bit convolutions on cooperative matrices (`convcm.slang`, `convcmw.slang`). |
+| `TORCH_VK_GWG=0` or `1`, `TORCH_VK_GWG_PER=n` | kernel | `0` turns off, `1` turns on wherever it runs (by default on AMD and Intel), the weight gradient of 2-D grouped convolutions with 9 to 32 channels a group by `gwgrp.slang` (then im2col columns and a batched product); `TORCH_VK_GWG_PER` sets the output positions each workgroup sums (default 256). For comparisons (docs/log/M194). |
+| `TORCH_VK_GWG_SMALL=0` or `1` | kernel | `0` turns off, `1` turns on wherever `gwgrp` runs (by default on AMD and Intel), the weight gradient of 2-D grouped convolutions with 8 input and 8 output channels a group by `gwgrp8.slang` (then `dwconv.slang`'s direct sums). For comparisons (docs/log/M204). |
 | `TORCH_VK_CONV4S_TILE=r8n1`, `r4n2` or `r4n1` | kernel | The direct convolution's tile: 8 rows × 4 columns per lane, 4 × 8, or 4 × 4 (float16 and bfloat16 storage only). The bits don't depend on the tile. By default `r4n2` on Mali, `r4n1` for float16 and bfloat16 storage on Intel, otherwise `r8n1` (8 × 8 for float16 arithmetic, which ignores this). For comparisons (docs/log/M193). |
 | `TORCH_VK_DWCONV=0` | kernel | Depthwise convolutions (one input channel per group) without the depthwise kernel (`dwconv.slang`): as grouped products of im2col columns. |
 | `TORCH_VK_FUSION=1` or `0` | kernel | `torch.compile(backend="vk")`: `1` fuses on every device, `0` on none (the graph's ops run as with `backend="eager"`). By default it fuses except on Intel GPUs, where fused kernels are slower than the ops they replace (docs/log/M198). |
@@ -344,7 +346,7 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_LU_PANEL_ROWS=n` | kernel | LU panels of at most `n` rows (up to 256; default 128, 256 with 4 or more matrices) run on one workgroup per matrix (`getrf.slang`'s PANEL), taller ones with a dispatch per column (`0`: always the latter). |
 | `TORCH_VK_LU_GROUPS=n` | kernel | LU panels' column-per-dispatch STEPs on at most `n` workgroups per matrix, each taking as many 32-row chunks as that needs (default: the GPU's compute units, at least 16, for fewer than 4 matrices and no limit for more; 8 shared by the batch where the count is unknown). |
 | `TORCH_VK_LU_SMALL=0` | kernel | LU factorisations of matrices of at most 16 rows and columns, and of at most 64 when there are fewer than 4 or on AMD GPUs, take the panels (`getrf.slang`'s PANEL or STEP) instead of one dispatch with several matrices to a workgroup (`getrf.slang`'s SMALL). |
-| `TORCH_VK_LU_SMALL_SG=0` / `=1` / `=tree` | kernel | LU factorisations of 4 or more matrices of 17 to 32 rows and at most as many columns on Intel GPUs run SMALL with each step's pivot found by subgroup reductions (`getrf_small.slang`, the same results): `0` takes the route without it (`getrf.slang`'s PANEL), `1` takes it on any GPU that can run it for matrices of at most 64 rows and columns, `tree` as `1` with each pivot from SMALL's tree in shared memory. |
+| `TORCH_VK_LU_SMALL_SG=0` / `=1` / `=tree` | kernel | LU factorisations of 4 or more matrices of 17 to 32 rows and at most as many columns on Intel GPUs, and of matrices of more than 32 rows or columns (at most 64) on AMD GPUs, run SMALL with each step's pivot found by subgroup reductions (`getrf_small.slang`, the same results): `0` takes the route without it (`getrf.slang`'s PANEL, or SMALL on AMD), `1` takes it on any GPU that can run it for matrices of at most 64 rows and columns, `tree` as `1` with each pivot from SMALL's tree in shared memory. |
 | `TORCH_VK_LU_TALL=0` / `=1` | kernel | LU panels taller than PANEL's, of at most 1024 rows, run on one workgroup per matrix a strip of columns at a time (`getrf_tall.slang`; default on AMD GPUs with subgroup size control): `0` takes `getrf.slang`'s START and a STEP per column instead, `1` the former on any GPU that can run it. |
 | `TORCH_VK_QR_GROUPS=n` | kernel | QR panels on at most `n` workgroups per matrix, each taking as many 256-row chunks as that needs (default: as `TORCH_VK_LU_GROUPS`). |
 | `TORCH_VK_QR_STEP=0` | kernel | QR panels with two dispatches per column (`geqrf.slang`'s DOT and UPD) instead of one (START, then a STEP per column). |
@@ -409,7 +411,7 @@ dtype (float32, float16, bfloat16) becomes one kernel that reads its inputs
 once and writes its outputs once, such as GPT-2's tanh GELU written as seven
 ops, or a bias, activation and residual add. Tensors of the run's shape,
 scalars, and tensors broadcast along the other dimensions (a bias, a
-per-channel scale, a per-row value) can be its inputs. The kernel interprets a small program, so a long
+per-channel scale, a per-row value, and expands of them, as in `mean`'s backward) can be its inputs. The kernel interprets a small program, so a long
 chain costs more than its memory traffic alone, but far less than the ops'
 separate kernels: GPT-2's GELU forward and backward run about three times as
 fast as eagerly. Each op computes its own kernel's formula, in float32

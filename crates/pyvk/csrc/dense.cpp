@@ -134,6 +134,15 @@ bool gpu_matrices(const at::Tensor& t) {
   return per <= kDenseElements && batch <= chunk_matrices(per);
 }
 
+// As gpu_matrices, any number of matrices: for the ops that take them in
+// pieces of one launch's (lu_factor, lu_solve: the LU family).
+bool gpu_matrices_any(const at::Tensor& t) {
+  if (linalg_on_cpu() || !is_vk(t) || t.dim() < 2 || !float_dtype(t.scalar_type())) {
+    return false;
+  }
+  return t.size(-2) * t.size(-1) <= kDenseElements;
+}
+
 // More matrices than one launch takes, otherwise as gpu_matrices: done in
 // chunks of chunk_matrices (by the callers below).
 bool gpu_matrices_chunked(const at::Tensor& t) {
@@ -522,12 +531,16 @@ static_assert(sizeof(GetrfSmallParams) == 48, "must match shaders/getrf_small.sl
 // SMALL's elimination of the whole width, getf2's): lu_factor of 4096 32 x 32
 // matrices on the HD 530 in 0.34 of PANEL's time in float32, 0.52 in
 // float64, 0.49 in complex64 and 0.47 in complex128 (SMALL as it is: 0.54
-// and 0.75 in float32 and float64). Elsewhere unmeasured as a default (AMD
-// takes SMALL, M196). It needs subgroups of a size the pipeline can require,
-// with votes and arithmetic (kernels.rs). TORCH_VK_LU_SMALL_SG=0 turns it
-// off; =1 takes it wherever it can run, for matrices of at most 64 rows and
-// columns (more than 32: 16 columns a thread, which spill on the HD 530);
-// =tree as =1 with each pivot from SMALL's tree (tests).
+// and 0.75 in float32 and float64). On AMD GPUs, where SMALL takes every
+// matrix of at most 64 rows and columns (M196), for those with more than 32
+// rows or columns (any batch, any shape: SMALL's results): 4096 of 48 x 48
+// on the AMD iGPU in 0.75 of SMALL's time in float32 and 0.76 in float64,
+// of 64 x 64 in 0.84 and 0.76 (no faster than SMALL at 32 and below).
+// Elsewhere unmeasured. It needs subgroups of a size the pipeline can
+// require, with votes and arithmetic (kernels.rs). TORCH_VK_LU_SMALL_SG=0
+// turns it off; =1 takes it wherever it can run, for matrices of at most 64
+// rows and columns (more than 32: 16 columns a thread, which spill on the
+// HD 530); =tree as =1 with each pivot from SMALL's tree (tests).
 int lu_small_sg_env() {
   static const int env = [] {
     const char* e = std::getenv("TORCH_VK_LU_SMALL_SG");
@@ -540,10 +553,11 @@ int lu_small_sg_env() {
 bool lu_small_sg(at::ScalarType t, int64_t batch, int64_t m, int64_t n) {
   int env = lu_small_sg_env();
   VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
-  if (env == 0 || (env < 0 && !intel) || m > kBlock || n > kBlock) {
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || m > kBlock || n > kBlock) {
     return false;
   }
-  if (env < 0 && (m > 32 || n > m || m <= 16 || batch < 4)) {
+  if (env < 0 && !(intel && m <= 32 && n <= m && m > 16 && batch >= 4) && !(amd && std::max(m, n) > 32)) {
     return false;
   }
   std::string name = std::string("getrf_small_") + dtype_label(t);
@@ -595,15 +609,15 @@ struct Lu {
   at::Tensor info;   // [B] int32
 };
 
-Lu lu_factor(const at::Tensor& a, bool pivot = true) {
+// The factors of r.lu's matrices in place (r.lu [B, m, n] contiguous; r.piv
+// [B, min(m, n)], r.info [B] zeros): as many as one launch takes
+// (chunk_matrices), lu_factor's pieces.
+void lu_factor_into(const Lu& r, bool pivot) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
-  Lu r;
-  r.lu = batched(a);
+  const at::Tensor& a = r.lu;  // (its dtype and options)
   int64_t B = r.lu.size(0), m = r.lu.size(1), n = r.lu.size(2), kmax = std::min(m, n);
-  r.piv = at::empty({B, kmax}, a.options().dtype(at::kInt));
-  r.info = at::zeros({B}, a.options().dtype(at::kInt));
   if (B == 0 || kmax == 0) {
-    return r;
+    return;
   }
   std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
   uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
@@ -624,7 +638,7 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     uint32_t tree = lu_small_sg_env() == 2 ? 1u : 0u;
     dispatch(std::string("getrf_small_") + dtype_label(a.scalar_type()), {unit, static_cast<uint32_t>(cols), tree}, g,
              static_cast<uint32_t>((B + per - 1) / per), 1u);
-    return r;
+    return;
   }
   if (lu_small(B, m, n)) {
     GetrfParams g{};
@@ -648,7 +662,7 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     int64_t per = 256 / (np * (nc / cols));  // matrices per workgroup
     dispatch(kernel, {op::GETRF_SMALL, unit, static_cast<uint32_t>(cols)}, g,
              static_cast<uint32_t>((B + per - 1) / per), 1u);
-    return r;
+    return;
   }
   // the panels on many workgroups (shaders/getrf.slang), a column per dispatch
   int64_t groups = std::min((m + kGetrfRows - 1) / kGetrfRows, lu_groups(B));
@@ -700,6 +714,37 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
       }
     }
   }
+}
+
+// [i, i + len) pieces of a batch of B, of at most `step` matrices, as equal
+// as can be (their sizes differ by at most one, so none is below half of
+// `step`: the routes chosen by batch size are those of the whole).
+template <class F>
+void in_pieces(int64_t B, int64_t step, F f) {
+  int64_t pieces = (B + step - 1) / step, len = B / pieces, longer = B % pieces;
+  for (int64_t p = 0, i = 0; p < pieces; ++p) {
+    int64_t l = len + (p < longer ? 1 : 0);
+    f(i, l);
+    i += l;
+  }
+}
+
+// LAPACK's getrf on each of a's matrices ([..., m, n]), any number of them:
+// in pieces of at most one launch's (chunk_matrices: kMaxBatch workgroups a
+// grid dimension, kDenseElements a launch), each matrix's factors those of
+// a batch of one launch.
+Lu lu_factor(const at::Tensor& a, bool pivot = true) {
+  Lu r;
+  r.lu = batched(a);
+  int64_t B = r.lu.size(0), m = r.lu.size(1), n = r.lu.size(2), kmax = std::min(m, n);
+  r.piv = at::empty({B, kmax}, a.options().dtype(at::kInt));
+  r.info = at::zeros({B}, a.options().dtype(at::kInt));
+  if (B == 0 || kmax == 0) {
+    return r;
+  }
+  in_pieces(B, chunk_matrices(m * n), [&](int64_t i, int64_t len) {
+    lu_factor_into(Lu{r.lu.narrow(0, i, len), r.piv.narrow(0, i, len), r.info.narrow(0, i, len)}, pivot);
+  });
   return r;
 }
 
@@ -709,11 +754,11 @@ void apply_pivots(const at::Tensor& x3, const at::Tensor& piv, bool reverse) {
   if (x3.numel() == 0 || piv.size(1) == 0) {
     return;
   }
-  // (in dispatches of at most kMaxBatch matrices: right-hand sides
-  // broadcast against one matrix can be more, M184)
-  int64_t batch = x3.size(0);
-  for (int64_t z0 = 0; z0 < batch; z0 += kMaxBatch) {
-    int64_t nb = std::min(kMaxBatch, batch - z0);
+  // (in dispatches of at most one launch's matrices: right-hand sides
+  // broadcast against one matrix can be more, M184, as can lu_unpack's)
+  int64_t batch = x3.size(0), step = chunk_matrices(x3.size(1) * x3.size(2));
+  for (int64_t z0 = 0; z0 < batch; z0 += step) {
+    int64_t nb = std::min(step, batch - z0);
     at::Tensor x = x3.narrow(0, z0, nb);
     at::Tensor pv = piv.size(0) == batch ? piv.narrow(0, z0, nb) : piv;
     FactorParams p = params_for(x);
@@ -740,8 +785,8 @@ bool lu_solve_small(int64_t n, int64_t k) {
   return on && n >= 1 && n <= kBlock && (n > 16 || k > 1 || amd);
 }
 
-at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& b3, bool adjoint) {
-  at::Tensor x = b3.clone(at::MemoryFormat::Contiguous);
+// lu_solve's pieces: x [B, n, k] (contiguous) in place, from B to X.
+void lu_solve_into(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& x, bool adjoint) {
   int64_t B = lu3.size(0), n = lu3.size(1), k = x.size(2);
   int64_t np = 1;
   while (np < n) np <<= 1;
@@ -760,7 +805,7 @@ at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tens
     p.cols = static_cast<uint32_t>(k);
     p.b = static_cast<uint32_t>(np);
     factor(op::FACTOR_LU_SOLVE, p, B, x.scalar_type(), false, false, static_cast<uint32_t>(tiles));
-    return x;
+    return;
   }
   if (!adjoint) {
     apply_pivots(x, piv, false);  // P^T B
@@ -773,6 +818,19 @@ at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tens
     triangular_solve_inplace(lut, x, /*upper=*/true, /*unit=*/true);
     apply_pivots(x, piv, true);
   }
+}
+
+// A X = B (or A^H X = B) from A's LU factors: lu3 [B, n, n], piv [B, n],
+// b3 [B, n, k], any number of them, in pieces of at most one launch's.
+at::Tensor lu_solve(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& b3, bool adjoint) {
+  at::Tensor x = b3.clone(at::MemoryFormat::Contiguous);
+  int64_t B = x.size(0), n = lu3.size(1), k = x.size(2);
+  if (B == 0) {
+    return x;
+  }
+  in_pieces(B, std::min(chunk_matrices(n * n), chunk_matrices(n * k)), [&](int64_t i, int64_t len) {
+    lu_solve_into(lu3.narrow(0, i, len), piv.narrow(0, i, len), x.narrow(0, i, len), adjoint);
+  });
   return x;
 }
 
@@ -1653,7 +1711,7 @@ at::Tensor left_vectors(const at::Tensor& w, const at::Tensor& sigma, int64_t co
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> lu_factor_ex_out(const at::Tensor& a, bool pivot, bool check,
                                                                    at::Tensor& lu, at::Tensor& pivots,
                                                                    at::Tensor& info) {
-  if (!gpu_matrices(a) || !is_vk(lu)) {
+  if (!gpu_matrices_any(a) || !is_vk(lu)) {
     on_cpu("aten::linalg_lu_factor_ex", "out", a, pivot, check, lu, pivots, info);
     return {lu, pivots, info};
   }
@@ -1691,7 +1749,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> unpack_lu(const at::Tensor& lu3, 
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> lu_unpack_out(const at::Tensor& lu, const at::Tensor& pivots,
                                                                 bool unpack_data, bool unpack_pivots, at::Tensor& P,
                                                                 at::Tensor& L, at::Tensor& U) {
-  if (!gpu_matrices(lu) || !is_vk(pivots) || !is_vk(P)) {
+  if (!gpu_matrices_any(lu) || !is_vk(pivots) || !is_vk(P)) {
     on_cpu("aten::lu_unpack", "out", lu, pivots, unpack_data, unpack_pivots, P, L, U);
     return {P, L, U};
   }
@@ -1714,7 +1772,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> lu_unpack_out(const at::Tensor
 
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> linalg_lu_out(const at::Tensor& a, bool pivot, at::Tensor& P,
                                                                 at::Tensor& L, at::Tensor& U) {
-  if (!gpu_matrices(a) || !is_vk(P)) {
+  if (!gpu_matrices_any(a) || !is_vk(P)) {
     on_cpu("aten::linalg_lu", "out", a, pivot, P, L, U);
     return {P, L, U};
   }
@@ -1747,7 +1805,7 @@ at::Tensor rhs_batched(const at::Tensor& a, const at::Tensor& b, bool& vector) {
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> solve_ex_out(
     const at::Tensor& a, const at::Tensor& b, bool left, bool check, at::Tensor& result, at::Tensor& lu,
     at::Tensor& pivots, at::Tensor& info) {
-  if (!gpu_matrices(a) || !is_square(a) || !is_vk(b) || !dense_fits(b) || b.scalar_type() != a.scalar_type() ||
+  if (!gpu_matrices_any(a) || !is_square(a) || !is_vk(b) || !dense_fits(b) || b.scalar_type() != a.scalar_type() ||
       !is_vk(result)) {
     on_cpu("aten::_linalg_solve_ex", "result", a, b, left, check, result, lu, pivots, info);
     return {result, lu, pivots, info};
@@ -1779,7 +1837,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> solve_ex_out(
 
 std::tuple<at::Tensor&, at::Tensor&> inv_ex_out(const at::Tensor& a, bool check, at::Tensor& inverse,
                                                 at::Tensor& info) {
-  if (!gpu_matrices(a) || !is_square(a) || !is_vk(inverse)) {
+  if (!gpu_matrices_any(a) || !is_square(a) || !is_vk(inverse)) {
     on_cpu("aten::linalg_inv_ex", "inverse", a, check, inverse, info);
     return {inverse, info};
   }
@@ -1798,7 +1856,7 @@ std::tuple<at::Tensor&, at::Tensor&> inv_ex_out(const at::Tensor& a, bool check,
 
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> det_out(const at::Tensor& a, at::Tensor& result, at::Tensor& lu,
                                                           at::Tensor& pivots) {
-  if (!gpu_matrices(a) || !is_square(a) || !is_vk(result)) {
+  if (!gpu_matrices_any(a) || !is_square(a) || !is_vk(result)) {
     on_cpu("aten::_linalg_det", "result", a, result, lu, pivots);
     return {result, lu, pivots};
   }
@@ -1816,7 +1874,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> det_out(const at::Tensor& a, a
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> slogdet_out(const at::Tensor& a, at::Tensor& sign,
                                                                            at::Tensor& logabsdet, at::Tensor& lu,
                                                                            at::Tensor& pivots) {
-  if (!gpu_matrices(a) || !is_square(a) || !is_vk(sign) || !is_vk(logabsdet)) {
+  if (!gpu_matrices_any(a) || !is_square(a) || !is_vk(sign) || !is_vk(logabsdet)) {
     on_cpu("aten::_linalg_slogdet", "sign", a, sign, logabsdet, lu, pivots);
     return {sign, logabsdet, lu, pivots};
   }
@@ -1832,7 +1890,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> slogdet_out(const
 
 at::Tensor& lu_solve_out(const at::Tensor& lu, const at::Tensor& pivots, const at::Tensor& b, bool left, bool adjoint,
                          at::Tensor& out) {
-  if (!gpu_matrices(lu) || !is_square(lu) || !is_vk(b) || !dense_fits(b) || !is_vk(pivots) ||
+  if (!gpu_matrices_any(lu) || !is_square(lu) || !is_vk(b) || !dense_fits(b) || !is_vk(pivots) ||
       b.scalar_type() != lu.scalar_type() || !is_vk(out)) {
     on_cpu("aten::linalg_lu_solve", "out", lu, pivots, b, left, adjoint, out);
     return out;

@@ -55,7 +55,7 @@ before #220. Those with them (`tanh`, the GELU forward's `tanh` and
 `tanh(x) * w` went from 4.84 to 6.19 ms over the same commits.
 
 On the HD 530 the change helps less (GELU forward 117 → 99 ms, RMSNorm
-forward 133 → 107, against 32 and 37 eagerly), and backend "vk" runs
+forward 124 → 107, against 32 and 37 eagerly), and backend "vk" runs
 eagerly there anyway (M198).
 
 ## Cost

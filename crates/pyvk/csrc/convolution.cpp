@@ -933,6 +933,98 @@ at::Tensor conv_grouped_weight_grad(const at::Tensor& x_in, const at::Tensor& g_
   return gw.to(t);
 }
 
+// shaders/gwgrp.slang's Params.
+struct GwgrpParams {
+  uint64_t x, gy, out;
+  uint32_t n, h, w, oh, ow, cg, cog, groups, kh, kw;
+  int32_t sh, sw, ph, pw, dh, dw;
+  uint32_t ck, per;
+};
+static_assert(sizeof(GwgrpParams) == 96, "must match shaders/gwgrp.slang");
+
+// The weight gradient of a 2-D grouped convolution with more than
+// grouped_weight_grad_limit() and up to 32 channels a group (input and
+// output) by shaders/gwgrp.slang: per group a product over the positions
+// with the columns built in shared memory, pieces of the positions summed
+// in float32 and rounded once (M194). Undefined where it does not apply.
+at::Tensor conv_grouped_weight_grad_tiles(const at::Tensor& x_in, const at::Tensor& g_in, at::IntArrayRef wsize,
+                                          at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                                          at::IntArrayRef dilation, int64_t groups) {
+  static const int64_t per_env = [] {
+    const char* e = std::getenv("TORCH_VK_GWG_PER");
+    return e != nullptr ? int64_t(std::atoll(e)) : int64_t(0);
+  }();
+  // (by default on AMD and Intel, where it was measured: M194;
+  // TORCH_VK_GWG=1 wherever it runs, =0 never)
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_GWG");
+    return e == nullptr ? -1 : std::strcmp(e, "0") == 0 ? 0 : 1;
+  }();
+  VK_PER_DEVICE(bool, measured, vkt_vendor_id() == 0x1002 || vkt_vendor_id() == 0x8086);
+  bool on = env == 1 || (env == -1 && measured);
+  at::ScalarType t = x_in.scalar_type();
+  if (!on || x_in.dim() != 4 || !(t == at::kFloat || t == at::kHalf || t == at::kBFloat16) ||
+      g_in.scalar_type() != t || dwconv_label(t) == nullptr || groups < 2) {
+    return {};
+  }
+  int64_t N = x_in.size(0), Co = wsize[0], Cg = wsize[1], Cog = Co / groups, KH = wsize[2], KW = wsize[3];
+  int64_t limit = grouped_weight_grad_limit();
+  // Groups of 8 input and 8 output channels take gwgrp8.slang (8 rows, 72
+  // columns a workgroup) before dwconv's MODE 2, by default on AMD and
+  // Intel, where it was measured faster (M204: MODE 2 rereads x and gy for
+  // every weight element; with 4 channels gwgrp8 was 2-3x slower than it);
+  // TORCH_VK_GWG_SMALL=1 wherever this runs, =0 never.
+  static const int small_env = [] {
+    const char* e = std::getenv("TORCH_VK_GWG_SMALL");
+    return e == nullptr ? -1 : std::strcmp(e, "0") == 0 ? 0 : 1;
+  }();
+  bool small = (small_env == 1 || (small_env == -1 && measured)) && Cg == 8 && Cog == 8;
+  if (Cg > 32 || Cog > 32 || (!small && Cg <= limit && Cog <= limit) || x_in.size(1) != groups * Cg ||
+      x_in.numel() >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31)) {
+    return {};
+  }
+  at::Tensor x = x_in.contiguous(), g = g_in.contiguous();
+  int64_t OH = g.size(2), OW = g.size(3), npos = N * OH * OW, ck = Cg * KH * KW;
+  int64_t per = per_env > 0 ? per_env : 256;
+  per = ceil_div(per, 16) * 16;
+  int64_t pieces = ceil_div(npos, per);
+  int64_t cb = small ? 72 : 144;  // (the variant's columns a workgroup)
+  per = small ? ceil_div(per, 32) * 32 : per;
+  pieces = ceil_div(npos, per);
+  int64_t blocks = ceil_div(ck, cb);
+  if (pieces > 65535 || groups > 65535 || pieces * Co * ck >= (int64_t(1) << 31)) {
+    return {};
+  }
+  at::Tensor parts = at::empty({pieces, Co, ck}, x.options().dtype(at::kFloat));
+  GwgrpParams p{};
+  p.x = gpu_address(x);
+  p.gy = gpu_address(g);
+  p.out = gpu_address_out(parts);
+  p.n = static_cast<uint32_t>(N);
+  p.h = static_cast<uint32_t>(x.size(2));
+  p.w = static_cast<uint32_t>(x.size(3));
+  p.oh = static_cast<uint32_t>(OH);
+  p.ow = static_cast<uint32_t>(OW);
+  p.cg = static_cast<uint32_t>(Cg);
+  p.cog = static_cast<uint32_t>(Cog);
+  p.groups = static_cast<uint32_t>(groups);
+  p.kh = static_cast<uint32_t>(KH);
+  p.kw = static_cast<uint32_t>(KW);
+  p.sh = static_cast<int32_t>(stride[0]);
+  p.sw = static_cast<int32_t>(stride[1]);
+  p.ph = static_cast<int32_t>(pad[0].first);
+  p.pw = static_cast<int32_t>(pad[1].first);
+  p.dh = static_cast<int32_t>(dilation[0]);
+  p.dw = static_cast<int32_t>(dilation[1]);
+  p.ck = static_cast<uint32_t>(ck);
+  p.per = static_cast<uint32_t>(per);
+  dispatch((small ? std::string("gwgrp8_") + dwconv_label(t)
+                 : std::string("gwgrp_") + dwconv_label(t) + (Cog <= 16 ? "_m4" : "_m8")), {}, p,
+           static_cast<uint32_t>(blocks), static_cast<uint32_t>(groups), static_cast<uint32_t>(pieces));
+  at::Tensor gw = pieces > 1 ? parts.sum(0) : parts.select(0, 0);
+  return gw.view(wsize).to(t);
+}
+
 // Whether a 16-bit convolution that reaches conv_forward's columns keeps
 // them 16-bit (conv16_gemmsg): unless its float32 widening would have taken
 // another route there, conv4s.slang's (which the 16-bit type does not take)
@@ -1518,6 +1610,9 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   // conv_grouped_weight_grad on the L40S, 0.25 ms against 0.49 for ResNeXt's
   // 256 channels at 28 x 28; it declines groups of fewer than 8, M113)
   if (at::Tensor gw = weight_grad_implicit(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
+    return gw;
+  }
+  if (at::Tensor gw = conv_grouped_weight_grad_tiles(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
   if (at::Tensor gw = conv_grouped_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {

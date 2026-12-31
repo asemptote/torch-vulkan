@@ -10,6 +10,24 @@
 [ForceInline]
 T unary_op(int op, T x)
 {
+#if defined(IS_FLOAT)
+    // sinh, cosh and tanh (correctly rounded, #54), and the tanh in mish and
+    // gelu's tanh form, through one call: each call of these is inlined whole,
+    // and a pipeline's compile time grows with the whole switch, whichever op
+    // it runs (float64's took twice as long with a call per case, M148)
+    if (op == UNARY_SINH || op == UNARY_COSH || op == UNARY_TANH || op == UNARY_MISH || op == UNARY_GELU_TANH)
+    {
+        T arg = x;
+        if (op == UNARY_MISH)  // (log1p(e^x) overflows to x * tanh(inf) = x, as the CPU's)
+            arg = m_log1p_cr(m_exp_cr(x));
+        else if (op == UNARY_GELU_TANH)
+            arg = LIT(0.7978845608028654) * (x + LIT(0.044715) * (x * x * x));  // (the CPU's order)
+        T h = m_hyp_cr(arg, op == UNARY_SINH ? 0 : op == UNARY_COSH ? 1 : 2);
+        if (op == UNARY_MISH) return x * h;
+        if (op == UNARY_GELU_TANH) return T(0.5) * x * (T(1) + h);
+        return h;
+    }
+#endif
     switch (op)
     {
     case UNARY_NEG: return -x;
@@ -44,7 +62,6 @@ T unary_op(int op, T x)
     case UNARY_LOG: return m_log_cr(x);
     case UNARY_SIN: return m_sin(x);
     case UNARY_COS: return m_cos(x);
-    case UNARY_TANH: return m_tanh_cr(x);
     case UNARY_SIGMOID: return m_sigmoid(x);
     case UNARY_EXP2: return m_exp2_cr(x);
     case UNARY_LOG2: return m_log2_cr(x);
@@ -52,8 +69,6 @@ T unary_op(int op, T x)
     case UNARY_ASIN: return m_asin(x);
     case UNARY_ACOS: return m_acos(x);
     case UNARY_ATAN: return m_atan(x);
-    case UNARY_SINH: return m_sinh_cr(x);
-    case UNARY_COSH: return m_cosh_cr(x);
     case UNARY_ASINH: return m_asinh(x);
     case UNARY_ACOSH: return m_acosh(x);
     case UNARY_ATANH: return m_atanh(x);
@@ -66,16 +81,11 @@ T unary_op(int op, T x)
     case UNARY_LGAMMA: return m_lgamma(x);
     case UNARY_DIGAMMA: return m_digamma(x);
     case UNARY_SINC: return m_sinc(x);
-    // (activations as the CPU's formulas, #54: x / (1 + e^-x), and mish's
-    // log1p(e^x), which overflows to x * tanh(inf) = x as the CPU's does;
-    // with the exp, log1p and expm1 ops' correctly rounded functions)
+    // (activations as the CPU's formulas, #54: x / (1 + e^-x) and the rest,
+    // with the exp, log1p and expm1 ops' correctly rounded functions; mish
+    // and gelu's tanh form are above)
     case UNARY_SILU: return m_div(x, T(1) + m_exp_cr(-x));
-    case UNARY_MISH: return x * m_tanh_cr(m_log1p_cr(m_exp_cr(x)));
     case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf_cr(x * LIT(0.7071067811865476)));
-    case UNARY_GELU_TANH: {
-        T inner = LIT(0.7978845608028654) * (x + LIT(0.044715) * (x * x * x));  // (the CPU's order)
-        return T(0.5) * x * (T(1) + m_tanh_cr(inner));
-    }
     case UNARY_LOG_SIGMOID: return -m_softplus(-x);
     case UNARY_SOFTPLUS: {  // beta = alpha, threshold = beta
         T b = T(alpha()), bx = b * x;

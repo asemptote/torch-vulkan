@@ -514,3 +514,124 @@ double log1p_cr64(double x)
                                      : td_add(cr64_ln(a.x, true), double3(d.x, d.y, 0.0l));
     return cr64_round3(st.x, st.y, st.z);
 }
+
+// ---------------------------------------------------------------- sinh, cosh, tanh
+
+// a / b for double-doubles, b > 0, about 2^-100 relative: a.x / b.x from the
+// GPU's reciprocal (a few ulps off), then a second term from the residual
+// (a.x - p.x is exact: p.x is within a few ulps of a.x)
+double2 dd_div(double2 a, double2 b)
+{
+    double rb = 1.0l / b.x;
+    double q = a.x * rb;
+    double2 p = cr64_two_prod(q, b.x);
+    double r = (((a.x - p.x) - p.y) + a.y) - q * b.y;
+    return cr64_fast_two_sum(q, r * rb);
+}
+
+// a / b for triple-doubles, b > 0, about 2^-150 relative: four quotient
+// terms, each from the exact-enough residual of the ones before
+double3 td_div(double3 a, double3 b)
+{
+    double q0 = a.x / b.x;
+    double3 r = td_add(a, -td_mul(double3(q0, 0.0l, 0.0l), b));
+    double q1 = r.x / b.x;
+    r = td_add(r, -td_mul(double3(q1, 0.0l, 0.0l), b));
+    double q2 = r.x / b.x;
+    r = td_add(r, -td_mul(double3(q2, 0.0l, 0.0l), b));
+    return td_add(td_renorm(q0, q1, q2), double3(r.x / b.x, 0.0l, 0.0l));
+}
+
+// e^x - 1 for 2^-27 <= x <= 40 as a double-double, about 2^-78 relative:
+// expm1's fast path, 2^e (T (1 + q) - 2^-e), with the scaling by 2^e (e <= 58)
+// done before rounding
+double2 cr64_expm1_dd(double x)
+{
+    double kf = floor(x * cr64_d(CR64_EXP_C[4]) + 0.5l);
+    int k = int(kf);
+    int e = k >> 12;
+    double sub = bit_cast<double>(uint64_t(1023 - e) << 52), s = bit_cast<double>(uint64_t(1023 + e) << 52);
+    double2 t = cr64_exp_t((k >> 6) & 63, k & 63);
+    double2 q = cr64_expm1_q(cr64_exp_reduce(x, kf, false).xy);
+    double2 d = dd_add_quick(dd_add_quick(cr64_two_sum(t.x, -sub), double2(t.y, 0.0l)), dd_mul(t, q));
+    return d * s;
+}
+
+// the same as a triple-double, about 2^-130 relative (the series on x for
+// x < 2^-10, where T e^r - 1 cancels)
+double3 cr64_expm1_td(double x)
+{
+    if (x < 9.765625e-4l) return cr64_expm1_slow(x);
+    double kf = floor(x * cr64_d(CR64_EXP_C[4]) + 0.5l);
+    int k = int(kf);
+    int e = k >> 12;
+    double sub = bit_cast<double>(uint64_t(1023 - e) << 52), s = bit_cast<double>(uint64_t(1023 + e) << 52);
+    double3 y = td_mul(cr64_exp_t3((k >> 6) & 63, k & 63), cr64_exp_w(cr64_exp_reduce(x, kf, true)));
+    return td_add(y, double3(-sub, 0.0l, 0.0l)) * s;
+}
+
+// (e^a + sgn e^-a) / 2 for 40 < a <= 711: e^a / 2 by exp's paths (k - 4096:
+// the exponent one less), with e^a 2^-e = y. e^-a / 2 is under 2^-115 of
+// e^a / 2, inside the fast path's rounding test; the slow path adds it, as
+// sgn / (y 2^2e) next to y, since a value of e^a / 2 that close to a
+// rounding boundary is not ruled out.
+double cr64_exp_half(double a, double sgn)
+{
+    double kf = floor(a * cr64_d(CR64_EXP_C[4]) + 0.5l);
+    int k = int(kf);
+    int e = k >> 12;  // e in [57, 1025]
+    bool ok;
+    double res = cr64_exp_tail(cr64_exp_reduce(a, kf, false).xy, k - 4096, ok);
+    if (ok) return res;
+    double3 y = td_mul(cr64_exp_t3((k >> 6) & 63, k & 63), cr64_exp_w(cr64_exp_reduce(a, kf, true)));
+    if (e <= 80)  // (beyond, 2^-2e is far below the triple's precision)
+        y = td_add(y, double3(sgn * (1.0l / y.x) * bit_cast<double>(uint64_t(1023 - 2 * e) << 52), 0.0l, 0.0l));
+    return cr64_round(y, e - 1, 0.0l, ok);
+}
+
+// sinh (kind 0), cosh (1) and tanh (2) in one body, as _cr32.slang's three
+// (M147, M148), with u = e^b - 1, b = |x| (2|x| for tanh), w = 1 + u:
+//   sinh = (u + u / w) / 2, cosh = (w + 1 / w) / 2, tanh = u / (u + 2),
+// that is P + N / D, halved for sinh and cosh. One body, not three: every
+// call is inlined whole, and the AMD driver's compile time grows with the
+// whole module, whichever op a pipeline runs (M148). |x| < 2^-27 gives x
+// (sinh, tanh) or 1 (cosh); sinh and cosh beyond 40 go to cr64_exp_half;
+// tanh from 19.1 is 1 (1 - tanh x < 2^-54 from 19.06).
+double hyp_cr64(double x, int kind)
+{
+    double a = abs(x);
+    if (isnan(x)) return x + x;
+    if (a < 7.450580596923828125e-9l) return kind == 1 ? 1.0l : x;  // x^3/6, x^3/3, x^2/2: under half an ulp
+    double r;
+    if (kind == 2 && a >= 19.1l) r = 1.0l;
+    else if (kind != 2 && a > 711.0l) r = f64_inf();
+    else if (kind != 2 && a > 40.0l) r = cr64_exp_half(a, kind == 1 ? 1.0l : -1.0l);
+    else
+    {
+        double b = kind == 2 ? a + a : a;
+        double h = kind == 2 ? 1.0l : 0.5l;
+        double2 u = cr64_expm1_dd(b);
+        double2 w = dd_add(double2(1.0l, 0.0l), u);
+        double2 n = kind == 1 ? double2(1.0l, 0.0l) : u;
+        double2 d = kind == 2 ? dd_add(double2(2.0l, 0.0l), u) : w;
+        double2 q = dd_div(n, d);
+        double2 s = kind == 2 ? q : dd_add(kind == 0 ? u : w, q);
+        bool ok;
+        r = cr64_round_any(s * h, 5.29395592033937977e-23l, ok);  // 2^-74
+        if (!ok)
+        {
+            double3 ut = cr64_expm1_td(b);
+            double3 wt = td_add(double3(1.0l, 0.0l, 0.0l), ut);
+            double3 nt = kind == 1 ? double3(1.0l, 0.0l, 0.0l) : ut;
+            double3 dt = kind == 2 ? td_add(double3(2.0l, 0.0l, 0.0l), ut) : wt;
+            double3 qt = td_div(nt, dt);
+            double3 st = (kind == 2 ? qt : td_add(kind == 0 ? ut : wt, qt)) * h;
+            r = cr64_round3(st.x, st.y, st.z);
+        }
+    }
+    return kind == 1 || x >= 0.0l ? r : -r;
+}
+
+double sinh_cr64(double x) { return hyp_cr64(x, 0); }
+double cosh_cr64(double x) { return hyp_cr64(x, 1); }
+double tanh_cr64(double x) { return hyp_cr64(x, 2); }
