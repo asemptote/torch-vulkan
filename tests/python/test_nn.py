@@ -512,6 +512,47 @@ def test_conv_pointwise_weight_grad_16bit(dtype, n, cin, cout, size):
     check(got, want.to(dtype), rtol=torch.finfo(dtype).eps, atol=1e-2)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=str)
+@pytest.mark.parametrize("n, c, co, hw, k, pad", [
+    (4, 16, 24, (28, 28), 3, 1),   # 784 positions: the rows route where it is measured faster
+    (2, 128, 64, (14, 13), 3, 1),  # 128 channels, 182 positions
+    (3, 40, 8, (9, 7), 3, 0),      # few positions: columns
+    (2, 5, 7, (20, 20), 5, 2),     # a 5 x 5 kernel
+])
+def test_conv_weight_grad_stride1_against_float64(dtype, n, c, co, hw, k, pad):
+    # 2-D weight gradients at stride 1 by im2col columns or (M233) im2col
+    # rows, whichever this GPU takes (and both, in the subprocess test
+    # below), against float64: within 64 eps of the sum of |x| |g| that
+    # each element of the gradient sums (the two routes sum in different
+    # orders), rounded once for bfloat16
+    torch.manual_seed(0)
+    x = torch.randn(n, c, *hw).to(dtype)
+    w = torch.randn(co, c, k, k).to(dtype)
+    oh, ow = hw[0] + 2 * pad - k + 1, hw[1] + 2 * pad - k + 1
+    g = torch.randn(n, co, oh, ow).to(dtype)
+    args = ([0], [1, 1], [pad, pad], [1, 1], False, [0, 0], 1, [False, True, False])
+    with on_gpu():
+        got = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), *args)[1]
+    x64, g64 = x.double(), g.double()
+    want = torch.ops.aten.convolution_backward(g64, x64, w.double(), *args)[1]
+    mag = torch.ops.aten.convolution_backward(g64.abs(), x64.abs(), w.double(), *args)[1]
+    bound = 64 * torch.finfo(torch.float32).eps * mag
+    if dtype == torch.bfloat16:
+        bound = bound + want.abs() * 2 ** -8
+    err = (got.cpu().double() - want).abs()
+    assert (err <= bound + 1e-30).all(), float((err / bound.clamp_min(1e-300)).max())
+
+
+@pytest.mark.parametrize("rows", ["0", "1"])
+def test_conv_weight_grad_stride1_routes_switched(rows):
+    # the test above with the rows route forced off and on
+    # (TORCH_VK_GW_ROWS_S1), in a subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv_weight_grad_stride1_against_float64"],
+                         env=dict(os.environ, TORCH_VK_GW_ROWS_S1=rows), capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 @pytest.mark.float64
 def test_conv_pointwise_weight_grad_float64():
     x, w = make((3, 12, 8, 5), torch.float64), make((20, 12, 1, 1), torch.float64, 1)

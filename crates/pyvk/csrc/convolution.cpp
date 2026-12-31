@@ -1756,6 +1756,27 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
   return at::bmm(gm, xm.transpose(1, 2)).sum(0).view(wsize);
 }
 
+// Whether a 2-D weight gradient at stride 1, of C input channels and L
+// output positions, that would take im2col columns and one product (float32,
+// and 16-bit without cooperative matrices) takes the rows route below
+// instead (M233). Measured on an Intel HD 530: from 14 x 14 outputs the
+// rows were up to 1.9 times faster (64 channels at 56 x 56: 25.7 ms against
+// 49.1 for a batch of 8), at 7 x 7 slower. On an AMD RDNA GPU only with 128
+// channels or more (128 at 28 x 28: 7.4 ms against 8.9 for 16), slower with
+// 32 or 64. Elsewhere, as M91 measured on the L40S, never.
+// TORCH_VK_GW_ROWS_S1=0 or 1 forces it.
+bool rows_at_stride1(int64_t C, int64_t L) {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_GW_ROWS_S1");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(uint32_t, vendor, vkt_vendor_id());
+  if (vendor == 0x8086) return L >= 100;
+  if (vendor == 0x1002) return L >= 100 && C >= 128;
+  return false;
+}
+
 at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize, at::IntArrayRef stride,
                             const std::vector<std::pair<int64_t, int64_t>>& pad, at::IntArrayRef dilation,
                             int64_t groups) {
@@ -1808,12 +1829,13 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   // (16-bit on cooperative matrices; 16-bit on gemmsg, conv16_gemmsg, takes
   // float32's routes below, for float32's bits)
   bool half = t16 && coop_matmul16(x.scalar_type());
-  if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1)) {
+  if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1 || rows_at_stride1(C, L))) {
     // gw^T [C K, Co] = rows [C K, N L] @ g^T [N L, Co]: conv_forward's rows
     // by shaders/im2col.slang (contiguous writes) and a transposing copy of
     // g, which is C K / Co times smaller than the columns [N L, C K] the
     // product below needs (M91). (Not for 1 x 1 kernels, or float32 at
-    // stride 1, where the product in this order was slower on the L40S.)
+    // stride 1, where the product in this order was slower on the L40S,
+    // except where rows_at_stride1 measured it faster: M233.)
     int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
     at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
     if (im2col_rows(x, rows, NL8, k, stride, pad, dilation, out)) {
