@@ -9,10 +9,13 @@ and more in the tail, where e^(-x^2)'s error grows with x^2.
 
 ## Method (`shaders/_cr32.slang`)
 
-erf and erfc are one function, `erfx_cr32(x, comp)`, so that the unary
-module inlines one body for both (and for the exact gelu, which is the
-CPU's formula over erf): the Taylor series, the exponential and the
-rounding each appear once. For erfc:
+`erfc_cr32(x)` reads erf's table and evaluates its series as erf does
+(`cr32_erf_series`, `cr32_erf_series3`), but is a function of its own,
+called from the unary switch as `[noinline]` like M175's wrappers. A first version made erf and
+erfc one body, `erfx_cr32(x, comp)`, so that the module held one copy of
+the series, the exponential and the rounding; erf and gelu then ran 5 and
+11 % slower, and moving erfc's x^2 and exponential setup into its own
+branch did not recover that, so erf (M149) is unchanged. For erfc:
 
 - x > 10.054194 (0x4120ddfb, the largest x with erfc x >= 2^-150): 0;
   x < -3.8325067 (beyond, 2 - erfc x = erfc |x| < 2^-24, under half an ulp
@@ -47,43 +50,48 @@ incomplete gamma functions' asymptotic series), keep the old float erfc
 
 ## Checks
 
-On the AMD Radeon (Windows), unless stated, with b2072dd (before main's
-M175, which made the correctly rounded wrappers calls; after merging it,
-`test_cr32.py` and the other elementwise test files pass again):
+On the AMD Radeon (Windows), unless stated, with 0b4c6bd:
 
 - every float32 input (`tools/dev/cr32_check.py erfc`, all 256 chunks):
   0 wrong. The reference is the CPU's float64 `math.erfc` rounded to
   float32, with mpmath deciding the 692 inputs near a rounding boundary.
-  erf, now sharing the body, was checked again the same way: 0 wrong;
-- the slow paths alone (both rounding-test bounds set to 1): `test_cr32.py
-  -k erf` passes, and every input from 0x30000000 to 0x4fffffff and from
+  erf, checked again the same way: 0 wrong;
+- the slow paths alone (both rounding-test bounds set to 1, with the
+  shared-body version, whose erfc code is this one's): `test_cr32.py -k erf`
+  passes, and every input from 0x30000000 to 0x4fffffff and from
   0xb0000000 to 0xcfffffff is correct for erfc (all of both series, both
-  saturations and the subnormal results), and the former for erf;
-- on the Intel HD 530 (Linux, Mesa; tree b2072dd, built 30 Dec 23:33),
-  every float32 input again, for erfc and for erf: 0 wrong; the erf, erfc
-  and gelu tests pass;
+  saturations and the subnormal results);
+- on the Intel HD 530 (Linux, Mesa; 0b4c6bd, built 31 Dec 02:30), every
+  float32 input again, for erfc and for erf: 0 wrong; the erf, erfc and gelu
+  tests pass. Each chunk of 2^24 inputs is one dispatch, well under the
+  0.5 s limit (no long-dispatch warning);
 - `test_cr32.py` samples erfc on either side of 1/2, where it reaches 2
   and 0, and around its smallest normal result (x = 9.1945), with the
   ends of the ranges as edge cases.
 
 ## Speed and first use
 
-AMD Radeon (Windows), float32, 2^24 elements, ms, best of 6 rounds of 10,
-three alternating runs (the first and last runs' range):
+AMD Radeon (Windows), float32, 2^24 elements, ms.
 
-| | before (M149) | after |
+erfc, best of 6 rounds of 10, two alternating runs each:
+
+| | main | after |
 |---|--:|--:|
-| erfc, x uniform in (-4, 4) | 35.1-36.6 | 7.3-7.9 |
-| erfc, x uniform in (0, 10) | 17.4-18.2 | 7.9-8.0 |
-| erfc, x ~ N(0, 1) | 40.6-43.3 | 7.3-7.7 |
-| erf, x uniform in (-4, 4) | 4.3-4.4 | 4.5-4.6 |
-| gelu, x ~ N(0, 1) | 4.3-4.5 | 4.8-4.9 |
+| erfc, x uniform in (-4, 4) | 36.2-36.5 | 7.4-7.6 |
+| erfc, x uniform in (0, 10) | 18.2-18.5 | 7.8-8.1 |
+| erfc, x ~ N(0, 1) | 42.6-43.6 | 7.4-7.6 |
 
 erfc is about five times faster (the continued fraction's loop is gone).
-erf and gelu pay 5 and 11 % for the shared body: the call (M175 made the
-correctly rounded wrappers calls), erfc's branches and x^2's product,
-which erf does not need.
 
-The float32 unary module is 1.55 MB of SPIR-V with main's M175 calls. First
-use with the disk cache off and a new module (so the driver's cache
-missed): erfc 1.1 s, erf 1.1 s, exp 1.5 s, abs 1.4 s, tanh 1.6 s.
+erf and gelu, the median of 25 rounds of 10, six alternating runs each
+(the runs' range):
+
+| | main | after |
+|---|--:|--:|
+| erf, x uniform in (-4, 4) | 4.37-4.40 | 4.36-4.39 |
+| gelu, x ~ N(0, 1) | 4.57-4.66 | 4.56-4.63 |
+
+The float32 unary module grows from 1.46 to 1.70 MB of SPIR-V (erfc's body
+and 2,541 more table entries). First use with the disk cache off and a new
+module (so the driver's cache missed): erfc 1.2 s, erf 1.0 s, against exp
+1.7 s, abs 1.6 s and tanh 1.7 s in the same build.
