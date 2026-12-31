@@ -8,7 +8,9 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 namespace vk {
@@ -134,6 +136,65 @@ void launch_dims(const char* kernel, const std::vector<uint32_t>& spec, const St
   });
 }
 
+// 16-bit unary and binary kernels over one contiguous run (after merging
+// dims) of a multiple of 4 values, every operand present 8-byte aligned and
+// not broadcast: their f16v and bf16v versions, which take four values per
+// access (shaders/unary.slang, binary.slang; M243). The same conversions and
+// bits. On by default where measured faster: Intel (the HD 530); others keep
+// the one-value kernels until measured (AMD, NVIDIA). TORCH_VK_VEC16=1 (0)
+// turns them on (off) everywhere.
+bool vector16_on() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_VEC16");
+    if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
+    return vkt_vendor_id() == 0x8086;
+  }());
+  return on;
+}
+
+template <size_t K>
+bool vector16(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
+              std::array<int64_t, K>& itemsize) {
+  std::string_view name(kernel);
+  if (K != 3 || !(name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
+      dims.ndim() != 1 || dims.size[0] % 4 != 0 || dims.size[0] / 4 >= (int64_t(1) << 31) || !vector16_on()) {
+    return false;
+  }
+  for (size_t k = 0; k < K; ++k) {
+    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % 8 != 0 || itemsize[k] != 2)) {
+      return false;
+    }
+  }
+  dims.size[0] /= 4;
+  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? 8 : itemsize[k];
+  return true;
+}
+
+// A contiguous copy (move.slang's MOVE_COPY) of 1-, 2- or 4-byte elements,
+// one run after merging dims: as the widest elements, up to 16 bytes, that
+// its length and both operands' addresses allow (a bfloat16 clone as uint4s,
+// eight values per access; M243). Where vector16_on().
+template <size_t K>
+const char* move_wide(const char* kernel, const std::vector<uint32_t>& spec, StridedDims<K>& dims,
+                      const std::array<uint64_t, K>& base, std::array<int64_t, K>& itemsize) {
+  std::string_view name(kernel);
+  if (K != 3 || !(name == "move_b1" || name == "move_b2" || name == "move_b4") || spec.size() != 1 ||
+      spec[0] != op::MOVE_COPY || dims.ndim() != 1 || base[2] != 0 || dims.stride[0][0] != 1 ||
+      dims.stride[0][1] != 1 || !vector16_on()) {
+    return nullptr;
+  }
+  int64_t bytes = dims.size[0] * itemsize[0];
+  for (int64_t w : {16, 8, 4}) {
+    if (w > itemsize[0] && bytes % w == 0 && base[0] % w == 0 && base[1] % w == 0 &&
+        bytes / w < (int64_t(1) << 31)) {
+      dims.size[0] = bytes / w;
+      itemsize[0] = itemsize[1] = w;
+      return w == 16 ? "move_b16" : w == 8 ? "move_b8" : "move_b4";
+    }
+  }
+  return nullptr;
+}
+
 template <size_t K>
 void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::array<const at::Tensor*, K>& ops,
             c10::ArrayRef<uint64_t> bits) {
@@ -147,7 +208,16 @@ void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::ar
     base[k] = !ops[k] ? 0 : k == 0 ? gpu_address_out(*ops[k]) : gpu_address(*ops[k]);
     itemsize[k] = ops[k] ? ops[k]->itemsize() : 0;
   }
-  launch_dims<K>(kernel, spec, plan_operands<K>(out, ops), base, itemsize, bits);
+  StridedDims<K> dims = plan_operands<K>(out, ops);
+  if (const char* wide = move_wide<K>(kernel, spec, dims, base, itemsize)) {
+    launch_dims<K>(wide, spec, dims, base, itemsize, bits);
+    return;
+  }
+  if (vector16<K>(kernel, dims, base, itemsize)) {
+    launch_dims<K>((std::string(kernel) + "v").c_str(), spec, dims, base, itemsize, bits);
+    return;
+  }
+  launch_dims<K>(kernel, spec, dims, base, itemsize, bits);
 }
 
 struct Copy8Layout {
