@@ -342,6 +342,13 @@ bool gemv4_everywhere() {
   return all;
 }
 
+namespace {
+thread_local bool batch_invariant = false;
+}  // namespace
+BatchInvariantProducts::BatchInvariantProducts() : prev_(batch_invariant) { batch_invariant = true; }
+BatchInvariantProducts::~BatchInvariantProducts() { batch_invariant = prev_; }
+bool batch_invariant_products() { return batch_invariant; }
+
 bool use_gemv4(at::ScalarType t, int64_t ncol) {
   // By default everywhere but for single float32 vectors on NVIDIA and AMD
   // GPUs, where gemv.slang reads near the memory's bandwidth already
@@ -433,7 +440,7 @@ bool gemm_vectors(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c,
                   double alpha, double beta) {
   int64_t batch = c.size(0), m = c.size(1), n = c.size(2), k = a.size(2);
   at::ScalarType t = c.scalar_type();
-  if (!use_gemv4(t, std::min(m, n)) || batch != 1 || k == 0 || a.scalar_type() != t || b.scalar_type() != t ||
+  if (!use_gemv4(t, std::min(m, n)) || batch != 1 || batch_invariant_products() || k == 0 || a.scalar_type() != t || b.scalar_type() != t ||
       (t != at::kFloat && t != at::kHalf && t != at::kBFloat16)) {
     return false;
   }
