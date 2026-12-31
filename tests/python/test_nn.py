@@ -325,6 +325,18 @@ DW2D_CASES = [
 ]
 
 
+# (N, C, H, W, K, padding, dtype) for the input's gradient at stride 2
+DW2DX_CASES = [
+    (2, 3, 12, 13, 3, (1, 1), "float32"), (1, 2, 11, 10, 3, (0, 0), "float32"),
+    (2, 3, 15, 14, 3, (1, 0), "float32"), (1, 3, 9, 17, 3, (2, 3), "float32"),
+    (2, 3, 16, 16, 5, (2, 2), "float32"), (1, 2, 13, 11, 5, (1, 3), "float32"),
+    (2, 3, 17, 16, 7, (3, 3), "float32"), (1, 2, 12, 15, 7, (0, 2), "float32"),
+    (1, 2, 4, 3, 3, (3, 3), "float32"), (2, 2, 33, 29, 3, (1, 1), "float32"),
+    (2, 3, 14, 11, 3, (1, 1), "float16"), (2, 3, 13, 15, 3, (1, 0), "bfloat16"),
+    (1, 3, 12, 12, 5, (2, 1), "bfloat16"), (1, 3, 11, 10, 7, (3, 3), "float16"),
+]
+
+
 def dw2d_outputs():
     """For each of the DW2D_CASES' outputs on vk, the inputs' gradients of
     stride-1 cases (depthwise convolutions of the output's gradient by the
@@ -350,6 +362,20 @@ def dw2d_outputs():
     w[1, 0, 0, 0] = float("inf")
     w[2, 0, 2, 1] = float("nan")
     outs.append(F.conv2d(x.to("vk"), w.to("vk"), None, 1, 1, 1, 4).cpu())
+    # The input's gradient at stride 2 (dw2dx.slang, M237): odd and even
+    # sizes, padding 0 to 3 (both parities, each axis), the three K, 16-bit,
+    # many blocks a plane, and an infinite and a NaN weight.
+    for n, c, h, w_, k, (ph, pw), dt in DW2DX_CASES:
+        dtype = getattr(torch, dt)
+        x = torch.empty((n, c, h, w_), dtype=dtype, device="vk")
+        w = make((c, 1, k, k), torch.float32, 1)
+        if dt == "float32" and k == 3 and (ph, pw) == (1, 1):
+            w[0, 0, 1, 2] = float("inf")
+            w[1, 0, 2, 0] = float("nan")
+        ho, wo = (h + 2 * ph - k) // 2 + 1, (w_ + 2 * pw - k) // 2 + 1
+        g = make((n, c, ho, wo), torch.float32, 2).to(dtype).to("vk")
+        args = (None, [2, 2], [ph, pw], [1, 1], False, [0, 0], c, [True, False, False])
+        outs.append(torch.ops.aten.convolution_backward(g, x, w.to(dtype).to("vk"), *args)[0].cpu())
     for t in outs:
         data = t.contiguous().view(torch.uint8).numpy().tobytes()
         print(t.dtype, tuple(t.shape), hashlib.sha256(data).hexdigest())
@@ -359,22 +385,28 @@ def test_conv_depthwise2d_bit_identical():
     # 2-D depthwise convolutions in strips (shaders/dw2d.slang, M235; on
     # Intel GPUs by default) give dwconv.slang MODE 0's results bit for bit,
     # forward and the stride-1 input's gradient, whatever the dtype, sizes,
-    # padding (negative included) or bias; and dw2d.slang does run with
+    # padding (negative included) or bias; dw2dx.slang (M237) gives MODE 4's
+    # stride-2 input's gradient bit for bit; and both do run with
     # TORCH_VK_DW2D=1. Each route in a subprocess.
     script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
               "import test_nn as t\n"
               "t.dw2d_outputs()\n"
               "print('ok')\n")
     got = []
+    lines = len(DW2D_CASES) + 6 + len(DW2DX_CASES)
     for on in ("0", "1"):
+        # MODE 4 for the input's gradient at stride 2 (the default on AMD and
+        # Intel), so that dw2dx.slang is checked against it everywhere.
         out = subprocess.run([sys.executable, "-c", script],
-                             env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_TRACE="1"),
+                             env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_TRACE="1",
+                                      TORCH_VK_DW_INPUT_GRAD="block"),
                              capture_output=True, text=True, timeout=600)
         assert out.returncode == 0, out.stderr[-2000:]
         assert last_line(out.stdout) == "ok"
-        launches = out.stderr.count("[torch_vulkan] dw2d_")
-        assert (launches > 0) == (on == "1"), out.stderr[-2000:]
-        got.append(out.stdout.splitlines()[-len(DW2D_CASES) - 6:-1])
+        for kernel in ("dw2d_", "dw2dx_"):
+            launches = out.stderr.count("[torch_vulkan] " + kernel)
+            assert (launches > 0) == (on == "1"), (kernel, out.stderr[-2000:])
+        got.append(out.stdout.splitlines()[-lines - 1:-1])
     for other in got[1:]:
         for i, (a, b) in enumerate(zip(got[0], other, strict=True)):
             assert a == b, (i, a, b)
