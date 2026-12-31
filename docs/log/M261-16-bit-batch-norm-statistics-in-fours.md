@@ -72,5 +72,4 @@ total (±5 ms a round). The per-op table is the steadier measure.
 - Planes of 7² (L = 49): 12 of MobileNetV2's 52 batch norms. They stay one
   value a thread, since a group of four would straddle two channels.
 - float32's moments at large planes (14.6 GB/s, from Welford's division
-  per value) still needs a
-  proposal.
+  per value) still need a proposal.
