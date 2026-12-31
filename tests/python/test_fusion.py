@@ -61,11 +61,13 @@ def new_gelu(x):  # (GPT-2's, as Hugging Face writes it: seven element-wise ops)
     return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
 
-@pytest.mark.parametrize("vendor, env, fused", [(0x1002, "", True), (0x10DE, "", True), (0x8086, "", False),
-                                                (0x8086, "1", True), (0x1002, "0", False)])
+@pytest.mark.parametrize("vendor, env, fused", [(0x1002, "", True), (0x10DE, "", True), (0x8086, "", True),
+                                                (0x5143, "", False), (0x5143, "1", True), (0x1002, "0", False)])
 def test_eager_where_fusion_does_not_pay(made, monkeypatch, vendor, env, fused):
     monkeypatch.setenv("TORCH_VK_FUSION", env)
     monkeypatch.setattr(_fusion._native, "vendor_id", lambda: vendor)
+    # (no vendor runs eagerly now, Intel's included since M250: a stand-in)
+    monkeypatch.setattr(_fusion, "_EAGER_VENDORS", {0x5143})
     x = torch.randn(4, 96, device="vk")
     assert _fusion.fusion_pays([x]) == fused
     y = torch.compile(new_gelu, backend="vk")(x)

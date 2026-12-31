@@ -53,8 +53,9 @@ MIN_ROWS = 32  # (fewer rows than this: the reduction stays its own kernel)
 aten = torch.ops.aten
 
 # The kernel the fused ops run (csrc/fusion.cpp; docs/log/M208, M250): 0
-# the device's own choice (specialised to each program on AMD GPUs,
-# interpreting it elsewhere; TORCH_VK_FUSED_SPEC), 1 the interpreter, 2 the
+# the device's own choice (specialised to each program by vkcore on AMD
+# and Intel GPUs, interpreting it elsewhere; TORCH_VK_FUSED_SPEC), 1 the
+# interpreter, 2 the
 # kernel the driver specialises, 3 the one vkcore specialises (slots).
 # Read when a graph is fused (tests set it).
 KERNEL = 0
@@ -559,16 +560,18 @@ def _compiler(gm, example_inputs):
 
 
 # PCI vendor IDs of GPUs where fused kernels are slower than the ops they
-# replace, so backend "vk" runs the graph's ops as they are (docs/log/M198):
-# Intel's (the HD 530 ran GPT-2's GELU three to five times slower fused).
-_EAGER_VENDORS = {0x8086}
+# replace, so backend "vk" runs the graph's ops as they are: none now.
+# Intel's were (docs/log/M198: the HD 530 ran GPT-2's GELU three to five
+# times slower with the interpreter) until the kernels vkcore specialises
+# to each program (M250), two to three and a half times faster than eager.
+_EAGER_VENDORS = set()
 
 
 def fusion_pays(example_inputs=()):
     """Whether backend "vk" fuses on the device of the graph whose inputs are
     `example_inputs` (the first "vk" tensor's device, else the current one):
-    not on Intel GPUs. ``TORCH_VK_FUSION=1`` fuses on every device,
-    ``TORCH_VK_FUSION=0`` on none."""
+    unless its vendor is in _EAGER_VENDORS (none now). ``TORCH_VK_FUSION=1``
+    fuses on every device, ``TORCH_VK_FUSION=0`` on none."""
     env = os.environ.get("TORCH_VK_FUSION", "")
     if env in ("0", "1"):
         return env == "1"

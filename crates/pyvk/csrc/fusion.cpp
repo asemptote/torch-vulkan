@@ -72,9 +72,9 @@ std::vector<uint32_t> op_set(at::IntArrayRef program) {
 // kernel specialised to it by the driver (PROG=spec, docs/log/M208), 3 the
 // kernel unrolled into slots and specialised to it by vkcore before the
 // driver sees it (PROG=slots, M250); 0 chooses. TORCH_VK_FUSED_SPEC=0, 1
-// or 2 chooses 1, 2 or 3 everywhere; otherwise PROG=spec on AMD GPUs, where
-// it was measured (on Intel's HD 530 the driver does not unroll the op loop,
-// and the other GPUs have not been timed), the interpreter elsewhere.
+// or 2 chooses 1, 2 or 3 everywhere; otherwise PROG=slots on AMD and Intel
+// GPUs, where it was measured (an AMD iGPU and the HD 530: M250), the
+// interpreter elsewhere (NVIDIA, Mali and lavapipe have not been timed).
 int64_t fused_kernel(int64_t kernel) {
   TORCH_CHECK(kernel >= 0 && kernel <= 3, "fused kernels: kernel ", kernel, " is not 0, 1, 2 or 3");
   if (kernel != 0) return kernel;
@@ -86,8 +86,8 @@ int64_t fused_kernel(int64_t kernel) {
     return int64_t{2};
   }();
   if (env != 0) return env;
-  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
-  return amd ? 2 : 1;
+  VK_PER_DEVICE(bool, measured, vkt_vendor_id() == 0x1002 || vkt_vendor_id() == 0x8086);
+  return measured ? 3 : 1;
 }
 
 // The specialisation constants of shaders/_fused.slang's PROG=spec and slots: op_set's

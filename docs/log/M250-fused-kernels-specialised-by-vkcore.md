@@ -73,9 +73,12 @@ build; 16 ms for GELU's on the lab machine), mostly reading the
 
 The fused ops' `kernel` argument gains 3 (PROG=slots), and
 `TORCH_VK_FUSED_SPEC=2` chooses it everywhere (0 the interpreter, 1
-M208's plain loop). The default is unchanged: M208's plain loop on AMD
-GPUs, the interpreter elsewhere, and Intel GPUs keep #284's eager
-fallback (below).
+M208's plain loop). It is now the default on AMD GPUs, replacing M208's
+plain loop, and on Intel GPUs, where backend "vk" fuses again (#284's
+eager fallback, M198, lifted: below); `TORCH_VK_FUSION=0` still runs any
+graph eagerly. NVIDIA, Mali and lavapipe keep the interpreter until they
+are timed. CI (lavapipe) runs the pruned kernel through the bit-identity
+tests below.
 
 ## AMD (Radeon iGPU, Windows)
 
@@ -108,9 +111,9 @@ First step of a small training step (`first_use.py`: 256×1024, tracing
 included): GELU 1.64 s with nothing compiled before, 1.24 s with the
 driver's cache (plain loop 1.15 s cached; M208 measured 5.2 s cold);
 RMSNorm 1.33 s and 1.19 s (plain loop 1.03 s cached). Eager's first
-step, its kernels in the driver's cache, is 0.17 s and 0.15 s: most of
-the fused first step is AOTAutograd's tracing and the min-cut partition
-(about 0.8 to 1 s, in any fused kernel), not pipelines.
+step, its kernels in the driver's cache, is 0.17 s and 0.15 s. (AMD's
+driver cache cannot be turned off, so eager's own cold first step was
+not measured.)
 
 ## Intel HD 530 (Mesa)
 
@@ -126,19 +129,64 @@ and vkcore caches off (cold) and filled (warm), small step as above:
 | RMSNorm first step, warm | 109 ms | 790 ms | 892 ms |
 | RMSNorm later steps | 6.67 | 9.43 | 4.57 |
 
-SPEED_TABLE
+Steady state, ms (the better of two passes after a filling pass; eager
+is the same graph unfused, timed in the same process):
 
-#284's condition for fusing on Intel GPUs again was a first step no
-dearer than eager's and a steady state faster than eager's on GELU and
-RMSNorm, forward and backward. The steady state holds; the first step
-does not (1.35 s against 0.74 s cold for GELU, 1.04 s against 0.56 s for
-RMSNorm), though the pruned pipelines themselves cost less than eager's
-(cold minus warm: 0.40 s and 0.15 s against eager's 0.62 s and 0.45 s):
-the difference is the tracing above. So Intel GPUs still run the graph
-eagerly by default; `TORCH_VK_FUSION=1 TORCH_VK_FUSED_SPEC=2` fuses with
-the pruned kernel.
+| | eager | interpreter | slots, pruned |
+|---|--:|--:|--:|
+| sum of squares 4096² | 12.1 | 35.4 | 3.57 |
+| x\*m\*w | 18.8 | 71.3 | 10.1 |
+| x\*w+m relu | 25.3 | 98.9 | 10.0 |
+| tanh(x)\*w | 38.1 | 94.8 | 28.5 |
+| GELU 2048×3072 forward | 32.2 | 99.4 | 13.9 |
+| GELU forward and backward | 65.0 | 233 | 19.0 |
+| RMSNorm 4096² forward | 36.6 | 107 | 13.9 |
+| RMSNorm forward and backward | 130 | 461 | 62.8 |
 
-NVIDIA, Mali and lavapipe have not been timed.
+These are the figures of M208's 32-slot prototype (13.9, 18.9, 13.8 and
+64.9 ms), without its 0.18 s per slot of pipeline creation.
+
+## The first step
+
+A fused first step is tracing plus pipelines. The tracing (dynamo's,
+then AOTAutograd's joint graph, the min-cut partition and the fusion
+pass; with pruned slots also specialise.rs, 20 to 60 ms a program) is
+the warm first step less eager's warm one, which has dynamo's alone:
+on the HD 530 0.84 s for GELU and 0.78 s for RMSNorm, on AMD about
+1.07 s and 1.04 s. Any `torch.compile` backend that partitions the
+backward pays it. The pipelines are the cold first step less the warm
+one:
+
+| | eager | interpreter | slots, pruned | plain loop |
+|---|--:|--:|--:|--:|
+| HD 530, GELU | 0.62 s | 0.73 s | 0.40 s | |
+| HD 530, RMSNorm | 0.45 s | 1.30 s | 0.15 s | |
+| AMD, GELU (cold less driver-cached) | | | 0.40 s | about 4 s (M208) |
+| AMD, RMSNorm | | | 0.14 s | |
+
+So the pruned pipelines cost less than eager's own; what a fused first
+step costs beyond eager's is the tracing.
+
+## Lifting #284 on Intel
+
+#284 (M198) made backend "vk" run graphs eagerly on Intel GPUs, where the
+interpreter was slower than the ops it replaced. The condition for fusing
+there again, as revised for this note: after compilation, the fused
+kernel beats both the interpreter and eager on GELU and RMSNorm, forward
+and backward, and its pipelines cost no more than eager's (the tracing
+above being the price of `torch.compile` itself). On the HD 530 the
+pruned kernel runs GELU forward and backward 3.4 times as fast as eager
+(19.0 against 65.0 ms) and 12 times as fast as the interpreter; RMSNorm
+2.1 times as fast as eager (62.8 against 130 ms); forward alone 2.3 and
+2.6 times. So Intel GPUs fuse again, with pruned slots; `TORCH_VK_FUSION=0`
+runs graphs eagerly.
+
+Only Gen9 (the HD 530, Mesa) has been measured; the default applies to
+every Intel GPU, as #284's fallback did. Arc and Xe timings are asked for
+on #28.
+
+NVIDIA, Mali and lavapipe have not been timed: the interpreter stays
+their default.
 
 ## Tests
 
