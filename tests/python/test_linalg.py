@@ -170,7 +170,10 @@ def test_solve_triangular_routes(route):
 
     if any(k in os.environ for k in route):
         pytest.skip("the switch is set: the tests above take that route already")
-    sel = "test_solve_triangular or test_lu_factor_solve_inv or test_cholesky or test_lu_solve_small"
+    # (not this test, which "test_solve_triangular" names too: each run of it
+    # would start the solve tests again for every route whose switch it lacks)
+    sel = ("(test_solve_triangular or test_lu_factor_solve_inv or test_cholesky or test_lu_solve_small)"
+           " and not test_solve_triangular_routes")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k", sel],
                          env=dict(os.environ, **route), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
