@@ -111,6 +111,19 @@ def test_activations_as_the_cpus_formulas():
         assert_bitwise(g_, w)
 
 
+def test_gelu_as_the_cpus_formula():
+    # gelu = 0.5 x (1 + erf(x / sqrt(2))), x times the float 1/sqrt(2) as the
+    # CPU computes it, bitwise against that formula with vk's own (correctly
+    # rounded) erf (M149)
+    g = torch.Generator().manual_seed(7)
+    x = torch.cat([torch.empty(1 << 15).uniform_(-8, 8, generator=g), torch.randn(1 << 12, generator=g),
+                   torch.tensor([0.0, -0.0, 100.0, -100.0, 1e-30, -1e-30])])
+    vx = x.to("vk")
+    with on_gpu():
+        e = torch.erf(vx * 0.7071067811865476).cpu()
+        got = F.gelu(vx)
+    assert_bitwise(got, 0.5 * x * (1 + e))
+
 def test_gelu_tanh_as_the_cpus_formula():
     # gelu(approximate="tanh") = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))),
     # the CPU's order of operations, bitwise against that formula with vk's
