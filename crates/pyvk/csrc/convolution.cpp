@@ -807,7 +807,9 @@ struct Dw2dParams {
   uint64_t x, w, y, bias;
   uint32_t planes, C, H, W, Ho, Wo;
   int32_t ph, pw;
-  uint32_t strips, gstride, total, pad_;
+  uint32_t strips, per;
+  float rwo;
+  uint32_t pad_;
 };
 static_assert(sizeof(Dw2dParams) == 80, "must match shaders/dw2d.slang");
 
@@ -843,8 +845,11 @@ at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::
     return {};
   }
   int64_t N = x_in.size(0), Ho = out[0], Wo = out[1];
-  int64_t strips = ceil_div(Ho, kDw2dStrip), total = N * C * strips * Wo;
-  if (total >= (int64_t(1) << 31) || N * C * Ho * Wo >= (int64_t(1) << 31)) return {};
+  int64_t strips = ceil_div(Ho, kDw2dStrip), per = strips * Wo, groups_x = ceil_div(per, int64_t{64});
+  if (per >= (int64_t(1) << 22) || groups_x > 65535 || C > 65535 || N > 65535 ||
+      N * C * Ho * Wo >= (int64_t(1) << 31)) {
+    return {};
+  }
   bool use_bias = bias.has_value() && bias->defined();
   at::Tensor x = x_in.contiguous(), wc = w.contiguous();
   at::Tensor y = at::empty({N, C, Ho, Wo}, x.options());
@@ -863,11 +868,11 @@ at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::
   p.ph = static_cast<int32_t>(pad[0].first);
   p.pw = static_cast<int32_t>(pad[1].first);
   p.strips = static_cast<uint32_t>(strips);
-  p.total = static_cast<uint32_t>(total);
-  uint32_t ngroups = 0;
-  check(vkt_grid_1d(static_cast<uint64_t>(total), &ngroups, &p.gstride));
+  p.per = static_cast<uint32_t>(per);
+  p.rwo = 1.0f / static_cast<float>(Wo);
   dispatch(std::string("dw2d_") + dwconv_label(t) + "_k" + std::to_string(K) + "s" + std::to_string(stride[0]),
-           {use_bias ? 1u : 0u}, p, ngroups);
+           {use_bias ? 1u : 0u}, p, static_cast<uint32_t>(groups_x), static_cast<uint32_t>(C),
+           static_cast<uint32_t>(N));
   return y;
 }
 

@@ -318,6 +318,8 @@ DW2D_CASES = [
     (2, 4, 10, 9, 3, 1, 2, True, "float32"), (1, 2, 5, 1, 3, 1, 1, True, "float32"),
     (2, 4, 14, 11, 3, 1, 1, True, "float16"), (2, 4, 13, 15, 3, 2, 1, True, "bfloat16"),
     (1, 3, 12, 12, 5, 1, 2, False, "bfloat16"), (1, 3, 9, 10, 7, 2, 3, True, "float16"),
+    # (strip numbers up to 2^20 in a plane: the kernel's quotients by Wo)
+    (1, 1, 2050, 2047, 3, 1, 1, False, "float32"), (1, 1, 1048580, 3, 3, 1, 1, True, "float32"),
 ]
 
 

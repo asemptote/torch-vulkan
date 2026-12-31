@@ -22,8 +22,12 @@
 // bit. Fused multiply-adds; float16 and bfloat16 sum in float32 and round
 // once (to nearest even).
 //
-// Invocation i (a grid-stride loop) takes column i % Wo of row block i /
-// Wo (rows R b to R b + R - 1, plane by plane).
+// Workgroup (x, c, n) takes strips 64 x to 64 x + 63 of plane (n, c), strip
+// i being column i % Wo of rows R (i / Wo) to R (i / Wo) + R - 1; with
+// i < 2^22 (the host's limit) the quotient comes from a float reciprocal,
+// corrected to the exact one (no integer division: on Intel GPUs these are
+// sequences of dozens of instructions, which bounded MODE 0 and this
+// kernel's first version, docs/log/M235).
 
 #include "_half.slang"
 
@@ -42,8 +46,8 @@ struct Params
     int ph;        // 56  padding before (negative crops)
     int pw;        // 60
     uint strips;   // 64  row blocks per plane: ceil(Ho / R)
-    uint gstride;  // 68  grid stride
-    uint total;    // 72  N C strips Wo
+    uint per;      // 68  strips per plane: strips Wo (< 2^22)
+    float rwo;     // 72  1 / Wo
     uint pad_;     // 76
 };
 
@@ -100,12 +104,21 @@ T st(A f)
 #endif
 }
 
-void strip(uint i)
+void strip(uint i, uint c, uint n)
 {
-    uint ow = i % p.Wo, b = i / p.Wo;
-    uint plane = b / p.strips;
-    uint oh0 = (b - plane * p.strips) * uint(R);
-    uint c = plane % p.C;
+    int b = int(float(i) * p.rwo), ow = int(i) - b * int(p.Wo);
+    if (ow < 0)
+    {
+        b--;
+        ow += int(p.Wo);
+    }
+    else if (ow >= int(p.Wo))
+    {
+        b++;
+        ow -= int(p.Wo);
+    }
+    uint plane = n * p.C + c;
+    uint oh0 = uint(b) * uint(R);
 
     A wk[K * K];
     [ForceUnroll]
@@ -117,7 +130,7 @@ void strip(uint i)
     for (int r = 0; r < R; r++)
         acc[r] = A(0);
 
-    int h0 = int(oh0) * S - p.ph, w0 = int(ow) * S - p.pw;
+    int h0 = int(oh0) * S - p.ph, w0 = ow * S - p.pw;
     bool colok[K];
     [ForceUnroll]
     for (int kw = 0; kw < K; kw++)
@@ -159,15 +172,15 @@ void strip(uint i)
             A v = acc[r];
             if (USE_BIAS != 0)
                 v = v + ld(p.bias[c]);
-            p.y[(plane * p.Ho + oh) * p.Wo + ow] = st(v);
+            p.y[(plane * p.Ho + oh) * p.Wo + uint(ow)] = st(v);
         }
     }
 }
 
 [shader("compute")]
 [numthreads(WG, 1, 1)]
-void main(uint3 id: SV_DispatchThreadID)
+void main(uint3 id: SV_DispatchThreadID, uint3 gid: SV_GroupID)
 {
-    for (uint i = id.x; i < p.total; i += p.gstride)
-        strip(i);
+    if (id.x < p.per)
+        strip(id.x, gid.y, gid.z);
 }
