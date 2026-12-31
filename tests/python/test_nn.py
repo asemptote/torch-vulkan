@@ -355,24 +355,26 @@ def test_conv_depthwise2d_bit_identical():
     # 2-D depthwise convolutions in strips (shaders/dw2d.slang, M235; on
     # Intel GPUs by default) give dwconv.slang MODE 0's results bit for bit,
     # forward and the stride-1 input's gradient, whatever the dtype, sizes,
-    # padding (negative included) or bias; and dw2d.slang does run with
-    # TORCH_VK_DW2D=1. Each route in a subprocess.
+    # padding (negative included), bias or outputs per strip (1, 4 and 8);
+    # and dw2d.slang does run with TORCH_VK_DW2D=1. Each route in a
+    # subprocess.
     script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
               "import test_nn as t\n"
               "t.dw2d_outputs()\n"
               "print('ok')\n")
-    got = {}
-    for on in ("0", "1"):
+    got = []
+    for on, strip in [("0", "4"), ("1", "4"), ("1", "1"), ("1", "8")]:
         out = subprocess.run([sys.executable, "-c", script],
-                             env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_TRACE="1"),
+                             env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_DW2D_STRIP=strip, TORCH_VK_TRACE="1"),
                              capture_output=True, text=True, timeout=600)
         assert out.returncode == 0, out.stderr[-2000:]
         assert last_line(out.stdout) == "ok"
         launches = out.stderr.count("[torch_vulkan] dw2d_")
         assert (launches > 0) == (on == "1"), out.stderr[-2000:]
-        got[on] = out.stdout.splitlines()[-len(DW2D_CASES) - 6:-1]
-    for i, (a, b) in enumerate(zip(got["0"], got["1"], strict=True)):
-        assert a == b, (i, a, b)
+        got.append(out.stdout.splitlines()[-len(DW2D_CASES) - 6:-1])
+    for other in got[1:]:
+        for i, (a, b) in enumerate(zip(got[0], other, strict=True)):
+            assert a == b, (i, a, b)
 
 
 def test_subprocesses_reference_on_one_thread():
