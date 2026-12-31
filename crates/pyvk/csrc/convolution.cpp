@@ -825,16 +825,8 @@ bool dw2d_wanted() {
   return intel;
 }
 
-// Outputs per strip (a column) in shaders/dw2d.slang: 4 (docs/log/M235);
-// TORCH_VK_DW2D_STRIP=r (1 to 8) for comparisons.
-uint32_t dw2d_strip() {
-  static const uint32_t r = [] {
-    const char* env = std::getenv("TORCH_VK_DW2D_STRIP");
-    int v = env == nullptr ? 0 : std::atoi(env);
-    return v >= 1 && v <= 8 ? static_cast<uint32_t>(v) : 4u;
-  }();
-  return r;
-}
+// Outputs per strip (a column) in shaders/dw2d.slang (its R).
+constexpr int64_t kDw2dStrip = 4;
 
 // A depthwise convolution x [N, C, H, W] by w [C, 1, K, K] (K = 3, 5 or 7),
 // stride 1 or 2 in both dims, dilation 1, 32-bit offsets, by
@@ -851,8 +843,7 @@ at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::
     return {};
   }
   int64_t N = x_in.size(0), Ho = out[0], Wo = out[1];
-  uint32_t R = dw2d_strip();
-  int64_t strips = ceil_div(Ho, int64_t{R}), total = N * C * strips * Wo;
+  int64_t strips = ceil_div(Ho, kDw2dStrip), total = N * C * strips * Wo;
   if (total >= (int64_t(1) << 31) || N * C * Ho * Wo >= (int64_t(1) << 31)) return {};
   bool use_bias = bias.has_value() && bias->defined();
   at::Tensor x = x_in.contiguous(), wc = w.contiguous();
@@ -875,9 +866,8 @@ at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::
   p.total = static_cast<uint32_t>(total);
   uint32_t ngroups = 0;
   check(vkt_grid_1d(static_cast<uint64_t>(total), &ngroups, &p.gstride));
-  dispatch(std::string("dw2d_") + dwconv_label(t),
-           {use_bias ? 1u : 0u, static_cast<uint32_t>(K), static_cast<uint32_t>(stride[0]), R}, p,
-           ngroups);
+  dispatch(std::string("dw2d_") + dwconv_label(t) + "_k" + std::to_string(K) + "s" + std::to_string(stride[0]),
+           {use_bias ? 1u : 0u}, p, ngroups);
   return y;
 }
 

@@ -1,8 +1,10 @@
 // axis T: f32=float f16=half bf16=uint16_t
+// axis KS: k3s1=int k3s2=int k5s1=int k5s2=int k7s1=int k7s2=int
 //
 // 2-D depthwise convolution (one input and one output channel per group),
-// square K x K kernel (K = 3, 5 or 7), stride S (1 or 2), dilation 1, in
-// strips (M235):
+// square K x K kernel, stride S and dilation 1, in strips (M235); K = 3, 5
+// or 7 and S = 1 or 2 are compiled in (axis KS), so that every loop below
+// unrolls and the window, the weights and the sums stay in registers:
 //
 //   y[n, c, oh, ow] = sum_{kh, kw} w[c, kh, kw] x[n, c, oh S - ph + kh, ow S - pw + kw]  (+ bias[c])
 //
@@ -48,13 +50,23 @@ struct Params
 [[vk::push_constant]] ConstantBuffer<Params> p;
 
 [vk::constant_id(0)] const int USE_BIAS = 0;
-[vk::constant_id(1)] const int K = 3;
-[vk::constant_id(2)] const int S = 1;
-[vk::constant_id(3)] const int R = 4;
+
+#if defined(KS_k3s1) || defined(KS_k3s2)
+static const int K = 3;
+#elif defined(KS_k5s1) || defined(KS_k5s2)
+static const int K = 5;
+#else
+static const int K = 7;
+#endif
+#if defined(KS_k3s1) || defined(KS_k5s1) || defined(KS_k7s1)
+static const int S = 1;
+#else
+static const int S = 2;
+#endif
+static const int R = 4;  // outputs per strip (docs/log/M235)
+static const int WIN = (R - 1) * S + K;
 
 #define WG 64
-#define KMAX 7
-#define RMAX 8
 
 #if defined(T_f16) || defined(T_bf16)
 typedef float A;
@@ -94,37 +106,43 @@ void strip(uint i)
     uint plane = b / p.strips;
     uint oh0 = (b - plane * p.strips) * uint(R);
     uint c = plane % p.C;
-    const int WIN = (R - 1) * S + K;
 
-    A wk[KMAX * KMAX];
+    A wk[K * K];
+    [ForceUnroll]
     for (int t = 0; t < K * K; t++)
         wk[t] = ld(p.w[c * uint(K * K) + uint(t)]);
 
-    A acc[RMAX];
+    A acc[R];
+    [ForceUnroll]
     for (int r = 0; r < R; r++)
         acc[r] = A(0);
 
     int h0 = int(oh0) * S - p.ph, w0 = int(ow) * S - p.pw;
-    bool colok[KMAX];
+    bool colok[K];
+    [ForceUnroll]
     for (int kw = 0; kw < K; kw++)
         colok[kw] = w0 + kw >= 0 && w0 + kw < int(p.W);
     uint xplane = plane * p.H * p.W;
     // Input row t of the strip's window is tap row kh = t - r S of output
     // r: going down the rows, each output meets its tap rows in order.
+    [ForceUnroll]
     for (int t = 0; t < WIN; t++)
     {
         int ih = h0 + t;
         if (ih < 0 || ih >= int(p.H))
             continue;
         uint row = xplane + uint(ih) * p.W;
-        A xr[KMAX];
+        A xr[K];
+        [ForceUnroll]
         for (int kw = 0; kw < K; kw++)
             xr[kw] = colok[kw] ? ld(p.x[row + uint(w0 + kw)]) : A(0);
+        [ForceUnroll]
         for (int r = 0; r < R; r++)
         {
             int kh = t - r * S;
             if (kh < 0 || kh >= K)
                 continue;
+            [ForceUnroll]
             for (int kw = 0; kw < K; kw++)
             {
                 if (colok[kw])
@@ -132,6 +150,7 @@ void strip(uint i)
             }
         }
     }
+    [ForceUnroll]
     for (int r = 0; r < R; r++)
     {
         uint oh = oh0 + uint(r);
