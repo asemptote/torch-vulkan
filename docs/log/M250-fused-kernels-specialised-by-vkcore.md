@@ -194,19 +194,62 @@ on #28.
 NVIDIA, Mali and lavapipe have not been timed: the interpreter stays
 their default.
 
+## Parsed once, rewritten after (follow-up)
+
+Timing the first compiled step in parts showed that, once a process has
+compiled one graph (AOTAutograd warms up once, 0.6 to 0.9 s, PyTorch's
+own), most of each new graph's compile was this pass's and vkcore's: a
+new RMSNorm graph's first step took 279 ms on AMD against 37 ms eagerly,
+177 ms of it creating its seven pipelines (the pass 123 ms, AMD's
+integer-pointer rewrite 53 ms), the driver's own work about nothing with
+its caches warm. Half of the pass was parsing the 380k-word module, the
+same for every program; and the rewrites ran on the full module before
+the pass, not on the program's code after it.
+
+So `specialise::Module` is parsed once per slots kernel (the kernel cache
+keeps it, immutable) and specialised to each program from that parse,
+the instructions the pass does not change borrowed rather than copied;
+and the per-device rewrites (integer pointers, wide addresses, the float
+modes) run after the pass, on the pruned module (7 to 40 per cent of the
+size). Other kernels keep their order. A program's first launch with the
+caches warm (pipeline creation; median of six runs, alternating with
+main's build, five one-op programs, the first one the kernel's parse):
+
+| | before | after |
+|---|--:|--:|
+| AMD, first program of the kernel | 29.9 ms | 11.2 ms |
+| AMD, later programs | 25.2 to 26.3 ms | 6.9 to 7.4 ms |
+| HD 530, first program | 25.2 ms | 13.7 ms |
+| HD 530, later programs | 18.4 to 20.9 ms | 7.5 to 8.9 ms |
+
+(This PC was loaded by other builds throughout: the medians come from
+runs that alternate, so both builds met the same load.)
+
+The rewrites see a different module now, so the Rust test checks the
+order kernels.rs uses: every pruned module (each slots kernel, each
+program, with and without the float16 modes) through the integer-pointer
+rewrite and then the wide-address one, each handling everything it finds,
+with no cast of an offset pointer (push_pointers.rs's
+`no_cast_after_an_offset`: AMD's driver drops the offset, M207), and
+`spirv-val` accepting each result. On AMD, where the integer pointers are
+live, the fused kernels still give the interpreter's bits
+(`test_fusion.py`, 142 passed; under `TORCH_VK_VALIDATE=1` its 115
+specialised and single-op tests).
+
 ## Tests
 
 - Rust (`specialise.rs`): each of the six slots kernels specialised to
   twelve programs (every fused op at least once, in chains of up to 14;
   GPT-2's GELU with its constants; where, a compare, a scalar input,
-  eight inputs and four outputs; one op; 32 ops), as compiled and after
-  M58's integer-pointer rewrite, and with F16_HW and F16_NARROW set (the
-  float16 conversions most devices with float16 arithmetic get): the
-  pass handles every one, keeps exactly the program's op functions and no
-  specialisation constant, leaves no block unreachable that was not
-  already, and
+  eight inputs and four outputs; one op; 32 ops), with and without
+  F16_HW and F16_NARROW set (the float16 conversions most devices with
+  float16 arithmetic get), each kernel parsed once: the pass handles
+  every one, keeps exactly the program's op functions and no
+  specialisation constant, and leaves no block unreachable that was not
+  already; M58's integer-pointer rewrite and the wide-address one then
+  handle each pruned module, with no cast after an offset; and
   `spirv-val` (Vulkan 1.1, SPIR-V 1.4 rules, scalar block layout)
-  accepts every module, pruned or not. `spirv-val` comes from
+  accepts every module, pruned, rewritten or not. `spirv-val` comes from
   `SPIRV_VAL`, the Vulkan SDK or PATH; without one the modules are not
   validated (said on stderr). Also the pass's arithmetic, signed and
   unsigned.
