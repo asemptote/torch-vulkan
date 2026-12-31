@@ -1929,6 +1929,56 @@ def test_direct_conv(route):
     assert float(last) <= 1.0
 
 
+STRIDE2_SCRIPT = r"""
+import torch, torch.nn.functional as F, torch_vulkan as tv
+if tv._native.kernel_subgroup_size("conv4s_f32_s2_r8n1") != 16 or "Mali" in tv._native.device_name():
+    print("skip")  # (Mali's tile, 8 columns a lane, has no s2 variant)
+    raise SystemExit
+torch.manual_seed(0)
+worst, differ = 0.0, []
+for dtype in (torch.float32, torch.float16, torch.bfloat16):
+    # n, cin, cout, kernel, padding, groups, spatial (each over 2048 output
+    # positions at stride 1 and 8 or more columns at stride 2: both direct)
+    for n, cin, cout, k, pad, groups, spatial in [(2, 32, 32, 3, 1, 4, (41, 40)), (3, 16, 24, 3, 0, 8, (36, 37)),
+                                                  (2, 6, 10, 5, 2, 2, (33, 35)), (2, 3, 8, 7, 3, 1, (48, 50)),
+                                                  (1, 8, 12, (3, 5), (1, 2), 1, (45, 47))]:
+        x = torch.randn((n, cin) + spatial).to(dtype)
+        w = (torch.randn((cout, cin // groups) + ((k, k) if isinstance(k, int) else k)) / 4).to(dtype)
+        b = torch.randn(cout).to(dtype)
+        for bias in (b, None):
+            bd = None if bias is None else bias.double()
+            want = F.conv2d(x.double(), w.double(), bd, 2, pad, 1, groups)
+            mag = F.conv2d(x.double().abs(), w.double().abs(), None if bias is None else bd.abs(), 2, pad, 1, groups)
+            bv = None if bias is None else bias.to("vk")
+            got = F.conv2d(x.to("vk"), w.to("vk"), bv, 2, pad, 1, groups).cpu()
+            # (the stride-1 kernel's sums at the even positions: the same order)
+            if not torch.equal(got, F.conv2d(x.to("vk"), w.to("vk"), bv, 1, pad, 1, groups).cpu()[:, :, ::2, ::2]):
+                differ.append((dtype, n, cin, cout, k))
+            eps = 0.0 if dtype == torch.float32 else torch.finfo(dtype).eps
+            tol = eps * want.abs() + 2**-20 * mag + 2**-30
+            worst = max(worst, float(((got.double() - want).abs() / tol).max()))
+assert not differ, differ
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(worst)
+"""
+
+
+def test_direct_conv_stride2():
+    # conv4s.slang's s2 variant (TORCH_VK_CONV4S_S2=1; by default on Intel,
+    # grouped and with few input channels, M205): stride 2 reading the padded input in
+    # place, with the bits of the stride-1 kernel's outputs at the even
+    # positions; grouped and not, 3 x 3 to 7 x 7 and 3 x 5, odd sizes, with
+    # and without padding and a bias
+    out = subprocess.run([sys.executable, "-c", STRIDE2_SCRIPT],
+                         env=dict(os.environ, TORCH_VK_CONV="direct", TORCH_VK_CONV4S_S2="1"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    last = last_line(out.stdout)
+    if last == "skip":
+        pytest.skip("no 16-lane subgroups with shuffles")
+    assert float(last) <= 1.0
+
+
 TILE_BITS_SCRIPT = r"""
 import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
 if tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
