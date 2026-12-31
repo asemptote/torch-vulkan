@@ -124,7 +124,7 @@ groupshared float Cs[WG / LANES * 256];
 uint4 load_a(uint gm, uint gk, uint grp)
 {
     if (gm < p.m && gk < p.k)
-        return loadAligned<16>((uint4*)(p.w + (int(grp * p.m + gm) * int(p.k) + int(gk))));
+        return loadAligned<16>((uint4*)p.w + (int(grp * p.m + gm) * int(p.k) + int(gk)) / 8);  // (M207: load_b's)
     return uint4(0u);
 }
 
@@ -164,8 +164,11 @@ uint4 load_b(int base, int ih0, int iw0, uint gk)
     int ih = ih0 + int(kh * p.dh), iw = iw0 + int(kw * p.dw);
     if (ih < 0 || ih >= int(p.H) || iw < 0 || iw >= int(p.W))
         return uint4(0u);
+    // (cast, then offset in pieces of 8: an 8- or 16-bit pointer offset and then cast read
+    // the base's address on AMD's Windows driver, M207; the offset is a multiple of 8, as
+    // the piece is 16-byte aligned and so is the operand, csrc/convolution.cpp)
     if (CF == 0)
-        return loadAligned<16>((uint4*)(p.x + (base + (ih * int(p.W) + iw) * int(p.Cx) + int(c))));
+        return loadAligned<16>((uint4*)p.x + (base + (ih * int(p.W) + iw) * int(p.Cx) + int(c)) / 8);
     int plane = int(p.H * p.W), at = base + int(c) * plane + ih * int(p.W) + iw;
     uint h[8];
     [ForceUnroll]

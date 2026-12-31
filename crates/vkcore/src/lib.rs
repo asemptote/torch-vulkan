@@ -12,6 +12,7 @@ pub mod kernels;
 pub mod memory;
 pub mod pacing;
 pub mod push_pointers;
+pub mod specialise;
 pub mod spirv_fix;
 pub mod stream;
 pub mod wide_address;

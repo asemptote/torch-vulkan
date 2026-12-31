@@ -1,5 +1,5 @@
 // axis T: f32=float f16=float bf16=float
-// axis PROG: interp=0 spec=1
+// axis PROG: interp=0 spec=1 slots=2
 //
 // Element-wise ops fused into one launch (torch.compile's backend "vk":
 // python/torch_vulkan/_fusion.py; docs/log/M151). A chain such as GPT-2's

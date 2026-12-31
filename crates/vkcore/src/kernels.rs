@@ -220,6 +220,21 @@ impl KernelCache {
         if f16_narrow {
             add_rounding_rte(&mut words, caps.f16_narrow_rte);
         }
+        // The fused kernels' PROG=slots variant, specialised to its program
+        // here rather than by the driver (specialise.rs, docs/log/M250);
+        // as it was if the pass does not handle it.
+        if name.ends_with("_slots") && prune_slots() {
+            let mut values: Vec<(u32, u32)> = spec.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
+            if f16_hw {
+                values.push((F16_HW_CONSTANT, 1));
+            }
+            if f16_narrow {
+                values.push((F16_NARROW_CONSTANT, 1));
+            }
+            if let Some(pruned) = crate::specialise::specialise(&words, &values) {
+                words = pruned;
+            }
+        }
         let d = &self.ctx.device;
         unsafe {
             let module = d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&words), None)?;
@@ -453,6 +468,14 @@ pub fn add_rounding_rte(words: &mut Vec<u32>, widths: u32) {
             add_float_mode(words, ROUNDING_RTE_MODE, width, ROUNDING_RTE_CAPABILITY);
         }
     }
+}
+
+/// Whether PROG=slots fused kernels are specialised by specialise.rs before
+/// the driver sees them: always, unless TORCH_VK_FUSED_PRUNE=0 (to compare
+/// with the module as it is; slow to build: docs/log/M250).
+fn prune_slots() -> bool {
+    static PRUNE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PRUNE.get_or_init(|| std::env::var("TORCH_VK_FUSED_PRUNE").as_deref() != Ok("0"))
 }
 
 /// The specialization constant `_half.slang`'s F16_HW reads.

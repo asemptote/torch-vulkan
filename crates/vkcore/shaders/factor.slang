@@ -22,6 +22,13 @@
 //               column-major (column j at j * ld, V's at j * cols),
 //               rotate the two columns to make them orthogonal; the
 //               pair's |w_p^H w_q| / (|w_p| |w_q|) into aux2
+//   SVD_SMALLS  smalls[z] = min(tol |W_z|_F^2, 1e38) for SVD_ROUND and
+//               SVD_SMALL (W column-major as theirs): a workgroup per
+//               matrix, so that each matrix's comes out the same in any
+//               batch (M203)
+//   SVD_NORMS   aux2[z * saux2 + j] = |w_j| for each column j of W_z (as
+//               SVD_SMALLS): the singular values, in the same order of
+//               additions in any batch (M203)
 //   SVD_SMALL   one-sided Jacobi for small matrices, a workgroup per
 //               matrix: up to b sweeps of k rounds of SVD_ROUND's rotations
 //               (npairs pairs a round, from pairs), stopping once a sweep
@@ -51,7 +58,11 @@
 //               scratch (2 rows per matrix)
 //   LDL_SOLVE   solve A X = B from LDL's factors (sytrs / hetrs, lower) for
 //               the rows x cols right-hand sides at aux (row stride cols),
-//               one thread per column
+//               one thread per column, b workgroups (grid x) sharing the
+//               columns of a matrix (grid y)
+//   LDL_CONV    L (unit lower) from LDL's factors, the rows' order and the
+//               blocks' kinds, for the blocked solve (sytrs2): see ldl_conv
+//   LDL_DIAG    B times D^-1 from LDL's factors: see ldl_diag
 //
 // Complex matrices (c64, c128) follow LAPACK's z* routines: LU pivots on
 // |re| + |im| (izamax), Cholesky reads the real part of the diagonal and
@@ -114,7 +125,8 @@ struct Params
     uint npairs;
     uint spiv;   // elements between pivot vectors
     float tol;   // SVD_ROUND: columns this close to orthogonal are not rotated,
-    float small; // nor columns of at most this squared norm (negligible beside |A|)
+    float pad;
+    float* smalls; // nor columns of at most smalls[z] squared norm (negligible beside matrix z's |A|)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -358,6 +370,21 @@ void larft(uint t, uint z)
 
 // ---------------------------------------------------------------- Jacobi
 
+
+// sqrt(alpha * beta) for the Jacobi orthogonality test. In float32 the
+// product overflows from squared norms of about 1e19 (such columns were
+// never rotated): two square roots there (M203). float64's product reaches
+// that only past 1e154, so it keeps the one root (two cost 5% of a float64
+// svd on the HD 530; a select would compute both).
+R pair_norm(R alpha, R beta)
+{
+#if defined(T_f64) || defined(T_c128)
+    return sqrt(alpha * beta);
+#else
+    return sqrt(alpha) * sqrt(beta);
+#endif
+}
+
 void svd_round(uint t, uint pair, uint z)
 {
     T* w = p.a + z * p.sa;
@@ -383,8 +410,9 @@ void svd_round(uint t, uint pair, uint z)
     }
     reduce_sum3(t, alpha, beta, gamma);
     R g = mag(gamma);
-    bool negligible = alpha <= R(p.small) || beta <= R(p.small);
-    R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / sqrt(alpha * beta) : R(0);
+    R small = R(p.smalls[z]);
+    bool negligible = alpha <= small || beta <= small;
+    R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / pair_norm(alpha, beta) : R(0);
     if (t == 0)
         p.aux2[z * p.saux2 + pair] = fromr(off);
     if (g == R(0) || off <= R(p.tol))  // (as LAPACK's gesvj)
@@ -414,6 +442,47 @@ void svd_round(uint t, uint pair, uint z)
     }
 }
 
+void svd_smalls(uint t, uint z)
+{
+    T* w = p.a + z * p.sa;
+    R s = R(0);
+    for (uint j = 0; j < p.cols; j++)
+        for (uint i = t; i < p.rows; i += WG)
+            s += norm2(w[j * p.ld + i]);
+    s = reduce_sum_real(t, s);
+    if (t == 0)
+        p.smalls[z] = float(min(R(p.tol) * s, R(1e38)));
+}
+
+void svd_norms(uint t, uint z)
+{
+    // L lanes a column, as SVD_SMALL's pairs (WG / L columns at a time)
+    T* w = p.a + z * p.sa;
+    uint n = p.cols, L = WG;
+    while (L > 1 && L * n > WG)
+        L >>= 1;
+    uint lane = t % L;
+    for (uint j0 = 0; j0 < n; j0 += WG / L)
+    {
+        uint j = j0 + t / L;
+        R s = R(0);
+        if (j < n)
+            for (uint i = lane; i < p.rows; i += L)
+                s += norm2(w[j * p.ld + i]);
+        rval[t] = s;
+        barrier();
+        for (uint st = L / 2; st > 0; st >>= 1)
+        {
+            if (lane < st)
+                rval[t] += rval[t + st];
+            barrier();
+        }
+        if (lane == 0 && j < n)
+            p.aux2[z * p.saux2 + j] = fromr(sqrt(rval[t]));
+        barrier();
+    }
+}
+
 // SVD_SMALL: every round's pairs at once, L threads per pair, and the
 // sweeps in the kernel (#52 item 3): SVD_ROUND takes a dispatch per round
 // and a host read per sweep, most of the time for small matrices.
@@ -424,6 +493,7 @@ void svd_small(uint t, uint z)
     uint m = p.rows, n = p.cols, ld = p.ld, np = p.npairs;
     if (re(p.aux2[z * p.saux2]) != R(0))
         return;  // (uniform: converged in an earlier dispatch)
+    R small = R(p.smalls[z]);
     uint L = WG;
     while (L > 1 && L * np > WG)
         L >>= 1;
@@ -468,8 +538,8 @@ void svd_small(uint t, uint z)
             // alpha = beta = 0: per-lane float64 divisions came out
             // infinite in partly active SIMD threads on the UHD 620)
             R g = mag(gamma);
-            bool negligible = alpha <= R(p.small) || beta <= R(p.small);
-            R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / sqrt(alpha * beta) : R(0);
+            bool negligible = alpha <= small || beta <= small;
+            R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / pair_norm(alpha, beta) : R(0);
             worst = max(worst, off);
             bool rotate = live && g != R(0) && off > R(p.tol);
             R gs = g != R(0) ? g : R(1);
@@ -941,7 +1011,7 @@ void ldl(uint t, uint z)
     }
 }
 
-void ldl_solve(uint t, uint z)
+void ldl_solve(uint t, uint z, uint g)
 {
     T* a = p.a + z * p.sa;
     T* b = p.aux + z * p.saux;
@@ -950,7 +1020,7 @@ void ldl_solve(uint t, uint z)
     // Indices stay in range on every path, also those a lane does not take
     // (lavapipe's code performs loads there too: see eig.slang's qr): the
     // pivot is decoded before the branch, and k / k + 1 / k - 1 are clamped.
-    for (uint c = t; c < nr; c += WG)
+    for (uint c = g * WG + t; c < nr; c += p.b * WG)
     {
         // L D y = P b
         uint k = 0;
@@ -1043,6 +1113,98 @@ void ldl_solve(uint t, uint z)
 }
 
 [shader("compute")]
+// LDL_CONV: L at aux (rows x rows, row-major, unit lower) from LDL's factors
+// at a and piv, as LAPACK's syconv ('L', 'C'): the 2 x 2 blocks' off-diagonal
+// D entries zeroed, and each later interchange applied to the earlier
+// columns. A thread per column (grid x: columns / WG; grid y: matrices).
+// Thread 0 of group 0 also writes, at info, the rows' order (P^T b =
+// b[order], sytrs2's interchanges) and then each row's kind (0: a 1 x 1
+// block; 1 and 2: the first and second rows of a 2 x 2 block).
+void ldl_conv(uint t, uint z, uint g)
+{
+    T* a = p.a + z * p.sa;
+    T* l = p.aux + z * p.saux;
+    int* piv = p.piv + z * p.spiv;
+    int* ord = p.info + z * 2 * p.rows;
+    uint n = p.rows, ld = p.ld;
+    uint j = g * WG + t;
+    if (j < n)
+    {
+        for (uint i = 0; i < n; i++)
+            l[i * n + j] = i > j ? a[i * ld + j] : (i == j ? ONE : ZERO);
+        uint s = 0;
+        while (s < n)
+        {
+            int ps = piv[s];
+            uint kp = min(uint(abs(ps) - 1), n - 1);
+            uint r = ps > 0 ? s : min(s + 1, n - 1);  // (the row a step swaps)
+            if (ps < 0 && s == j)
+                l[r * n + j] = ZERO;  // (D's off-diagonal entry)
+            if (s > j && kp != r)
+            {
+                T tmp = l[r * n + j];
+                l[r * n + j] = l[kp * n + j];
+                l[kp * n + j] = tmp;
+            }
+            s += ps > 0 ? 1 : 2;
+        }
+    }
+    if (g == 0 && t == 0)
+    {
+        for (uint i = 0; i < n; i++)
+            ord[i] = int(i);
+        uint s = 0;
+        while (s < n)
+        {
+            int ps = piv[s];
+            uint kp = min(uint(abs(ps) - 1), n - 1);
+            uint r = ps > 0 ? s : min(s + 1, n - 1);
+            int tmp = ord[r];
+            ord[r] = ord[kp];
+            ord[kp] = tmp;
+            ord[n + s] = ps > 0 ? 0 : 1;
+            if (ps < 0)
+                ord[n + r] = 2;
+            s += ps > 0 ? 1 : 2;
+        }
+    }
+}
+
+// LDL_DIAG: B at aux (rows x cols, row stride cols) times D^-1, D the block
+// diagonal of LDL's factors at a, with the row kinds LDL_CONV wrote at info;
+// each block as LDL_SOLVE divides it. Columns as LDL_SOLVE's.
+void ldl_diag(uint t, uint z, uint g)
+{
+    T* a = p.a + z * p.sa;
+    T* b = p.aux + z * p.saux;
+    int* kind = p.info + z * 2 * p.rows + p.rows;
+    uint n = p.rows, ld = p.ld, nr = p.cols;
+    for (uint c = g * WG + t; c < nr; c += p.b * WG)
+    {
+        for (uint i = 0; i < n; i++)
+        {
+            int kd = kind[i];
+            if (kd == 0)
+            {
+                T inv = UPPER != 0 ? fromr(R(1) / re(a[i * ld + i])) : dv(ONE, a[i * ld + i]);
+                b[i * nr + c] = mul(inv, b[i * nr + c]);
+            }
+            else if (kd == 1)
+            {
+                uint i1 = min(i + 1, n - 1);
+                T akm1k = a[i1 * ld + i];
+                T akm1 = dv(a[i * ld + i], hc(akm1k));
+                T ak = dv(a[i1 * ld + i1], akm1k);
+                T denom = mul(akm1, ak) - ONE;
+                T bkm1 = dv(b[i * nr + c], hc(akm1k));
+                T bkk = dv(b[i1 * nr + c], akm1k);
+                b[i * nr + c] = dv(mul(ak, bkm1) - bkk, denom);
+                b[i1 * nr + c] = dv(mul(akm1, bkk) - bkm1, denom);
+            }
+        }
+    }
+}
+
 [numthreads(WG, 1, 1)]
 void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
 {
@@ -1055,11 +1217,15 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_LARFT: larft(t, gid.x); break;
     case FACTOR_SVD_ROUND: svd_round(t, gid.x, gid.y); break;
     case FACTOR_SVD_SMALL: svd_small(t, gid.x); break;
+    case FACTOR_SVD_SMALLS: svd_smalls(t, gid.x); break;
+    case FACTOR_SVD_NORMS: svd_norms(t, gid.x); break;
     case FACTOR_EIG_COLS: eig_cols(t, gid.x, gid.y); break;
     case FACTOR_EIG_SMALL: eig_small(t, gid.x); break;
     case FACTOR_LDL: ldl(t, gid.x); break;
     case FACTOR_LU_SOLVE: lu_solve_small(t, gid.x, gid.y); break;
-    case FACTOR_LDL_SOLVE: ldl_solve(t, gid.x); break;
+    case FACTOR_LDL_SOLVE: ldl_solve(t, gid.y, gid.x); break;
+    case FACTOR_LDL_CONV: ldl_conv(t, gid.y, gid.x); break;
+    case FACTOR_LDL_DIAG: ldl_diag(t, gid.y, gid.x); break;
     default: eig_rows(t, gid.x, gid.y); break;  // FACTOR_EIG_ROWS
     }
 }
