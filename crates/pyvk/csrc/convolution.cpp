@@ -1487,6 +1487,121 @@ at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, cons
                                   at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef output_padding,
                                   at::IntArrayRef dilation, int64_t groups);
 
+int64_t floor_div(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+// Whether a strided transposed convolution takes conv_transpose_exact_phases,
+// given the taps conv_transpose_phases would run (padded) against the real
+// ones (exact) and the multiply-adds: on Intel where that saves a third of
+// the taps or more (3 x 3 at stride 2: 16 for 9) and there are at least 2^25
+// multiply-adds, as measured there (M234: 1.2 to 2.1 times faster from 38
+// million; 5 x 5 at stride 2, 36 for 25, and 9 million or fewer were
+// slower). Other GPUs keep
+// conv_transpose_phases until measured. TORCH_VK_CONVT_EXACT=0 or 1 forces it.
+bool exact_phases_wanted(int64_t padded, int64_t exact, int64_t macs) {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_CONVT_EXACT");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return intel && 2 * padded >= 3 * exact && macs >= (int64_t{1} << 25);
+}
+
+// Transposed convolution by phases, each phase with its own taps (M234).
+// conv_transpose_phases gives every phase T = floor((K - 1) / s) + 1 taps
+// along a strided dim, zeros where the phase has fewer: for a 3 x 3 kernel
+// at stride 2, 16 taps' work per output pixel group for 9 real ones. Here
+// phase r (0 <= r < s, dilation 1) convolves x with its own
+// T_r = floor((K - 1 - r) / s) + 1 taps, k = r + t s reversed, and writes
+// its outputs o = q s + r - p (q's covering [0, outlen)) into a strided
+// slice of the output: the taps add up to K per dim, so no zeros, and the
+// output is written once rather than interleaved and then cropped. It costs
+// one convolution per phase. Undefined where it does not apply: a strided
+// dim with dilation, K < s (phases without taps) or K a multiple of s (the
+// phases' taps are already exact), an empty input or output.
+at::Tensor conv_transpose_exact_phases(const at::Tensor& x, const at::Tensor& w,
+                                       const std::optional<at::Tensor>& bias, at::IntArrayRef stride,
+                                       at::IntArrayRef padding, at::IntArrayRef output_padding,
+                                       at::IntArrayRef dilation, int64_t groups) {
+  int64_t s = x.dim() - 2, N = x.size(0), Ci = x.size(1), Cog = w.size(1), Co = Cog * groups, Cig = Ci / groups;
+  std::vector<int64_t> outlen(s), strided;
+  bool saves = false;
+  int64_t padded = 1, exact = 1, P = 1, positions = 1;
+  for (int64_t d = 0; d < s; ++d) {
+    int64_t K = w.size(2 + d), S = x.size(2 + d);
+    outlen[d] = (S - 1) * stride[d] - 2 * padding[d] + dilation[d] * (K - 1) + output_padding[d] + 1;
+    if (S == 0 || outlen[d] <= 0) return {};
+    if (stride[d] == 1) continue;
+    if (dilation[d] != 1 || K < stride[d]) return {};
+    saves = saves || K % stride[d] != 0;
+    padded *= ((K - 1) / stride[d] + 1) * stride[d];
+    exact *= K;
+    P *= stride[d];
+    strided.push_back(d);
+  }
+  if (!saves || N == 0 || Co == 0) return {};
+  int64_t taps = 1;
+  for (int64_t d = 0; d < s; ++d) {
+    positions *= outlen[d];
+    taps *= w.size(2 + d);
+  }
+  int64_t macs = N * Co * positions * Cig * taps / P;
+  if (!exact_phases_wanted(padded, exact, macs)) return {};
+
+  // The convolution's weight [Co, Cig, *K]; stride-1 dims' kernels reversed.
+  std::vector<int64_t> gshape = {groups, Cig, Cog};
+  gshape.insert(gshape.end(), w.sizes().begin() + 2, w.sizes().end());
+  std::vector<int64_t> wshape = {Co, Cig};
+  wshape.insert(wshape.end(), w.sizes().begin() + 2, w.sizes().end());
+  at::Tensor wc = w.reshape(gshape).transpose(1, 2).reshape(wshape);
+  std::vector<int64_t> flip_dims;
+  for (int64_t d = 0; d < s; ++d) {
+    if (stride[d] == 1) flip_dims.push_back(2 + d);
+  }
+  if (!flip_dims.empty()) wc = wc.flip(flip_dims);
+
+  std::vector<int64_t> oshape = {N, Co};
+  oshape.insert(oshape.end(), outlen.begin(), outlen.end());
+  at::Tensor out = at::empty(oshape, x.options());
+  std::vector<int64_t> ones(s, 1), dil(s, 1);
+  for (int64_t d = 0; d < s; ++d) {
+    if (stride[d] == 1) dil[d] = dilation[d];
+  }
+  std::vector<int64_t> r(strided.size(), 0);
+  while (true) {
+    at::Tensor wk = wc;
+    at::Tensor view = out;
+    std::vector<std::pair<int64_t, int64_t>> pad;
+    bool empty = false;
+    for (int64_t d = 0, j = 0; d < s; ++d) {
+      int64_t K = w.size(2 + d), S = x.size(2 + d);
+      if (stride[d] == 1) {
+        int64_t full = dilation[d] * (K - 1);
+        pad.push_back({full - padding[d], full - padding[d] + output_padding[d]});
+        continue;
+      }
+      // Taps k = rd + t s, t < T; output q reads x[q - t]. Outputs o = q s +
+      // rd - p in [0, outlen): q in [qa, qb].
+      int64_t rd = r[j++], st = stride[d], T = (K - 1 - rd) / st + 1;
+      int64_t qa = floor_div(padding[d] - rd + st - 1, st), qb = floor_div(outlen[d] - 1 + padding[d] - rd, st);
+      if (qb < qa) {
+        empty = true;
+        break;
+      }
+      wk = wk.slice(2 + d, rd, K, st).flip({2 + d});
+      pad.push_back({T - 1 - qa, qb - (S - 1)});
+      int64_t o0 = qa * st + rd - padding[d];
+      view = view.slice(2 + d, o0, o0 + (qb - qa) * st + 1, st);
+    }
+    if (!empty) view.copy_(conv_forward(x, wk.contiguous(), bias, ones, pad, dil, groups));
+    // Next phase.
+    int64_t j = static_cast<int64_t>(r.size()) - 1;
+    while (j >= 0 && ++r[j] == stride[strided[j]]) r[j--] = 0;
+    if (j < 0) break;
+  }
+  return out;
+}
+
 // Transposed convolution whose strided dims all have one tap (K = 1, e.g.
 // the gradient of a strided 1 x 1 convolution, ResNet's downsampling): input
 // i reaches output i s - p alone, so the result is a stride-1 transposed
@@ -1610,6 +1725,10 @@ at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at:
 at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                                   at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef output_padding,
                                   at::IntArrayRef dilation, int64_t groups) {
+  if (at::Tensor y = conv_transpose_exact_phases(x, w, bias, stride, padding, output_padding, dilation, groups);
+      y.defined()) {
+    return y;
+  }
   if (at::Tensor y = conv_transpose_phases(x, w, bias, stride, padding, output_padding, dilation, groups); y.defined()) {
     return y;
   }
