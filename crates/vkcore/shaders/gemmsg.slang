@@ -35,6 +35,21 @@
 // to a workspace (p.c, with p.c's strides) that splitk.slang then adds up in
 // a fixed order, scales and adds to Cin.
 //
+// B's block is staged through registers (M240): each thread's share of
+// block k0 + S is loaded before block k0's multiply-adds and stored to
+// shared memory after them, so the loads are in flight while the lanes
+// compute; a thread's values keep one row (or, KM, one column) of the
+// block and step by a fixed number of rows or columns, so their addresses
+// are one offset per thread plus constants. With VEC (csrc/linalg.cpp's
+// gemmsg_vec: B's address and strides multiples of 4 values, and n, or
+// with KM k, a multiple of 4) a thread reads fours along the direction
+// B is contiguous in, in one load (one float4, or two 32-bit words of
+// 16-bit values).
+// Only where the values come from changes: Bs holds the same values, zeros
+// past k and n, and the multiply-adds run in the same order, so results are
+// bit-identical to the one-value-per-load staging. (On the 680M at 2048^2
+// that staging took about 43% of the time: M240.)
+//
 // f16 and bf16 read float16 / bfloat16 operands and write a result of the
 // same type (_store16.slang), computing as f32 does: float32 products and
 // sums, rounded once at the end, as the float32 product of widened copies
@@ -85,6 +100,7 @@ T param(slot64 bits)
 
 [vk::constant_id(0)] const int USE_CIN = 0;
 [vk::constant_id(1)] const int SPLIT = 0;
+[vk::constant_id(2)] const int VEC = 0;  // B's block read in fours (M240)
 
 #define WG 128
 #define MR 8
@@ -96,6 +112,136 @@ T param(slot64 bits)
 #define BS_MAX 4096
 #endif
 groupshared T Bs[BS_MAX];
+
+// A thread's values of B's block: at most S S NR / WG of them (32), or with
+// VEC one four (S = 8) or more (M240).
+#define PS 36
+
+#if defined(T_f32)
+#define B_FOURS 1
+// four of B's values at element offset off (a multiple of 4: VEC)
+float4 load_b4(int off)
+{
+    return loadAligned<16>((float4*)p.b + off / 4);  // (cast, then offset: M207)
+}
+#elif defined(T_f16) || defined(T_bf16)
+#define B_FOURS 1
+S16 bits16(uint x)
+{
+#if defined(T_f16)
+    return bit_cast<half>(uint16_t(x));
+#else
+    return uint16_t(x);
+#endif
+}
+float4 load_b4(int off)
+{
+    uint2 w = loadAligned<8>((uint2*)p.b + off / 4);  // (cast, then offset: M207)
+    return float4(LD(bits16(w.x & 0xffffu)), LD(bits16(w.x >> 16)), LD(bits16(w.y & 0xffffu)), LD(bits16(w.y >> 16)));
+}
+#endif
+
+// Where thread t's values of B's block are: its first value's row r and
+// column c in the block, and the element offset of its first value (block
+// 0) and the steps between its values (rs rows, or with KM cs columns, of
+// the block: one per WG values, or WG fours). Fixed for the whole product.
+struct Stage
+{
+    uint r, c;
+    int off, step;
+};
+
+Stage stage_of<let S : int, let NR : int, let KM : int>(uint t, uint col0, int bbase)
+{
+    const uint CN = S * NR;
+    Stage g;
+#if defined(B_FOURS)
+    uint w = VEC != 0 ? 4u : 1u;  // values per load
+#else
+    uint w = 1u;
+#endif
+    // KM: fours (or values) down a column, S / w of them per column;
+    // else along a row, CN / w per row (WG is a multiple of both)
+    g.r = KM != 0 ? (t % (S / w)) * w : t / (CN / w);
+    g.c = KM != 0 ? t / (S / w) : (t % (CN / w)) * w;
+    g.off = bbase + int(g.r) * p.b_sk + int(col0 + g.c) * p.b_sn;
+    g.step = KM != 0 ? int(WG / (S / w)) * p.b_sn : int(WG / (CN / w)) * p.b_sk;
+    return g;
+}
+
+// Thread t's values of B's block at k0 (zeros past k and n) into pre.
+void stage_load<let S : int, let NR : int, let KM : int>(Stage g, uint t, uint k0, uint col0, inout T pre[PS])
+{
+    const uint CN = S * NR;
+    int koff = int(k0) * p.b_sk;
+#if defined(B_FOURS)
+    if (VEC != 0)
+    {
+        const uint UB = S * CN / 4, EV = (UB + WG - 1) / WG;
+        [ForceUnroll]
+        for (uint i = 0; i < EV; i++)
+        {
+            uint r = KM != 0 ? g.r : g.r + i * (WG / (CN / 4));
+            uint c = KM != 0 ? g.c + i * (WG / (S / 4)) : g.c;
+            float4 v = float4(0);
+            // (fours lie wholly inside k and n or wholly outside: VEC)
+            if (t + i * WG < UB && k0 + r < p.k && col0 + c < p.n)
+                v = load_b4(g.off + koff + int(i) * g.step);
+            [ForceUnroll]
+            for (uint q = 0; q < 4; q++)
+                pre[4 * i + q] = v[q];
+        }
+        return;
+    }
+#endif
+    const uint E = S * CN / WG;
+    [ForceUnroll]
+    for (uint i = 0; i < E; i++)
+    {
+        uint r = KM != 0 ? g.r : g.r + i * (WG / CN);
+        uint c = KM != 0 ? g.c + i * (WG / S) : g.c;
+        T v = T(0);
+        if (k0 + r < p.k && col0 + c < p.n)
+            v = LD(p.b[g.off + koff + int(i) * g.step]);
+        pre[i] = v;
+    }
+}
+
+// pre (stage_load's) into Bs: row r's column c at c, or with KM at c ^ r.
+void stage_store<let S : int, let NR : int, let KM : int>(Stage g, uint t, T pre[PS])
+{
+    const uint CN = S * NR;
+#if defined(B_FOURS)
+    if (VEC != 0)
+    {
+        const uint UB = S * CN / 4, EV = (UB + WG - 1) / WG;
+        [ForceUnroll]
+        for (uint i = 0; i < EV; i++)
+        {
+            uint r = KM != 0 ? g.r : g.r + i * (WG / (CN / 4));
+            uint c = KM != 0 ? g.c + i * (WG / (S / 4)) : g.c;
+            if (t + i * WG < UB)  // (with 8 lanes, half the threads)
+            {
+                [ForceUnroll]
+                for (uint q = 0; q < 4; q++)
+                {
+                    uint rq = KM != 0 ? r + q : r, cq = KM != 0 ? c : c + q;
+                    Bs[rq * CN + (KM != 0 ? cq ^ rq : cq)] = pre[4 * i + q];
+                }
+            }
+        }
+        return;
+    }
+#endif
+    const uint E = S * CN / WG;
+    [ForceUnroll]
+    for (uint i = 0; i < E; i++)
+    {
+        uint r = KM != 0 ? g.r : g.r + i * (WG / CN);
+        uint c = KM != 0 ? g.c + i * (WG / S) : g.c;
+        Bs[r * CN + (KM != 0 ? c ^ r : c)] = pre[i];
+    }
+}
 
 void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, uint z)
 {
@@ -113,18 +259,16 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
         [ForceUnroll]
         for (int j = 0; j < NR; j++)
             acc[i][j] = T(0);
+    // B's blocks (zeros past k and n) through registers, the next one's
+    // loads issued before this one's multiply-adds; this lane's A values
+    // (zeros past m and k), so the tail of k adds nothing.
+    Stage g = stage_of<S, NR, KM>(t, col0, bbase);
+    T pre[PS];
+    if (klo < khi)
+        stage_load<S, NR, KM>(g, t, klo, col0, pre);
     for (uint k0 = klo; k0 < khi; k0 += S)
     {
-        // B's block (zeros past k and n) and this lane's A values (zeros past
-        // m and k), so the tail of k adds nothing.
-        for (uint e = t; e < S * CN; e += WG)
-        {
-            uint r = KM != 0 ? e % S : e / CN, cc = KM != 0 ? e / S : e % CN;
-            T v = T(0);
-            if (k0 + r < p.k && col0 + cc < p.n)
-                v = LD(p.b[bbase + int(k0 + r) * p.b_sk + int(col0 + cc) * p.b_sn]);
-            Bs[r * CN + (KM != 0 ? cc ^ r : cc)] = v;
-        }
+        stage_store<S, NR, KM>(g, t, pre);
         uint ka = k0 + lane;
         T av[MR];
         [ForceUnroll]
@@ -135,6 +279,8 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
                 av[i] = LD(p.a[abase + int(row0 + i) * p.a_sm + int(ka) * p.a_sk]);
         }
         GroupMemoryBarrierWithGroupSync();
+        if (k0 + S < khi)
+            stage_load<S, NR, KM>(g, t, k0 + S, col0, pre);
         [ForceUnroll]
         for (int kk = 0; kk < S; kk++)
         {
