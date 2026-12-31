@@ -768,15 +768,11 @@ float ahyp_cr32(float x, int kind)
         float2 s;
         if (kind == 0)
         {
+            // (one formula for every a: a branch to ln(a + sqrt(1 + a^2)) for
+            // a >= 1/2, without the division, took 45% longer on the HD 530,
+            // whose SIMD lanes then run both sides)
             float2 a2 = two_prod32(a, a);
-            float2 w = ff_sqrt(ff_add(one, a2));
-            if (a >= 0.5f)  // ln(a + sqrt(1 + a^2)) directly: no division (w's error is 2^-47 of a result >= 0.48)
-            {
-                w = ff_add(float2(a, 0.0f), w);
-                s = cr32_ln_pair(w.x, float2(w.y, 0.0f));
-            }
-            else
-                s = cr32_ln1p_ff(ff_add(float2(a, 0.0f), ff_div(a2, ff_add(one, w))));
+            s = cr32_ln1p_ff(ff_add(float2(a, 0.0f), ff_div(a2, ff_add(one, ff_sqrt(ff_add(one, a2))))));
         }
         else if (kind == 1)
         {
