@@ -115,21 +115,37 @@ def main():
     for k in range(1, 17):
         out.append(f"    {hexes(split(mpmath.mpf(1) / k))},")
     out.append("};")
-    # erf (M148b): its Taylor coefficients at c_i = i/8, i < 32, for
-    # |x - c_i| <= 1/16: k = 0..5 as triples, 6..10 as double-floats, 11..15
-    # as floats (33 floats each). The fast path takes the triples' hi + mid
-    # and the double-floats' hi up to k = 10; the slow path everything.
-    out.append("// erf's Taylor coefficients f_k at i/8, i < 32: k = 0..5 (hi, mid, lo), 6..10 (hi, lo), 11..15")
-    out.append("static uint CR32_ERF[1056] = {")
-    for i in range(32):
-        c = mpmath.mpf(i) / 8  # f_k = 2/sqrt(pi) (-1)^(k-1) H_(k-1)(c) e^(-c^2) / k!, exact zeros at 0
-        co = [mpmath.erf(c)] + [2 / mpmath.sqrt(mpmath.pi) * (-1) ** (k - 1) * mpmath.hermite(k - 1, c)
-                                * mpmath.exp(-c * c) / mpmath.factorial(k) for k in range(1, 16)]
+    # erf and erfc (M149, M209): Taylor coefficients, for |x - c_i| <= 1/16,
+    # k = 0..5 as triples, 6..10 as double-floats, 11..15 as floats (33 floats
+    # each). The fast path takes the triples' hi + mid and the double-floats'
+    # hi up to k = 10; the slow path everything. Rows 0..31: erf at c_i = i/8;
+    # rows 32..108: erfcx(x) = e^(x^2) erfc(x) at c_i = i/8, i = 4..80 (row
+    # i + 28), which erfc multiplies by e^(-x^2) above x = 1/2.
+    out.append("// Taylor coefficients f_k: k = 0..5 (hi, mid, lo), 6..10 (hi, lo), 11..15; rows 0..31:")
+    out.append("// erf at i/8 (i = row), rows 32..108: e^(x^2) erfc(x) at i/8 (i = row - 28)")
+    out.append("static uint CR32_ERF[3597] = {")
+
+    def row(co):
         parts = [p for k in range(6) for p in split(co[k])]
         parts += [p for k in range(6, 11) for p in split(co[k], 2)]
         parts += [rnd24(co[k]) if co[k] != 0 else 0.0 for k in range(11, 16)]
         assert len(parts) == 33
         out.append(f"    {hexes(parts)},")
+
+    for i in range(32):
+        c = mpmath.mpf(i) / 8  # f_k = 2/sqrt(pi) (-1)^(k-1) H_(k-1)(c) e^(-c^2) / k!, exact zeros at 0
+        row([mpmath.erf(c)] + [2 / mpmath.sqrt(mpmath.pi) * (-1) ** (k - 1) * mpmath.hermite(k - 1, c)
+                               * mpmath.exp(-c * c) / mpmath.factorial(k) for k in range(1, 16)])
+    for i in range(4, 81):
+        # y = erfcx satisfies y' = 2 x y - 2/sqrt(pi): (k + 1) f_(k+1) = 2 c f_k
+        # + 2 f_(k-1), from f_0 = erfcx(c), f_1 = 2 c f_0 - 2/sqrt(pi) (the
+        # recurrence's growing solution, e^(x^2), costs a few bits at most)
+        c = mpmath.mpf(i) / 8
+        co = [mpmath.exp(c * c) * mpmath.erfc(c)]
+        co.append(2 * c * co[0] - 2 / mpmath.sqrt(mpmath.pi))
+        for k in range(1, 15):
+            co.append((2 * c * co[k] + 2 * co[k - 1]) / (k + 1))
+        row(co)
     out.append("};")
     print("\n".join(out))
 

@@ -728,3 +728,119 @@ float erf_cr32(float x)
     }
     return x < 0.0f ? -r : r;
 }
+
+// ---------------------------------------------------------------- erfc
+
+// Taylor series at row b of CR32_ERF (33 floats: f_0..f_5 as triples, f_6..f_10
+// as pairs, f_11..f_15 as floats) in t, |t| <= 1/16. Fast: f_10..f_6 in
+// float, f_5..f_0 in double-float (about 2^-47); slow: f_15..f_11 in float,
+// f_10..f_6 double-float, f_5..f_0 triple-float (about 2^-70).
+float2 cr32_erf_series(int b, float t)
+{
+    float p = cr32_f(CR32_ERF[b + 26]);
+    [ForceUnroll]
+    for (int k = 9; k >= 6; k--)
+        p = cr32_f(CR32_ERF[b + 18 + 2 * (k - 6)]) + t * p;
+    float2 y = float2(p, 0.0f);
+    [ForceUnroll]
+    for (int k = 5; k >= 0; k--)
+        y = ff_add(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul(y, float2(t, 0.0f)));
+    return y;
+}
+
+float3 cr32_erf_series3(int b, float t)
+{
+    float pt = cr32_f(CR32_ERF[b + 32]);
+    [ForceUnroll]
+    for (int k = 14; k >= 11; k--)
+        pt = cr32_f(CR32_ERF[b + 28 + k - 11]) + t * pt;
+    float2 d = float2(pt, 0.0f);
+    [ForceUnroll]
+    for (int k = 10; k >= 6; k--)
+        d = ff_add(cr32_f2(CR32_ERF[b + 18 + 2 * (k - 6)], CR32_ERF[b + 19 + 2 * (k - 6)]), ff_mul(d, float2(t, 0.0f)));
+    float3 yt = tf_of(d);
+    [ForceUnroll]
+    for (int k = 5; k >= 0; k--)
+        yt = tf_add(cr32_f3(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1], CR32_ERF[b + 3 * k + 2]),
+                    tf_mul(yt, float3(t, 0.0f, 0.0f)));
+    return yt;
+}
+
+// y 2^e as y' 2^e' with y'.x in [1, 2) (y.x > 0, normal), exactly
+float3 cr32_norm(float3 y, inout int e)
+{
+    int ex = int(bit_cast<uint>(y.x) >> 23) - 127;
+    e += ex;
+    return y * bit_cast<float>(uint(127 - ex) << 23);
+}
+
+// erfc x (M209), apart from erf so that erf and gelu keep their speed (one
+// body for both cost them 5 and 11 %). For a = |x|:
+// - x > 10.054194: 0; x < -3.8325067: 2;
+// - x <= 1/2: 1 -+ erf a, erf a by erf's series (rows 0..31): at least
+//   0.4795, so nothing cancels;
+// - x > 1/2: e^(-x^2) erfcx(x), erfcx = e^(x^2) erfc by its Taylor series at
+//   the nearest i/8 (rows 32..108), e^(-x^2) as exp_cr32's 2^(j/64 + e) e^r
+//   from x^2 exactly (hi + lo): no cancellation, and the result's exponent
+//   (down to the subnormals) is e's.
+float erfc_cr32(float x)
+{
+    if (isnan(x)) return x + x;
+    if (x > 10.054194450378418f) return 0.0f;  // (0x4120ddfb: the largest x with erfc x >= 2^-150)
+    if (x < -3.8325066566467285f) return 2.0f;  // (0xc07547ca: below, 2 - erfc x = erfc a < 2^-24)
+    float a = abs(x);
+    bool big = x > 0.5f;
+    // the nearest i/8, so |t| <= 1/16 and t is exact (as in erf_cr32)
+    int i = (int(a * 16.0f) + 1) >> 1;
+    float t = a - float(i) * 0.125f;
+    int b = 33 * (big ? i + 28 : i);
+    float2 y = cr32_erf_series(b, t);
+    int e = 0;
+    if (big)
+    {
+        // e^(-x^2) = 2^(j/64 + e) e^r, -x^2 = -(s.x + s.y) = k ln2/64 + r
+        float2 s = two_prod32(x, x);
+        float kf = floor(-s.x * cr32_f(CR32_EXP_INV) + 0.5f);
+        int k = int(kf);
+        int j = k & 63;
+        e = k >> 6;
+        float ar = -s.x - kf * cr32_f(CR32_EXP_C[0]);  // exact, as in cr32_exp_reduce (x^2 < 102, |k| < 2^14)
+        float2 p2 = two_prod32(kf, cr32_f(CR32_EXP_C[1]));
+        float2 r = ff_add(two_sum32(ar, -p2.x), two_sum32(-s.y, -p2.y - kf * cr32_f(CR32_EXP_C[2])));
+        float2 q = cr32_exp_q(r);
+        // T (1 + q) = T + T q, T = 2^(j/64) to 2^-48, as in cr32_exp_tail
+        float2 tj = cr32_f2(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1]);
+        float2 tq = ff_mul(tj, q);
+        float2 ye = two_sum32(tj.x, tq.x);
+        ye = cr32_fast_two_sum(ye.x, (ye.y + tq.y) + tj.y);
+        y = ff_mul(y, ye);
+    }
+    else
+        y = ff_add(float2(1.0f, 0.0f), x < 0.0f ? y : -y);
+    bool ok;
+    float r = cr32_round(cr32_norm(float3(y.x, y.y, 0.0f), e), e, 2.273736754e-13f, ok);  // 2^-42
+    if (!ok)
+    {
+        float3 yt = cr32_erf_series3(b, t);
+        e = 0;
+        if (big)
+        {
+            float2 s = two_prod32(x, x);
+            float kf = floor(-s.x * cr32_f(CR32_EXP_INV) + 0.5f);
+            int k = int(kf);
+            int j = k & 63;
+            e = k >> 6;
+            float ar = -s.x - kf * cr32_f(CR32_EXP_C[0]);
+            float2 p2 = two_prod32(kf, cr32_f(CR32_EXP_C[1])), p3 = two_prod32(kf, cr32_f(CR32_EXP_C[2]));
+            float3 rt = tf_add(float3(ar, 0.0f, 0.0f), float3(-p2.x, -p2.y, 0.0f));
+            rt = tf_add(rt, float3(-p3.x, -p3.y, -(kf * cr32_f(CR32_EXP_C[3]))));
+            rt = tf_add(rt, float3(-s.y, 0.0f, 0.0f));
+            float3 tt = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
+            yt = tf_mul(yt, tf_mul(tt, cr32_exp_w(rt)));
+        }
+        else
+            yt = tf_add(float3(1.0f, 0.0f, 0.0f), x < 0.0f ? yt : -yt);
+        r = cr32_round(cr32_norm(yt, e), e, 0.0f, ok);
+    }
+    return r;
+}

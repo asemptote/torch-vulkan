@@ -76,7 +76,7 @@ T unary_op(int op, T x)
     case UNARY_LOG1P: return m_log1p_cr(x);
     case UNARY_EXPM1: return m_expm1_cr(x);
     case UNARY_ERF: return m_erf_cr(x);
-    case UNARY_ERFC: return m_erfc(x);
+    case UNARY_ERFC: return m_erfc_cr(x);  // (correctly rounded, M209)
     case UNARY_ERFINV: return m_erfinv(x);
     case UNARY_LGAMMA: return m_lgamma(x);
     case UNARY_DIGAMMA: return m_digamma(x);
