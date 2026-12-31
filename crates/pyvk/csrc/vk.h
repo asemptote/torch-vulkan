@@ -158,6 +158,7 @@ enum Feature : uint32_t {
   kFeatureShared32K = 64,    // >= 32 KiB of shared memory per workgroup (shaders/fft_reg.slang)
   kFeatureIntegrated = 128,  // an integrated GPU (shares the CPU's memory)
   kFeatureInt64 = 256,       // shaderInt64 (64-bit address arithmetic, integer pointers: M56, M58)
+  kFeatureShared38K = 2048,  // >= 38 KiB of shared memory (gemmcm.slang's large tile, convcm.slang: M207)
 };
 
 inline bool has_feature(Feature f) {

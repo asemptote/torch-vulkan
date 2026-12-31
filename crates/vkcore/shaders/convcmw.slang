@@ -113,7 +113,7 @@ uint4 load_a(uint gm, uint gj, uint khi, uint grp)
     uint nj = gj / p.L, l = gj - nj * p.L;
     uint off = (nj * p.mo + grp * p.m + gm) * p.L + l;
     if (AL != 0)
-        return loadAligned<16>((uint4*)(p.g + int(off)));
+        return loadAligned<16>((uint4*)p.g + int(off) / 8);  // (M207: load_b's)
     uint v[8];
     [ForceUnroll]
     for (uint i = 0; i < 8; i++)
@@ -137,7 +137,7 @@ uint4 load_at(uint gj, uint gm, uint khi, uint grp)
 {
     if (gj >= khi || gm >= p.m)
         return uint4(0u);
-    return loadAligned<16>((uint4*)(p.g + int(gj * p.mo + grp * p.m + gm)));
+    return loadAligned<16>((uint4*)p.g + int(gj * p.mo + grp * p.m + gm) / 8);  // (M207: load_b's)
 }
 
 // The 8 values of B at position gj (row of k) from column gq (a multiple of
@@ -176,7 +176,10 @@ uint4 load_b(uint gj, uint gq, uint khi, uint grp)
     int ih = int(oh * p.sh + kh * p.dh) - p.ph, iw = int(ow * p.sw + kw * p.dw) - p.pw;
     if (ih < 0 || ih >= int(p.H) || iw < 0 || iw >= int(p.W))
         return uint4(0u);
-    return loadAligned<16>((uint4*)(p.x + (int(((nj * p.H + uint(ih)) * p.W + uint(iw)) * p.Cx + grp * p.C + c))));
+    // (cast, then offset in pieces of 8: an 8- or 16-bit pointer offset and then cast read
+    // the base's address on AMD's Windows driver, M207; the offset is a multiple of 8, as
+    // the piece is 16-byte aligned and so is the operand, csrc/convolution.cpp)
+    return loadAligned<16>((uint4*)p.x + int(((nj * p.H + uint(ih)) * p.W + uint(iw)) * p.Cx + grp * p.C + c) / 8);
 }
 
 [shader("compute")]

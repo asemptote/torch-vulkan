@@ -152,8 +152,12 @@ uint4 load_a(int base, uint gm, uint gk, bool k_inner, bool vec)
 {
     if (vec && gm < p.m && gk < p.k && (k_inner ? gk + 8 <= p.k : gm + 8 <= p.m))
     {
-        uint4* q = (uint4*)(p.a + (base + int(gm) * p.a_sm + int(gk) * p.a_sk));
-        return loadAligned<16>(q);
+        // (cast, then offset in pieces of 8: an 8- or 16-bit pointer offset
+        // and then cast read the base's address on AMD's Windows driver,
+        // M207; off is a multiple of 8, as the piece is 16-byte aligned and
+        // so is the operand, csrc/linalg.cpp's coop_mode)
+        int off = base + int(gm) * p.a_sm + int(gk) * p.a_sk;
+        return loadAligned<16>((uint4*)p.a + off / 8);
     }
     uint h[8];
     [ForceUnroll]
@@ -171,8 +175,8 @@ uint4 load_b(int base, uint gk, uint gn, bool n_inner, bool vec)
 {
     if (vec && gk < p.k && gn < p.n && (n_inner ? gn + 8 <= p.n : gk + 8 <= p.k))
     {
-        uint4* q = (uint4*)(p.b + (base + int(gk) * p.b_sk + int(gn) * p.b_sn));
-        return loadAligned<16>(q);
+        int off = base + int(gk) * p.b_sk + int(gn) * p.b_sn;  // (as load_a's)
+        return loadAligned<16>((uint4*)p.b + off / 8);
     }
     uint h[8];
     [ForceUnroll]

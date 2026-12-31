@@ -444,8 +444,12 @@ bool gemm_vectors(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c,
       (t != at::kFloat && t != at::kHalf && t != at::kBFloat16)) {
     return false;
   }
-  if (t != at::kFloat && use_coopmat(t) && std::min(m, n) > 1 && !gemv4_everywhere()) {
-    return false;  // (two to eight 16-bit vectors stay on the tensor cores on NVIDIA and AMD GPUs)
+  if (t != at::kFloat && use_coopmat(t) && has_feature(kFeatureShared38K) && std::min(m, n) > 1 &&
+      !gemv4_everywhere()) {
+    // (two to eight 16-bit vectors stay on the tensor cores on NVIDIA and AMD
+    // GPUs; not where gemmcm runs only its medium and small tiles: on AMD's
+    // 680M, [2-8, 4096] x [4096, 4096]^T ran 4-6x faster here, M207)
+    return false;
   }
   for (const at::Tensor* x : {&a, &b, &c, cin}) {
     if (x != nullptr && (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31))) {
@@ -711,9 +715,15 @@ struct CoopPlan {
 CoopPlan coop_plan(int64_t m, int64_t n, int64_t k, int64_t batch) {
   int64_t units = compute_units();
   auto tiles = [&](const CoopTile& t) { return ceil_div(m, t.bm) * ceil_div(n, t.bn) * batch; };
-  const CoopTile &large = kCoopTiles[0], &medium = kCoopTiles[1], &small = kCoopTiles[2];
+  // (the large tile needs 38 KiB of shared memory; with less, as on AMD's
+  // RDNA2 integrated GPUs' 32 KiB, the medium tile stands in for it: M207)
+  const bool large_fits = has_feature(kFeatureShared38K);
+  const CoopTile &large = kCoopTiles[large_fits ? 0 : 1], &medium = kCoopTiles[1], &small = kCoopTiles[2];
   for (const CoopTile& t : kCoopTiles) {
-    if (forced_tile() == t.label) return {&t, fill_splits(tiles(t), units, k, 2048, 8)};
+    if (forced_tile() == t.label) {
+      const CoopTile& f = &t == &kCoopTiles[0] ? large : t;
+      return {&f, fill_splits(tiles(f), units, k, 2048, 8)};
+    }
   }
   if (units == 0) {
     return {&large, 1};
