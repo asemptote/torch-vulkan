@@ -147,6 +147,11 @@ noisy: main itself moved by 4% between runs there, so the +5.6% for the
 float32 one-kernel Jacobi at n = 64 is probably noise: it was −0.2% in an
 earlier build whose float32 Jacobi was the same.
 
+Small matrices pay for the two per-matrix sums, kernels of their own: at
+4096 x 8 x 8, `svd` went from 120 to 125 ms in float32 on the HD 530 (+4%;
+float64 325 to 328 ms), and `lstsq` likewise. From n = 16 the difference is
+under 1%.
+
 The first per-matrix build cost more: the polar step read its flags back in
 three host reads a step (bidiagonal +15% on the AMD iGPU), the merge product
 ran on the whole batch whenever any merge was mixed (eigh 96 +5%), and float64
