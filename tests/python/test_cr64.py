@@ -1,5 +1,5 @@
-"""Correctly rounded float64 exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh and tanh
-(shaders/_cr64.slang, #54): a sample
+"""Correctly rounded float64 exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh, tanh
+and erf (shaders/_cr64.slang, #54): a sample
 of inputs, the special values and the edges of the ranges, against mpmath's
 result rounded once. tools/dev/cr64_check.py checks larger samples.
 
@@ -61,6 +61,13 @@ EDGES["sinh"] = HYP
 EDGES["cosh"] = HYP
 EDGES["tanh"] = HYP + [f64(0x40330FC1931F09C9), f64(0x40330FC1931F09CA), f64(0x4033199999999999),
                        -f64(0x40330FC1931F09C9), -f64(0x40330FC1931F09CA)]
+# 2^-27 (the shortcut) and around it, the 1/8 intervals' edges at 1/16 and
+# 3/16, the largest x with erf x < 1 and the next, subnormals and the
+# smallest normal, either sign
+ERF = [2.0**-27, f64(0x3E3FFFFFFFFFFFFF), f64(0x3E40000000000001), 0.0625, f64(0x3FAFFFFFFFFFFFFF), 0.1875,
+       f64(0x3FC7FFFFFFFFFFFF), 5.9375, f64(0x4017AFB48DC96626), f64(0x4017AFB48DC96627), 5e-324,
+       f64(0x000FFFFFFFFFFFFF), 2.0**-1022, 1.0, 0.5, 2.0, 3.0, 1e-300, f64(0x7FEFFFFFFFFFFFFF)]
+EDGES["erf"] = ERF + [-v for v in ERF]
 POWERS = [2.0**k for k in range(-1074, 1024, 37)] + [10.0**k for k in range(-20, 23)]
 EDGES["log2"] = EDGES["log"] + POWERS
 EDGES["log10"] = EDGES["log"] + POWERS

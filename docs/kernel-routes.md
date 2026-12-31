@@ -141,11 +141,17 @@ Cholesky and `eig` have one route each. More matrices than one launch takes
 `solve`, `inv`, `det`, `slogdet`, `lu_solve`; pieces as equal as can be, so
 each matrix takes the route, and gets the results, of a batch of one launch).
 The LU family's pieces are also of at most 2^28 units of work (M201), so
-that no dispatch takes long enough to trip a GPU watchdog on a slow GPU.
+that no dispatch takes long enough to trip a GPU watchdog on a slow GPU;
+GPUs with more float32 lanes than 96 take that many 96ths more (at most 64
+times, and 8 for float64 and complex128, M206).
 Solves (`solve_triangular`, `triangular_solve`, `cholesky_solve`, the LU
 family's, `ldl_solve`) take any number of matrices and right-hand sides: more
 columns of one matrix than a launch takes (2^30 elements) run in slabs of
-columns, each solved as on its own (M202).
+columns, each solved as on its own (M202). The QR family (`geqrf`, `qr`,
+`householder_product`, `ormqr`), `eigh`, `svd`, `lstsq` and `ldl_factor` run
+in pieces likewise, by launch and by work (eigh n^2 min(n, 64) a matrix, svd
+max(m, n) k min(k, 64), LDL n^3 / 3, QR as LU), and each matrix's results are
+those it gets alone (M203, M206; but for products split by occupancy, M203).
 
 ## Attention
 

@@ -334,6 +334,13 @@ bool use_gemv4(at::ScalarType t, int64_t ncol = 1);
 // device's cooperative matrices (shaders/gemmcm.slang), accumulating in
 // float32. linalg.cpp.
 bool coop_matmul16(at::ScalarType t);
+// Whether bmm with A broadcast over the batch (stride 0: a 1 x 1
+// convolution's weight) and n columns runs as a batched product, reading B
+// and writing the result in place, rather than as one product of the
+// batches side by side, which transposes B and the result (M244).
+// TORCH_VK_BCAST_BMM: 0 never, 1 always; by default on Intel's GPUs for
+// n >= 256. linalg.cpp.
+bool broadcast_bmm_in_place(int64_t n);
 // Lanes of shaders/gemmsg.slang's float32 products, 0 where gemm() does not
 // use it (subgroup_lanes). linalg.cpp.
 uint32_t gemmsg_lanes();

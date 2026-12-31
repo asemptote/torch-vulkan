@@ -25,8 +25,13 @@
 //! The driver then gets the program's own ops as straight-line code. On
 //! anything it does not handle (an opcode it does not know, a phi missing a
 //! live predecessor, 64-bit selectors) it returns None, and the caller
-//! hands the driver the module as it was. Depends only on `std`.
+//! hands the driver the module as it was.
+//!
+//! A [`Module`] is parsed once (kernels.rs keeps one per slots kernel) and
+//! specialised to each program: the parse is about half the pass's time
+//! (M250). Depends only on `std`.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 const OP_NAME: u32 = 5;
@@ -163,28 +168,31 @@ fn evaluate(op: u32, bits: u32, args: &[Value]) -> Option<Value> {
     }
 }
 
-struct Block {
+/// An instruction: the parsed module's own words until the pass changes it.
+type Inst<'a> = Cow<'a, [u32]>;
+
+struct Block<'a> {
     label: u32,
-    insts: Vec<Vec<u32>>, // after the OpLabel, terminator last
+    insts: Vec<Inst<'a>>, // after the OpLabel, terminator last
 }
 
-impl Block {
+impl Block<'_> {
     fn terminator(&self) -> &[u32] {
-        self.insts.last().map(|w| w.as_slice()).unwrap_or(&[])
+        self.insts.last().map(|w| &**w).unwrap_or(&[])
     }
     fn merge(&self) -> Option<&[u32]> {
         let n = self.insts.len();
-        (n >= 2).then(|| self.insts[n - 2].as_slice()).filter(|w| matches!(opcode(w), OP_LOOP_MERGE | OP_SELECTION_MERGE))
+        (n >= 2).then(|| &*self.insts[n - 2]).filter(|w| matches!(opcode(w), OP_LOOP_MERGE | OP_SELECTION_MERGE))
     }
 }
 
-struct Function {
-    head: Vec<Vec<u32>>, // OpFunction and its parameters
-    blocks: Vec<Block>,
-    end: Vec<u32>,
+struct Function<'a> {
+    head: Vec<Inst<'a>>, // OpFunction and its parameters
+    blocks: Vec<Block<'a>>,
+    end: Inst<'a>,
 }
 
-impl Function {
+impl Function<'_> {
     fn id(&self) -> u32 {
         self.head[0][2]
     }
@@ -212,367 +220,419 @@ fn switch_target(t: &[u32], value: u64) -> u32 {
     t[3..].chunks(2).find(|c| c[0] as u64 == value).map(|c| c[1]).unwrap_or(t[2])
 }
 
+/// An instruction's place in [`Module::words`]: (start, length).
+type At = (usize, usize);
+
+/// A function's instructions, by place.
+struct FunctionAt {
+    head: Vec<At>,
+    blocks: Vec<(u32, Vec<At>)>, // (label, the instructions after it)
+    end: At,
+}
+
+/// A module parsed for [`Module::specialise`]: immutable, so one can serve
+/// every program (and thread) of a kernel.
+pub struct Module {
+    words: Vec<u32>,
+    globals: Vec<At>,
+    functions: Vec<FunctionAt>,
+    bits: HashMap<u32, u32>,     // (integer types' widths, bools' 1)
+    spec_ids: HashMap<u32, u32>, // (id, SpecId)
+}
+
 /// The module specialised (above) to `values`, (SpecId, value) pairs; ids
 /// not given keep their defaults, as the driver would. None if the module
 /// has something the pass does not handle.
 pub fn specialise(words: &[u32], values: &[(u32, u32)]) -> Option<Vec<u32>> {
-    if words.len() < 5 {
-        return None;
-    }
-    let mut insts: Vec<Vec<u32>> = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        if n == 0 || i + n > words.len() {
+    Module::parse(words.to_vec())?.specialise(values)
+}
+
+impl Module {
+    /// `words` parsed; None if the pass would not handle the module.
+    pub fn parse(words: Vec<u32>) -> Option<Module> {
+        if words.len() < 5 {
             return None;
         }
-        insts.push(words[i..i + n].to_vec());
-        i += n;
-    }
-    let given: HashMap<u32, u32> = values.iter().copied().collect();
-
-    // The module's sections: everything before the first OpFunction, then
-    // the functions.
-    let first_fn = insts.iter().position(|w| opcode(w) == OP_FUNCTION).unwrap_or(insts.len());
-    let mut globals: Vec<Vec<u32>> = insts[..first_fn].to_vec();
-    let mut functions: Vec<Function> = Vec::new();
-    {
-        let mut rest = insts[first_fn..].iter();
-        while let Some(w) = rest.next() {
-            if opcode(w) != OP_FUNCTION {
+        let mut insts: Vec<At> = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            if n == 0 || i + n > words.len() {
                 return None;
             }
-            let mut f = Function { head: vec![w.clone()], blocks: Vec::new(), end: Vec::new() };
-            loop {
-                let w = rest.next()?;
-                match opcode(w) {
-                    OP_FUNCTION_PARAMETER if f.blocks.is_empty() => f.head.push(w.clone()),
-                    OP_LABEL => f.blocks.push(Block { label: w[1], insts: Vec::new() }),
-                    OP_FUNCTION_END => {
-                        f.end = w.clone();
-                        break;
-                    }
-                    _ => f.blocks.last_mut()?.insts.push(w.clone()),
-                }
-            }
-            if f.blocks.iter().any(|b| !b.insts.last().is_some_and(|t| is_terminator(opcode(t)))) {
-                return None;
-            }
-            functions.push(f);
+            insts.push((i, n));
+            i += n;
         }
-    }
-    if globals.iter().any(|w| matches!(opcode(w), OP_DECORATION_GROUP | OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE)) {
-        return None;
+        let at = |a: &At| &words[a.0..a.0 + a.1];
+
+        // The module's sections: everything before the first OpFunction, then
+        // the functions.
+        let first_fn = insts.iter().position(|a| opcode(at(a)) == OP_FUNCTION).unwrap_or(insts.len());
+        let globals: Vec<At> = insts[..first_fn].to_vec();
+        let mut functions: Vec<FunctionAt> = Vec::new();
+        {
+            let mut rest = insts[first_fn..].iter();
+            while let Some(a) = rest.next() {
+                if opcode(at(a)) != OP_FUNCTION {
+                    return None;
+                }
+                let mut f = FunctionAt { head: vec![*a], blocks: Vec::new(), end: (0, 0) };
+                loop {
+                    let a = rest.next()?;
+                    let w = at(a);
+                    match opcode(w) {
+                        OP_FUNCTION_PARAMETER if f.blocks.is_empty() => f.head.push(*a),
+                        OP_LABEL => f.blocks.push((w[1], Vec::new())),
+                        OP_FUNCTION_END => {
+                            f.end = *a;
+                            break;
+                        }
+                        _ => f.blocks.last_mut()?.1.push(*a),
+                    }
+                }
+                if f.blocks.iter().any(|b| !b.1.last().is_some_and(|t| is_terminator(opcode(at(t))))) {
+                    return None;
+                }
+                functions.push(f);
+            }
+        }
+        if globals.iter().any(|a| matches!(opcode(at(a)), OP_DECORATION_GROUP | OP_GROUP_DECORATE | OP_GROUP_MEMBER_DECORATE)) {
+            return None;
+        }
+
+        // Types: integer widths, bools.
+        let mut bits: HashMap<u32, u32> = HashMap::new();
+        for a in &globals {
+            let w = at(a);
+            match opcode(w) {
+                OP_TYPE_INT => {
+                    bits.insert(w[1], w[2]);
+                }
+                OP_TYPE_BOOL => {
+                    bits.insert(w[1], 1);
+                }
+                _ => {}
+            }
+        }
+        let spec_ids: HashMap<u32, u32> = globals
+            .iter()
+            .map(at)
+            .filter(|w| opcode(w) == OP_DECORATE && w.len() >= 4 && w[2] == DECORATION_SPEC_ID)
+            .map(|w| (w[1], w[3]))
+            .collect();
+        Some(Module { words, globals, functions, bits, spec_ids })
     }
 
-    // Types: integer widths, bools.
-    let mut bits: HashMap<u32, u32> = HashMap::new();
-    for w in &globals {
-        match opcode(w) {
-            OP_TYPE_INT => {
-                bits.insert(w[1], w[2]);
-            }
-            OP_TYPE_BOOL => {
-                bits.insert(w[1], 1);
-            }
-            _ => {}
-        }
-    }
-    let spec_ids: HashMap<u32, u32> = globals
-        .iter()
-        .filter(|w| opcode(w) == OP_DECORATE && w.len() >= 4 && w[2] == DECORATION_SPEC_ID)
-        .map(|w| (w[1], w[3]))
-        .collect();
+    /// The module specialised (above) to `values`; None if the pass does
+    /// not handle it.
+    pub fn specialise(&self, values: &[(u32, u32)]) -> Option<Vec<u32>> {
+        let words = &self.words[..];
+        let at = |a: &At| -> Inst<'_> { Cow::Borrowed(&words[a.0..a.0 + a.1]) };
+        let given: HashMap<u32, u32> = values.iter().copied().collect();
+        let mut globals: Vec<Inst> = self.globals.iter().map(at).collect();
+        let mut functions: Vec<Function> = self
+            .functions
+            .iter()
+            .map(|f| Function {
+                head: f.head.iter().map(at).collect(),
+                blocks: f.blocks.iter().map(|(label, insts)| Block { label: *label, insts: insts.iter().map(at).collect() }).collect(),
+                end: at(&f.end),
+            })
+            .collect();
+        let (bits, spec_ids) = (&self.bits, &self.spec_ids);
 
-    // Freeze the specialisation constants and evaluate what follows from them.
-    let mut known: HashMap<u32, Value> = HashMap::new();
-    let mut frozen: HashSet<u32> = HashSet::new();
-    let mut unfrozen: HashSet<u32> = HashSet::new(); // (OpSpecConstantOp and composites left)
-    let literal = |w: &[u32], b: u32| -> Option<u64> {
-        match (b, w.len()) {
-            (1..=32, 4) => Some(w[3] as u64),
-            (33..=64, 5) => Some(w[3] as u64 | (w[4] as u64) << 32),
-            _ => None,
-        }
-    };
-    for w in globals.iter_mut() {
-        let op = opcode(w);
-        match op {
-            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE => {
-                known.insert(w[2], Value::new((op == OP_CONSTANT_TRUE) as u64, 1));
+        // Freeze the specialisation constants and evaluate what follows from them.
+        let mut known: HashMap<u32, Value> = HashMap::new();
+        let mut frozen: HashSet<u32> = HashSet::new();
+        let mut unfrozen: HashSet<u32> = HashSet::new(); // (OpSpecConstantOp and composites left)
+        let literal = |w: &[u32], b: u32| -> Option<u64> {
+            match (b, w.len()) {
+                (1..=32, 4) => Some(w[3] as u64),
+                (33..=64, 5) => Some(w[3] as u64 | (w[4] as u64) << 32),
+                _ => None,
             }
-            OP_CONSTANT => {
-                if let Some(&b) = bits.get(&w[1]) {
-                    known.insert(w[2], Value::new(literal(w, b)?, b));
+        };
+        for w in globals.iter_mut() {
+            let op = opcode(w);
+            match op {
+                OP_CONSTANT_TRUE | OP_CONSTANT_FALSE => {
+                    known.insert(w[2], Value::new((op == OP_CONSTANT_TRUE) as u64, 1));
                 }
-            }
-            OP_SPEC_CONSTANT_TRUE | OP_SPEC_CONSTANT_FALSE => {
-                let v = match spec_ids.get(&w[2]).and_then(|s| given.get(s)) {
-                    Some(&v) => v != 0,
-                    None => op == OP_SPEC_CONSTANT_TRUE,
-                };
-                *w = inst(if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, &[w[1], w[2]]);
-                known.insert(w[2], Value::new(v as u64, 1));
-                frozen.insert(w[2]);
-            }
-            OP_SPEC_CONSTANT => {
-                if let Some(&v) = spec_ids.get(&w[2]).and_then(|s| given.get(s)) {
-                    if w.len() != 4 {
-                        return None; // (a 64-bit constant given 32 bits)
+                OP_CONSTANT => {
+                    if let Some(&b) = bits.get(&w[1]) {
+                        known.insert(w[2], Value::new(literal(w, b)?, b));
                     }
-                    w[3] = v;
                 }
-                w[0] = (w[0] & 0xffff_0000) | OP_CONSTANT;
-                if let Some(&b) = bits.get(&w[1]) {
-                    known.insert(w[2], Value::new(literal(w, b)?, b));
-                }
-                frozen.insert(w[2]);
-            }
-            OP_SPEC_CONSTANT_OP => {
-                let args: Option<Vec<Value>> = w[4..].iter().map(|a| known.get(a).copied()).collect();
-                let result = bits.get(&w[1]).copied().zip(args).and_then(|(b, args)| evaluate(w[3], b, &args).map(|v| (b, v)));
-                // (one this pass cannot evaluate stays an OpSpecConstantOp of
-                // constants, which the driver folds)
-                if result.is_none() {
-                    unfrozen.insert(w[2]);
-                }
-                if let Some((b, v)) = result {
-                    *w = match b {
-                        1 => inst(if v.v != 0 { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, &[w[1], w[2]]),
-                        2..=32 => inst(OP_CONSTANT, &[w[1], w[2], v.v as u32]),
-                        _ => inst(OP_CONSTANT, &[w[1], w[2], v.v as u32, (v.v >> 32) as u32]),
+                OP_SPEC_CONSTANT_TRUE | OP_SPEC_CONSTANT_FALSE => {
+                    let v = match spec_ids.get(&w[2]).and_then(|s| given.get(s)) {
+                        Some(&v) => v != 0,
+                        None => op == OP_SPEC_CONSTANT_TRUE,
                     };
-                    known.insert(w[2], v);
+                    *w = Cow::Owned(inst(if v { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, &[w[1], w[2]]));
+                    known.insert(w[2], Value::new(v as u64, 1));
                     frozen.insert(w[2]);
                 }
-            }
-            OP_SPEC_CONSTANT_COMPOSITE => {
-                if w[3..].iter().any(|a| unfrozen.contains(a)) {
-                    unfrozen.insert(w[2]);
-                } else {
-                    w[0] = (w[0] & 0xffff_0000) | OP_CONSTANT_COMPOSITE;
-                    frozen.insert(w[2]);
-                }
-            }
-            _ => {}
-        }
-    }
-    // (any specialisation constant left is an OpSpecConstantOp or composite
-    // of frozen constants: no SpecId)
-    let selector = globals
-        .iter()
-        .find(|w| opcode(w) == OP_CONSTANT && w.len() == 4 && bits.get(&w[1]) == Some(&32))
-        .map(|w| w[2])?;
-
-    // Fold in function bodies, given which edges can run: optimistic
-    // reachability (every edge), refined as conditions become known.
-    let result_bits = |w: &[u32]| -> Option<u32> { bits.get(w.get(1)?).copied() };
-    for f in &functions {
-        let index: HashMap<u32, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
-        loop {
-            let before = known.len();
-            let live = reachable(f, &index, &known);
-            let live_edges: HashSet<(u32, u32)> =
-                live.iter().flat_map(|&b| successors(f.blocks[b].terminator(), &known).into_iter().map(move |s| (b, s))).map(|(b, s)| (f.blocks[b].label, s)).collect();
-            for &b in &live {
-                let block = &f.blocks[b];
-                for w in &block.insts {
-                    let op = opcode(w);
-                    if w.len() < 3 || known.contains_key(&w[2]) {
-                        continue;
-                    }
-                    let Some(rb) = result_bits(w) else { continue };
-                    if op == OP_PHI {
-                        let incoming: Vec<Option<Value>> = w[3..]
-                            .chunks(2)
-                            .filter(|c| c.len() == 2 && live_edges.contains(&(c[1], block.label)))
-                            .map(|c| known.get(&c[0]).copied())
-                            .collect();
-                        if let Some(Some(v)) = incoming.first() {
-                            if incoming.iter().all(|x| *x == Some(*v)) {
-                                known.insert(w[2], *v);
-                            }
+                OP_SPEC_CONSTANT => {
+                    if let Some(&v) = spec_ids.get(&w[2]).and_then(|s| given.get(s)) {
+                        if w.len() != 4 {
+                            return None; // (a 64-bit constant given 32 bits)
                         }
-                        continue;
+                        w.to_mut()[3] = v;
                     }
-                    if !matches!(op, 83 | 113 | 114 | 124 | 126 | 128..=138 | 164..=179 | 194..=200) {
-                        continue;
+                    let head = (w[0] & 0xffff_0000) | OP_CONSTANT;
+                    w.to_mut()[0] = head;
+                    if let Some(&b) = bits.get(&w[1]) {
+                        known.insert(w[2], Value::new(literal(w, b)?, b));
                     }
-                    let args: Option<Vec<Value>> = w[3..].iter().map(|a| known.get(a).copied()).collect();
-                    if let Some(v) = args.and_then(|a| evaluate(op, rb, &a)) {
+                    frozen.insert(w[2]);
+                }
+                OP_SPEC_CONSTANT_OP => {
+                    let args: Option<Vec<Value>> = w[4..].iter().map(|a| known.get(a).copied()).collect();
+                    let result = bits.get(&w[1]).copied().zip(args).and_then(|(b, args)| evaluate(w[3], b, &args).map(|v| (b, v)));
+                    // (one this pass cannot evaluate stays an OpSpecConstantOp of
+                    // constants, which the driver folds)
+                    if result.is_none() {
+                        unfrozen.insert(w[2]);
+                    }
+                    if let Some((b, v)) = result {
+                        *w = Cow::Owned(match b {
+                            1 => inst(if v.v != 0 { OP_CONSTANT_TRUE } else { OP_CONSTANT_FALSE }, &[w[1], w[2]]),
+                            2..=32 => inst(OP_CONSTANT, &[w[1], w[2], v.v as u32]),
+                            _ => inst(OP_CONSTANT, &[w[1], w[2], v.v as u32, (v.v >> 32) as u32]),
+                        });
                         known.insert(w[2], v);
+                        frozen.insert(w[2]);
                     }
                 }
-            }
-            if known.len() == before {
-                break;
-            }
-        }
-    }
-
-    // One target for each selection whose decision is known, then the
-    // blocks, phi entries and functions no longer reached.
-    for f in functions.iter_mut() {
-        let mut originals: HashMap<usize, Vec<u32>> = HashMap::new(); // (terminators rewritten, by block)
-        for (i, b) in f.blocks.iter_mut().enumerate() {
-            let n = b.insts.len();
-            let t = b.insts[n - 1].clone();
-            originals.insert(i, t.clone());
-            let merge = b.merge().map(|m| m.to_vec());
-            match opcode(&t) {
-                OP_SWITCH => {
-                    if let Some(s) = known.get(&t[1]) {
-                        if s.bits > 32 {
-                            return None; // (64-bit case literals)
-                        }
-                        let target = successors(&t, &known)[0];
-                        b.insts[n - 1] = inst(OP_SWITCH, &[t[1], target]);
-                    }
-                }
-                OP_BRANCH_CONDITIONAL if known.contains_key(&t[1]) => {
-                    let target = successors(&t, &known)[0];
-                    match merge.as_deref().map(opcode) {
-                        // (an if: a switch with one target keeps its construct)
-                        Some(OP_SELECTION_MERGE) => b.insts[n - 1] = inst(OP_SWITCH, &[selector, target]),
-                        // (a loop's own condition: left to the driver)
-                        Some(_) => {}
-                        // (a break, a continue or a back edge)
-                        None => b.insts[n - 1] = inst(OP_BRANCH, &[target]),
+                OP_SPEC_CONSTANT_COMPOSITE => {
+                    if w[3..].iter().any(|a| unfrozen.contains(a)) {
+                        unfrozen.insert(w[2]);
+                    } else {
+                        let head = (w[0] & 0xffff_0000) | OP_CONSTANT_COMPOSITE;
+                        w.to_mut()[0] = head;
+                        frozen.insert(w[2]);
                     }
                 }
                 _ => {}
             }
         }
-        originals.retain(|&i, t| f.blocks[i].terminator() != t.as_slice());
-        let index: HashMap<u32, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
-        let empty = HashMap::new();
-        // A live header's merge block no longer reached (an `if` whose
-        // chosen side leaves through an outer construct's merge, as slang's
-        // early returns do): its predecessors' decisions are put back and
-        // left to the driver. (Mesa fails to build a pipeline whose
-        // selection has an unreachable merge, valid as it is.)
-        loop {
+        // (any specialisation constant left is an OpSpecConstantOp or composite
+        // of frozen constants: no SpecId)
+        let selector = globals
+            .iter()
+            .find(|w| opcode(w) == OP_CONSTANT && w.len() == 4 && bits.get(&w[1]) == Some(&32))
+            .map(|w| w[2])?;
+
+        // Fold in function bodies, given which edges can run: optimistic
+        // reachability (every edge), refined as conditions become known.
+        let result_bits = |w: &[u32]| -> Option<u32> { bits.get(w.get(1)?).copied() };
+        for f in &functions {
+            let index: HashMap<u32, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
+            loop {
+                let before = known.len();
+                let live = reachable(f, &index, &known);
+                let live_edges: HashSet<(u32, u32)> =
+                    live.iter().flat_map(|&b| successors(f.blocks[b].terminator(), &known).into_iter().map(move |s| (b, s))).map(|(b, s)| (f.blocks[b].label, s)).collect();
+                for &b in &live {
+                    let block = &f.blocks[b];
+                    for w in &block.insts {
+                        let op = opcode(w);
+                        if w.len() < 3 || known.contains_key(&w[2]) {
+                            continue;
+                        }
+                        let Some(rb) = result_bits(w) else { continue };
+                        if op == OP_PHI {
+                            let incoming: Vec<Option<Value>> = w[3..]
+                                .chunks(2)
+                                .filter(|c| c.len() == 2 && live_edges.contains(&(c[1], block.label)))
+                                .map(|c| known.get(&c[0]).copied())
+                                .collect();
+                            if let Some(Some(v)) = incoming.first() {
+                                if incoming.iter().all(|x| *x == Some(*v)) {
+                                    known.insert(w[2], *v);
+                                }
+                            }
+                            continue;
+                        }
+                        if !matches!(op, 83 | 113 | 114 | 124 | 126 | 128..=138 | 164..=179 | 194..=200) {
+                            continue;
+                        }
+                        let args: Option<Vec<Value>> = w[3..].iter().map(|a| known.get(a).copied()).collect();
+                        if let Some(v) = args.and_then(|a| evaluate(op, rb, &a)) {
+                            known.insert(w[2], v);
+                        }
+                    }
+                }
+                if known.len() == before {
+                    break;
+                }
+            }
+        }
+
+        // One target for each selection whose decision is known, then the
+        // blocks, phi entries and functions no longer reached.
+        for f in functions.iter_mut() {
+            let mut originals: HashMap<usize, Inst> = HashMap::new(); // (terminators rewritten, by block)
+            for (i, b) in f.blocks.iter_mut().enumerate() {
+                let n = b.insts.len();
+                let t = b.insts[n - 1].clone();
+                originals.insert(i, t.clone());
+                let merge = b.merge().map(|m| m.to_vec());
+                match opcode(&t) {
+                    OP_SWITCH => {
+                        if let Some(s) = known.get(&t[1]) {
+                            if s.bits > 32 {
+                                return None; // (64-bit case literals)
+                            }
+                            let target = successors(&t, &known)[0];
+                            b.insts[n - 1] = Cow::Owned(inst(OP_SWITCH, &[t[1], target]));
+                        }
+                    }
+                    OP_BRANCH_CONDITIONAL if known.contains_key(&t[1]) => {
+                        let target = successors(&t, &known)[0];
+                        match merge.as_deref().map(opcode) {
+                            // (an if: a switch with one target keeps its construct)
+                            Some(OP_SELECTION_MERGE) => b.insts[n - 1] = Cow::Owned(inst(OP_SWITCH, &[selector, target])),
+                            // (a loop's own condition: left to the driver)
+                            Some(_) => {}
+                            // (a break, a continue or a back edge)
+                            None => b.insts[n - 1] = Cow::Owned(inst(OP_BRANCH, &[target])),
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            originals.retain(|&i, t| f.blocks[i].terminator() != &**t);
+            let index: HashMap<u32, usize> = f.blocks.iter().enumerate().map(|(i, b)| (b.label, i)).collect();
+            let empty = HashMap::new();
+            // A live header's merge block no longer reached (an `if` whose
+            // chosen side leaves through an outer construct's merge, as slang's
+            // early returns do): its predecessors' decisions are put back and
+            // left to the driver. (Mesa fails to build a pipeline whose
+            // selection has an unreachable merge, valid as it is.)
+            loop {
+                let live = reachable(f, &index, &empty);
+                let live_set: HashSet<usize> = live.iter().copied().collect();
+                let dead_merges: HashSet<u32> = live
+                    .iter()
+                    .filter_map(|&b| f.blocks[b].merge().map(|m| m[1]))
+                    .filter(|m| index.get(m).is_some_and(|i| !live_set.contains(i)))
+                    .collect();
+                let restore: Vec<usize> = originals
+                    .iter()
+                    .filter(|(_, t)| successors(t, &empty).iter().any(|s| dead_merges.contains(s)))
+                    .map(|(&i, _)| i)
+                    .collect();
+                if restore.is_empty() {
+                    break;
+                }
+                for i in restore {
+                    let t = originals.remove(&i).unwrap();
+                    *f.blocks[i].insts.last_mut().unwrap() = t;
+                }
+            }
             let live = reachable(f, &index, &empty);
             let live_set: HashSet<usize> = live.iter().copied().collect();
-            let dead_merges: HashSet<u32> = live
-                .iter()
-                .filter_map(|&b| f.blocks[b].merge().map(|m| m[1]))
-                .filter(|m| index.get(m).is_some_and(|i| !live_set.contains(i)))
-                .collect();
-            let restore: Vec<usize> = originals
-                .iter()
-                .filter(|(_, t)| successors(t, &empty).iter().any(|s| dead_merges.contains(s)))
-                .map(|(&i, _)| i)
-                .collect();
-            if restore.is_empty() {
-                break;
-            }
-            for i in restore {
-                let t = originals.remove(&i).unwrap();
-                *f.blocks[i].insts.last_mut().unwrap() = t;
-            }
-        }
-        let live = reachable(f, &index, &empty);
-        let live_set: HashSet<usize> = live.iter().copied().collect();
-        let mut keep_as: HashSet<usize> = HashSet::new(); // (dead, but a live header's merge block)
-        for &b in &live {
-            if let Some(m) = f.blocks[b].merge() {
-                let merge_block = *index.get(&m[1])?;
-                if !live_set.contains(&merge_block) {
-                    keep_as.insert(merge_block);
-                }
-                if opcode(m) == OP_LOOP_MERGE && !live_set.contains(index.get(&m[2])?) {
-                    // (its back edge's phi entries would name values from
-                    // removed blocks: none in the fused kernels, whose
-                    // loops' conditions are not constant)
-                    return None;
-                }
-            }
-        }
-        let mut preds: HashMap<u32, HashSet<u32>> = HashMap::new();
-        for &b in &live {
-            for s in successors(f.blocks[b].terminator(), &empty) {
-                preds.entry(s).or_default().insert(f.blocks[b].label);
-            }
-        }
-        let mut blocks = Vec::new();
-        for (i, mut b) in std::mem::take(&mut f.blocks).into_iter().enumerate() {
-            if live_set.contains(&i) {
-                let p = preds.get(&b.label).cloned().unwrap_or_default();
-                for w in b.insts.iter_mut().filter(|w| opcode(w) == OP_PHI) {
-                    let pairs: Vec<u32> = w[3..].chunks(2).filter(|c| p.contains(&c[1])).flatten().copied().collect();
-                    let parents: HashSet<u32> = pairs.chunks(2).map(|c| c[1]).collect();
-                    if parents != p {
-                        return None; // (a live predecessor with no entry)
+            let mut keep_as: HashSet<usize> = HashSet::new(); // (dead, but a live header's merge block)
+            for &b in &live {
+                if let Some(m) = f.blocks[b].merge() {
+                    let merge_block = *index.get(&m[1])?;
+                    if !live_set.contains(&merge_block) {
+                        keep_as.insert(merge_block);
                     }
-                    *w = inst(OP_PHI, &[&w[1..3], &pairs[..]].concat());
-                }
-                blocks.push(b);
-            } else if keep_as.contains(&i) {
-                b.insts = vec![inst(OP_UNREACHABLE, &[])];
-                blocks.push(b);
-            }
-        }
-        f.blocks = blocks;
-    }
-    let entries: Vec<u32> = globals.iter().filter(|w| opcode(w) == OP_ENTRY_POINT).map(|w| w[2]).collect();
-    let by_id: HashMap<u32, usize> = functions.iter().enumerate().map(|(i, f)| (f.id(), i)).collect();
-    let mut called: HashSet<u32> = HashSet::new();
-    let mut stack = entries;
-    while let Some(id) = stack.pop() {
-        if !called.insert(id) {
-            continue;
-        }
-        let f = &functions[*by_id.get(&id)?];
-        for b in &f.blocks {
-            for w in b.insts.iter().filter(|w| opcode(w) == OP_FUNCTION_CALL) {
-                stack.push(w[3]);
-            }
-        }
-    }
-    functions.retain(|f| called.contains(&f.id()));
-
-    // Names and decorations of ids no longer defined; SpecIds of the frozen.
-    let mut defined: HashSet<u32> = HashSet::new();
-    for w in globals.iter().chain(functions.iter().flat_map(|f| f.head.iter())) {
-        if let Some(id) = result_id(w)? {
-            defined.insert(id);
-        }
-    }
-    for f in &functions {
-        for b in &f.blocks {
-            defined.insert(b.label);
-            for w in &b.insts {
-                if let Some(id) = result_id(w)? {
-                    defined.insert(id);
+                    if opcode(m) == OP_LOOP_MERGE && !live_set.contains(index.get(&m[2])?) {
+                        // (its back edge's phi entries would name values from
+                        // removed blocks: none in the fused kernels, whose
+                        // loops' conditions are not constant)
+                        return None;
+                    }
                 }
             }
+            let mut preds: HashMap<u32, HashSet<u32>> = HashMap::new();
+            for &b in &live {
+                for s in successors(f.blocks[b].terminator(), &empty) {
+                    preds.entry(s).or_default().insert(f.blocks[b].label);
+                }
+            }
+            let mut blocks = Vec::new();
+            for (i, mut b) in std::mem::take(&mut f.blocks).into_iter().enumerate() {
+                if live_set.contains(&i) {
+                    let p = preds.get(&b.label).cloned().unwrap_or_default();
+                    for w in b.insts.iter_mut().filter(|w| opcode(w) == OP_PHI) {
+                        let pairs: Vec<u32> = w[3..].chunks(2).filter(|c| p.contains(&c[1])).flatten().copied().collect();
+                        let parents: HashSet<u32> = pairs.chunks(2).map(|c| c[1]).collect();
+                        if parents != p {
+                            return None; // (a live predecessor with no entry)
+                        }
+                        *w = Cow::Owned(inst(OP_PHI, &[&w[1..3], &pairs[..]].concat()));
+                    }
+                    blocks.push(b);
+                } else if keep_as.contains(&i) {
+                    b.insts = vec![Cow::Owned(inst(OP_UNREACHABLE, &[]))];
+                    blocks.push(b);
+                }
+            }
+            f.blocks = blocks;
         }
-    }
-    globals.retain(|w| match opcode(w) {
-        OP_NAME | OP_MEMBER_NAME | OP_MEMBER_DECORATE => defined.contains(&w[1]),
-        OP_DECORATE => defined.contains(&w[1]) && !(w[2] == DECORATION_SPEC_ID && frozen.contains(&w[1])),
-        _ => true,
-    });
-    // (an OpSpecConstantOp or composite left unevaluated keeps no SpecId: it never had one)
+        let entries: Vec<u32> = globals.iter().filter(|w| opcode(w) == OP_ENTRY_POINT).map(|w| w[2]).collect();
+        let by_id: HashMap<u32, usize> = functions.iter().enumerate().map(|(i, f)| (f.id(), i)).collect();
+        let mut called: HashSet<u32> = HashSet::new();
+        let mut stack = entries;
+        while let Some(id) = stack.pop() {
+            if !called.insert(id) {
+                continue;
+            }
+            let f = &functions[*by_id.get(&id)?];
+            for b in &f.blocks {
+                for w in b.insts.iter().filter(|w| opcode(w) == OP_FUNCTION_CALL) {
+                    stack.push(w[3]);
+                }
+            }
+        }
+        functions.retain(|f| called.contains(&f.id()));
 
-    let mut out = words[..5].to_vec();
-    for w in &globals {
-        out.extend_from_slice(w);
-    }
-    for f in &functions {
-        for w in &f.head {
+        // Names and decorations of ids no longer defined; SpecIds of the frozen.
+        let mut defined: HashSet<u32> = HashSet::new();
+        for w in globals.iter().chain(functions.iter().flat_map(|f| f.head.iter())) {
+            if let Some(id) = result_id(w)? {
+                defined.insert(id);
+            }
+        }
+        for f in &functions {
+            for b in &f.blocks {
+                defined.insert(b.label);
+                for w in &b.insts {
+                    if let Some(id) = result_id(w)? {
+                        defined.insert(id);
+                    }
+                }
+            }
+        }
+        globals.retain(|w| match opcode(w) {
+            OP_NAME | OP_MEMBER_NAME | OP_MEMBER_DECORATE => defined.contains(&w[1]),
+            OP_DECORATE => defined.contains(&w[1]) && !(w[2] == DECORATION_SPEC_ID && frozen.contains(&w[1])),
+            _ => true,
+        });
+        // (an OpSpecConstantOp or composite left unevaluated keeps no SpecId: it never had one)
+
+        let mut out = words[..5].to_vec();
+        for w in &globals {
             out.extend_from_slice(w);
         }
-        for b in &f.blocks {
-            out.extend(inst(OP_LABEL, &[b.label]));
-            for w in &b.insts {
+        for f in &functions {
+            for w in &f.head {
                 out.extend_from_slice(w);
             }
+            for b in &f.blocks {
+                out.extend(inst(OP_LABEL, &[b.label]));
+                for w in &b.insts {
+                    out.extend_from_slice(w);
+                }
+            }
+            out.extend_from_slice(&f.end);
         }
-        out.extend_from_slice(&f.end);
+        Some(out)
     }
-    Some(out)
 }
 
 /// The blocks reachable from the entry, in order of discovery, given what
@@ -786,10 +846,35 @@ mod tests {
         assert!(out.status.success(), "{what}: spirv-val: {}", String::from_utf8_lossy(&out.stderr));
     }
 
-    /// Every slots kernel, specialised to each representative program (and
-    /// after AMD's pointer rewrite, push_pointers.rs): the pass handles it,
-    /// keeps exactly the program's op functions and no specialisation
-    /// constant, and spirv-val accepts the result.
+    /// Whether a module casts an offset pointer to an integer, an
+    /// OpConvertPtrToU of an access chain (push_pointers.rs's
+    /// no_cast_after_an_offset: AMD's driver drops the offset).
+    fn cast_after_an_offset(words: &[u32]) -> bool {
+        let mut chains = HashSet::new();
+        let mut casts = Vec::new();
+        let mut i = 5;
+        while i < words.len() {
+            let n = (words[i] >> 16) as usize;
+            let w = &words[i..i + n];
+            match opcode(w) {
+                65..=67 | 70 if n >= 3 => {
+                    chains.insert(w[2]);
+                }
+                117 if n == 4 => casts.push(w[3]), // OpConvertPtrToU
+                _ => {}
+            }
+            i += n;
+        }
+        casts.iter().any(|c| chains.contains(c))
+    }
+
+    /// Every slots kernel, parsed once and specialised to each
+    /// representative program, then rewritten as kernels.rs does on the
+    /// devices that need it (push_pointers.rs's integer pointers on AMD,
+    /// wide_address.rs's 64-bit addresses for large tensors): the pass
+    /// handles it, keeps exactly the program's op functions and no
+    /// specialisation constant, the rewrites handle what it leaves (with
+    /// no cast after an offset), and spirv-val accepts every result.
     #[test]
     fn every_slots_kernel() {
         let val = spirv_val();
@@ -803,8 +888,7 @@ mod tests {
             let words = words_of(name);
             let present = op_functions(&words);
             assert!(present.len() >= 50, "{name}: {} op functions", present.len());
-            let mut amd = words.clone();
-            crate::push_pointers::integer_pointers(&mut amd);
+            let module = Module::parse(words.clone()).unwrap_or_else(|| panic!("{name}: not parsed"));
             if let Some(val) = &val {
                 validate(val, &words, name);
             }
@@ -832,15 +916,13 @@ mod tests {
                 // F16_HW and F16_NARROW, constant_id 100 and 101)
                 let mut f16_hw = values.clone();
                 f16_hw.extend([(100, 1), (101, 1)]);
-                for (module, values, how) in
-                    [(&words, values, ""), (&amd, values, " (integer pointers)"), (&words, &f16_hw, " (float16 conversions)")]
-                {
+                for (values, how) in [(values, ""), (&f16_hw, " (float16 conversions)")] {
                     let t = std::time::Instant::now();
-                    let pruned = specialise(module, values).unwrap_or_else(|| panic!("{name}, {what}{how}: not handled"));
+                    let pruned = module.specialise(values).unwrap_or_else(|| panic!("{name}, {what}{how}: not handled"));
+                    let took = t.elapsed();
                     // (no selection left with an unreachable merge: Mesa
                     // cannot build such a pipeline)
-                    assert!(unreachable(&pruned).is_subset(&unreachable(module)), "{name}, {what}{how}: a merge made unreachable");
-                    let took = t.elapsed();
+                    assert!(unreachable(&pruned).is_subset(&unreachable(&words)), "{name}, {what}{how}: a merge made unreachable");
                     let kept = op_functions(&pruned);
                     // (slang inlines a few one-instruction ops, abs, floor,
                     // ceil and trunc, [noinline] or not)
@@ -855,12 +937,28 @@ mod tests {
                     if let Some(val) = &val {
                         validate(val, &pruned, &format!("{name}, {what}{how}"));
                     }
+                    // (then AMD's integer pointers, and 64-bit addresses)
+                    let mut amd = pruned.clone();
+                    let r = crate::push_pointers::integer_pointers(&mut amd);
+                    assert_eq!(r.unresolved, 0, "{name}, {what}{how}: integer pointers: uses not handled");
+                    assert!(!cast_after_an_offset(&amd), "{name}, {what}{how}: integer pointers: a cast after an offset");
+                    let mut wide = amd.clone();
+                    let w = crate::wide_address::integer_addresses(&mut wide);
+                    assert_eq!(w.unresolved, 0, "{name}, {what}{how}: wide addresses: chains not handled");
+                    let mut wide_only = pruned.clone();
+                    assert_eq!(crate::wide_address::integer_addresses(&mut wide_only).unresolved, 0, "{name}, {what}{how}: wide addresses");
+                    if let Some(val) = &val {
+                        validate(val, &wide_only, &format!("{name}, {what}{how}, wide addresses"));
+                        validate(val, &amd, &format!("{name}, {what}{how}, integer pointers"));
+                        validate(val, &wide, &format!("{name}, {what}{how}, integer pointers and wide addresses"));
+                    }
                     if how.is_empty() {
                         times.push((took.as_secs_f64() * 1e3, pruned.len()));
                     }
                 }
             }
-            // (the pass's own time, for docs/log/M250; --nocapture shows it)
+            // (the pass's own time per program, the module parsed once, for
+            // docs/log/M250; --nocapture shows it)
             let (lo, hi) = times.iter().fold((f64::MAX, 0f64), |(lo, hi), t| (lo.min(t.0), hi.max(t.0)));
             let (small, large) = times.iter().fold((usize::MAX, 0), |(a, b), t| (a.min(t.1), b.max(t.1)));
             eprintln!("{name}: {} words, pruned to {small}..{large} in {lo:.1}..{hi:.1} ms", words.len());

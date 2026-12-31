@@ -1,5 +1,5 @@
 """Generates crates/vkcore/shaders/_cr64_tables.slang: the constants of the
-correctly rounded float64 exp and log (shaders/_cr64.slang, #54), each as
+correctly rounded float64 exp, log and erf (shaders/_cr64.slang, #54), each as
 the bits of one to three doubles whose sum is the value to about 2^-159.
 
     python tools/dev/cr64_tables.py > crates/vkcore/shaders/_cr64_tables.slang
@@ -117,6 +117,23 @@ def main():
     out.append("static const uint64_t CR64_INV_K[72] = {")
     for k in range(1, 25):
         out.append(f"    {hexes(split(mpmath.mpf(1) / k))},")
+    out.append("};")
+    # erf (M210): its Taylor coefficients f_k at c_i = i/8, i < 48, for
+    # |x - c_i| <= 1/16, where term k is under about 2^(-5.5 k) of the result:
+    # k = 0..7 as triples, 8..17 as pairs, 18..26 as doubles (53 a row). The
+    # fast path takes the triples' hi + mid for k <= 7 and the pairs' hi up to
+    # k = 16; the slow path everything.
+    out.append("// erf's Taylor coefficients f_k at i/8, i < 48: k = 0..7 (hi, mid, lo), 8..17 (hi, lo), 18..26")
+    out.append("static uint64_t CR64_ERF[2544] = {")
+    for i in range(48):
+        c = mpmath.mpf(i) / 8  # f_k = 2/sqrt(pi) (-1)^(k-1) H_(k-1)(c) e^(-c^2) / k!, exact zeros at 0
+        co = [mpmath.erf(c)] + [2 / mpmath.sqrt(mpmath.pi) * (-1) ** (k - 1) * mpmath.hermite(k - 1, c)
+                                * mpmath.exp(-c * c) / mpmath.factorial(k) for k in range(1, 27)]
+        parts = [p for k in range(8) for p in split(co[k])]
+        parts += [p for k in range(8, 18) for p in split(co[k], 2)]
+        parts += [rnd(co[k]) if co[k] != 0 else 0.0 for k in range(18, 27)]
+        assert len(parts) == 53
+        out.append(f"    {hexes(parts)},")
     out.append("};")
     print("\n".join(out))
 
