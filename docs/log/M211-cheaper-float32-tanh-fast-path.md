@@ -68,9 +68,6 @@ build 08:31):
 - `test_cr32.py`'s sinh, cosh and tanh tests pass, and its tanh tests pass
   with the slow path forced.
 
-Speed on the AMD Radeon is not measured yet: other work on that machine
-was disturbing its timings when this was written.
-
 ## Speed
 
 Intel HD 530 (Linux, Mesa), float32, 2^22 elements, ms, the median of 15
@@ -91,3 +88,19 @@ remains is u itself, expm1's reduction and table step, which tanh cannot
 do without. Taking more back would need tanh's own polynomial (a Taylor
 table, as erf's); on the HD 530 float32 erf, which is one, costs three
 times exp (15.2 ms), so that is not done here.
+
+AMD Radeon (Windows), float32, 2^24 elements, ms, the median of 15 rounds
+of 10, three rounds with the builds alternated in each (main's tanh at
+3bbf660, this note's at a17dbe9, Cephes' at main before M147), with no
+builds and 1% CPU load on the machine at the start:
+
+| | tanh, x ~ N(0, 1) | tanh(x) * w |
+|---|--:|--:|
+| before M147 (Cephes, about 1 ulp) | 2.37 | 5.53 |
+| main (correctly rounded) | 3.81-3.86 | 7.00-7.05 |
+| this note's fast path | 3.48-3.49 | 6.66-6.69 |
+
+A multiply alone takes 3.19-3.25, exp 2.72 and expm1 3.10-3.31. Here the
+fast path gives back 0.36 ms of the 1.48 ms (24 %). A Taylor table for
+tanh is not worth it on this GPU either: float32 erf, which is one, takes
+4.39-4.59 ms, more than tanh does now.
