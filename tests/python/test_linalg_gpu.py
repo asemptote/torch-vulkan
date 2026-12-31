@@ -60,7 +60,9 @@ def test_lu_panel_pivots(dtype, case, shape):
     # pivots (the lowest position on ties), info and factors
     a = make_complex(shape, dtype, 5) if dtype.is_complex else make(shape, dtype, 5)
     if case == "ties":
-        a = torch.randint(-2, 3, shape).to(dtype)
+        # (seeded: torch seeds its CPU generator anew in each process, so an
+        # unseeded input could not be rebuilt after a failure)
+        a = torch.randint(-2, 3, shape, generator=torch.Generator().manual_seed(5)).to(dtype)
     elif case == "zero column":
         a[..., 40] = 0
     elif case == "zeros":
