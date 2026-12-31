@@ -57,7 +57,9 @@ On the AMD Radeon (Windows), unless stated:
   -k erf` passes, and every input from 0x30000000 to 0x4fffffff and from
   0xb0000000 to 0xcfffffff is correct for erfc (all of both series, both
   saturations and the subnormal results), and the former for erf;
-- HD530
+- on the Intel HD 530 (Linux, Mesa; tree b2072dd, built 30 Dec 23:33),
+  every float32 input again, for erfc and for erf: 0 wrong; the erf, erfc
+  and gelu tests pass;
 - `test_cr32.py` samples erfc on either side of 1/2, where it reaches 2
   and 0, and around its smallest normal result (x = 9.1945), with the
   ends of the ranges as edge cases.
