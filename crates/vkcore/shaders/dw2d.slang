@@ -2,33 +2,33 @@
 // axis KS: k3s1=int k3s2=int k5s1=int k5s2=int k7s1=int k7s2=int
 //
 // 2-D depthwise convolution (one input and one output channel per group),
-// square K x K kernel, stride S and dilation 1, by tiles in shared memory
-// (M235); K = 3, 5 or 7 and S = 1 or 2 are compiled in (axis KS), so that
-// the loops over taps unroll and the window, the weights and the sums stay
-// in registers:
+// square K x K kernel, stride S and dilation 1, in strips (M235); K = 3, 5
+// or 7 and S = 1 or 2 are compiled in (axis KS), so that every loop below
+// unrolls and the window, the weights and the sums stay in registers:
 //
 //   y[n, c, oh, ow] = sum_{kh, kw} w[c, kh, kw] x[n, c, oh S - ph + kh, ow S - pw + kw]  (+ bias[c])
 //
-// A workgroup computes a tile of TB R output rows x TC columns of one plane
-// (TB TC <= 64 lanes, the host's choice: TC = min(Wo, 64)): it first loads
-// the tile's input, (TB R - 1) S + K rows x (TC - 1) S + K columns, into
-// shared memory, row by row with consecutive lanes on consecutive values
-// (each value of x read from memory about once per tile, whole cache lines
-// at a time; on Intel's GPUs the earlier versions, reading each lane's
-// windows from memory, were bounded by the cache's traffic, docs/log/M235).
-// Lane (tb, tc) then computes R outputs one above the other, rows
-// tb R .. tb R + R - 1 of the tile at column tc, going down its window's
-// (R - 1) S + K rows once.
+// Each lane computes R = 4 outputs one above the other in a column (a
+// strip): it loads the (R - 1) S + K input rows' K values under the strip
+// once each, in order, and the channel's K K weights once (dwconv.slang's
+// MODE 0 loads every tap of every output). Neighbouring lanes take
+// neighbouring columns, so that each load of a subgroup reads consecutive
+// addresses. (Strips along a row, their windows and outputs moved as
+// 4-value vectors, ran no faster on the HD 530, and tiles of the input in
+// shared memory 2 to 10 times slower: docs/log/M235.)
 //
-// Each output sums its taps exactly as dwconv.slang's MODE 0 does: kh
-// outer, kw inner, from zero, taps outside x skipped (an infinite or NaN
-// weight does not reach outputs whose window meets it only in the padding,
-// as the CPU's), the bias added last; so the results are MODE 0's, bit for
-// bit. Fused multiply-adds; float16 and bfloat16 sum in float32 and round
-// once (to nearest even).
+// Each output sums its taps exactly as MODE 0 does: kh outer, kw inner,
+// from zero, taps outside x skipped (an infinite or NaN weight does not
+// reach outputs whose window meets it only in the padding, as the CPU's),
+// the bias added last; so the results are MODE 0's, bit for bit. Fused
+// multiply-adds; float16 and bfloat16 sum in float32 and round once (to
+// nearest even).
 //
-// Grid: (tiles of the plane, c, n), tile x being column tile x % tcols of
-// row tile x / tcols.
+// Workgroup (x, c, n) takes strips 64 x to 64 x + 63 of plane (n, c), strip
+// i being column i % Wo of rows R (i / Wo) to R (i / Wo) + R - 1; with
+// i < 2^22 (the host's limit) the quotient comes from a float reciprocal,
+// corrected to the exact one (no integer divisions, which on Intel GPUs are
+// sequences of dozens of instructions).
 
 #include "_half.slang"
 
@@ -38,18 +38,18 @@ struct Params
     T* w;          // 8   [C, 1, K, K] contiguous
     T* y;          // 16  [N, C, Ho, Wo] contiguous
     T* bias;       // 24  [C] (USE_BIAS)
-    uint C;        // 32
-    uint H;        // 36
-    uint W;        // 40
-    uint Ho;       // 44
-    uint Wo;       // 48
-    int ph;        // 52  padding before (negative crops)
-    int pw;        // 56
-    uint tb;       // 60  TB: strips of R rows a tile
-    uint tc;       // 64  TC: columns a tile
-    uint tcols;    // 68  column tiles a row of tiles: ceil(Wo / TC)
-    uint pad0;     // 72
-    uint pad1;     // 76
+    uint planes;   // 32  N C
+    uint C;        // 36
+    uint H;        // 40
+    uint W;        // 44
+    uint Ho;       // 48
+    uint Wo;       // 52
+    int ph;        // 56  padding before (negative crops)
+    int pw;        // 60
+    uint strips;   // 64  row blocks per plane: ceil(Ho / R)
+    uint per;      // 68  strips per plane: strips Wo (< 2^22)
+    float rwo;     // 72  1 / Wo
+    uint pad_;     // 76
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -68,12 +68,10 @@ static const int S = 1;
 #else
 static const int S = 2;
 #endif
-static const int R = 4;                  // outputs per lane (a column)
-static const int WIN = (R - 1) * S + K;  // window rows per lane
+static const int R = 4;  // outputs per strip (docs/log/M235)
+static const int WIN = (R - 1) * S + K;
 
 #define WG 64
-// Shared values for the tile's input (the host keeps the tile within):
-#define TILE 2048
 
 #if defined(T_f16) || defined(T_bf16)
 typedef float A;
@@ -107,130 +105,83 @@ T st(A f)
 #endif
 }
 
-groupshared A tile[TILE];
-
-[shader("compute")]
-[numthreads(WG, 1, 1)]
-void main(uint3 lid: SV_GroupThreadID, uint3 gid: SV_GroupID)
+void strip(uint i, uint c, uint n)
 {
-    uint c = gid.y, n = gid.z, l = lid.x;
-    uint ty = gid.x / p.tcols, tx = gid.x - ty * p.tcols;  // (uniform)
-    int TB = int(p.tb), TC = int(p.tc);
-    int oh0 = int(ty) * TB * R, ow0 = int(tx) * TC;
-    int ih0 = oh0 * S - p.ph, iw0 = ow0 * S - p.pw;
-    int rows = (TB * R - 1) * S + K, cols = (TC - 1) * S + K;
-    uint plane = n * p.C + c;
-    uint xplane = plane * p.H * p.W;
-
-    // the tile's input, 0 outside x
-    for (int tr = 0; tr < rows; tr++)
+    int b = int(float(i) * p.rwo), ow = int(i) - b * int(p.Wo);
+    if (ow < 0)
     {
-        int ih = ih0 + tr;
-        bool rok = ih >= 0 && ih < int(p.H);
-        uint row = xplane + uint(rok ? ih : 0) * p.W;
-        for (int cc = int(l); cc < cols; cc += WG)
-        {
-            int iw = iw0 + cc;
-            tile[tr * cols + cc] = rok && iw >= 0 && iw < int(p.W) ? ld(p.x[row + uint(iw)]) : A(0);
-        }
+        b--;
+        ow += int(p.Wo);
     }
+    else if (ow >= int(p.Wo))
+    {
+        b++;
+        ow -= int(p.Wo);
+    }
+    uint plane = n * p.C + c;
+    uint oh0 = uint(b) * uint(R);
 
     A wk[K * K];
     [ForceUnroll]
     for (int t = 0; t < K * K; t++)
         wk[t] = ld(p.w[c * uint(K * K) + uint(t)]);
-    GroupMemoryBarrierWithGroupSync();
-
-    int tb = int(float(l) / float(TC)), tc = int(l) - tb * TC;  // (corrected to the exact quotient)
-    if (tc < 0)
-    {
-        tb--;
-        tc += TC;
-    }
-    else if (tc >= TC)
-    {
-        tb++;
-        tc -= TC;
-    }
-    if (tb >= TB)
-        return;
-    int oh = oh0 + tb * R, ow = ow0 + tc;
-    if (oh >= int(p.Ho) || ow >= int(p.Wo))
-        return;
 
     A acc[R];
     [ForceUnroll]
     for (int r = 0; r < R; r++)
         acc[r] = A(0);
-    int h0 = oh * S - p.ph, w0 = ow * S - p.pw;  // (the window's corner in x)
-    int base = tb * R * S * cols + tc * S;       // (and in the tile)
-    if (h0 >= 0 && h0 + WIN <= int(p.H) && w0 >= 0 && w0 + K <= int(p.W))
+
+    int h0 = int(oh0) * S - p.ph, w0 = ow * S - p.pw;
+    bool colok[K];
+    [ForceUnroll]
+    for (int kw = 0; kw < K; kw++)
+        colok[kw] = w0 + kw >= 0 && w0 + kw < int(p.W);
+    uint xplane = plane * p.H * p.W;
+    // Input row t of the strip's window is tap row kh = t - r S of output
+    // r: going down the rows, each output meets its tap rows in order.
+    [ForceUnroll]
+    for (int t = 0; t < WIN; t++)
     {
-        // (the window all inside x)
-        [ForceUnroll]
-        for (int t = 0; t < WIN; t++)
-        {
-            A xr[K];
-            [ForceUnroll]
-            for (int kw = 0; kw < K; kw++)
-                xr[kw] = tile[base + t * cols + kw];
-            // window row t is tap row kh = t - r S of output r: going down
-            // the rows, each output meets its tap rows in order
-            [ForceUnroll]
-            for (int r = 0; r < R; r++)
-            {
-                int kh = t - r * S;
-                if (kh >= 0 && kh < K)
-                {
-                    [ForceUnroll]
-                    for (int kw = 0; kw < K; kw++)
-                        acc[r] = fma(xr[kw], wk[kh * K + kw], acc[r]);
-                }
-            }
-        }
-    }
-    else
-    {
-        bool colok[K];
+        int ih = h0 + t;
+        if (ih < 0 || ih >= int(p.H))
+            continue;
+        uint row = xplane + uint(ih) * p.W;
+        A xr[K];
         [ForceUnroll]
         for (int kw = 0; kw < K; kw++)
-            colok[kw] = w0 + kw >= 0 && w0 + kw < int(p.W);
+            xr[kw] = colok[kw] ? ld(p.x[row + uint(w0 + kw)]) : A(0);
         [ForceUnroll]
-        for (int t = 0; t < WIN; t++)
+        for (int r = 0; r < R; r++)
         {
-            int ih = h0 + t;
-            if (ih < 0 || ih >= int(p.H))
+            int kh = t - r * S;
+            if (kh < 0 || kh >= K)
                 continue;
-            A xr[K];
             [ForceUnroll]
             for (int kw = 0; kw < K; kw++)
-                xr[kw] = tile[base + t * cols + kw];
-            [ForceUnroll]
-            for (int r = 0; r < R; r++)
             {
-                int kh = t - r * S;
-                if (kh >= 0 && kh < K)
-                {
-                    [ForceUnroll]
-                    for (int kw = 0; kw < K; kw++)
-                    {
-                        if (colok[kw])
-                            acc[r] = fma(xr[kw], wk[kh * K + kw], acc[r]);
-                    }
-                }
+                if (colok[kw])
+                    acc[r] = fma(xr[kw], wk[kh * K + kw], acc[r]);
             }
         }
     }
-    A b = USE_BIAS != 0 ? ld(p.bias[c]) : A(0);
     [ForceUnroll]
     for (int r = 0; r < R; r++)
     {
-        if (oh + r < int(p.Ho))
+        uint oh = oh0 + uint(r);
+        if (oh < p.Ho)
         {
             A v = acc[r];
             if (USE_BIAS != 0)
-                v = v + b;
-            p.y[(plane * p.Ho + uint(oh + r)) * p.Wo + uint(ow)] = st(v);
+                v = v + ld(p.bias[c]);
+            p.y[(plane * p.Ho + oh) * p.Wo + uint(ow)] = st(v);
         }
     }
+}
+
+[shader("compute")]
+[numthreads(WG, 1, 1)]
+void main(uint3 id: SV_DispatchThreadID, uint3 gid: SV_GroupID)
+{
+    if (id.x < p.per)
+        strip(id.x, gid.y, gid.z);
 }
