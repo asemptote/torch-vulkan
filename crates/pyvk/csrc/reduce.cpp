@@ -22,6 +22,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 
 namespace vk {
@@ -198,6 +199,22 @@ bool plan_reduce(const at::Tensor& self, at::OptionalIntArrayRef dims, bool keep
   return coalesce_dims(kept_size, kept_stride, plan.outer) && coalesce_dims(rs, rt, plan.red);
 }
 
+// The fewest adjacent outputs for which a strided reduction takes a thread
+// per (output, chunk) rather than a workgroup per (output, chunk) (#293,
+// M232): a workgroup per output reads a column of a channels-last tensor
+// at a stride, 2-20x below bandwidth with 8 to 144 columns. Measured: 2 on
+// Intel, 6 on AMD (with 2 to 4 columns a workgroup per output was a little
+// faster there); elsewhere 256 as before, until measured.
+// TORCH_VK_REDUCE_COLS overrides it.
+int64_t min_columns() {
+  static const int64_t forced = [] {
+    const char* e = std::getenv("TORCH_VK_REDUCE_COLS");
+    return e != nullptr ? std::max<int64_t>(1, std::atoll(e)) : int64_t(0);
+  }();
+  VK_PER_DEVICE(int64_t, measured, vkt_vendor_id() == 0x8086 ? 2 : vkt_vendor_id() == 0x1002 ? 6 : 256);
+  return forced != 0 ? forced : measured;
+}
+
 // Workgroup chunks per output: enough work items to fill the GPU, each
 // chunk at least ~2048 elements.
 int64_t choose_chunks(int64_t n_out, int64_t n_red) {
@@ -234,15 +251,24 @@ at::Tensor run_reduce(const at::Tensor& self, const Plan& plan, ROp op, Final fi
   int64_t n_red = plan.n_red;
   bool level0 = true;
   while (true) {
-    // One thread per (output, chunk) for strided reduced dims with many
-    // adjacent outputs (e.g. column sums: neighbouring threads read
+    // One thread per (output, chunk) for strided reduced dims with adjacent
+    // outputs, at least min_columns() of them (e.g. column sums, or a
+    // channels-last tensor's per-channel sums: neighbouring threads read
     // neighbouring addresses), and for many outputs of a few elements each
     // (e.g. a sum over a last dim of 3, where a workgroup per output would
     // leave all but 3 of its 256 lanes idle: 0.45 s for 1M outputs on
     // lavapipe). Otherwise one workgroup per (output, chunk).
-    bool per_thread = level0 && red.n > 0 && plan.n_out >= 256 &&
-                      ((red.stride[0] != 1 && outer.n > 0 && outer.stride[0] == 1) || n_red <= 32);
-    int64_t nchunks = per_thread ? std::max<int64_t>(1, std::min((int64_t(1) << 16) / plan.n_out, n_red / 64))
+    bool columns = red.n > 0 && red.stride[0] != 1 && outer.n > 0 && outer.stride[0] == 1;
+    // (Fewer than 256 columns of at most 4096 elements stay a workgroup per
+    // column: one launch, where a thread per chunk would take two.)
+    bool per_thread = level0 && red.n > 0 &&
+                      ((columns && plan.n_out >= min_columns() && (plan.n_out >= 256 || n_red > 4096)) ||
+                       (plan.n_out >= 256 && n_red <= 32));
+    // (chunks of at least 64 elements, or 16 for fewer than 32 columns,
+    // which would otherwise leave AMD GPUs with too few threads: per-channel
+    // sums of 8 to 16 channels, up to 1.4x faster there, as fast on Intel)
+    int64_t least = plan.n_out >= 32 ? 64 : 16;
+    int64_t nchunks = per_thread ? std::max<int64_t>(1, std::min((int64_t(1) << 16) / plan.n_out, n_red / least))
                                  : choose_chunks(plan.n_out, n_red);
     int64_t chunk = (n_red + nchunks - 1) / nchunks;
     // A few threads per output for many outputs of up to ~1000 elements

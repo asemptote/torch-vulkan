@@ -200,6 +200,59 @@ int offset(uint index, uint nd, uint4 sz, int4 st)
     return off;
 }
 
+// offset(i, nd, sz, st) for i, i + n, i + 2 n, ... without a division per
+// step (#293): i's digits in the dims' mixed radix, and n's, added digit by
+// digit with a carry (each digit of n is below its dim's size, so one
+// subtraction suffices). Past the last dim the walk is past the end, where
+// the loops stop.
+struct Walk
+{
+    uint4 dig, sd;
+    int off;
+    int step0;   // n's offset when n stays within the innermost dim
+    bool inner;  // (n < sz[0]: most steps then only move the innermost digit)
+    __init(uint i, uint n, uint nd, uint4 sz, int4 st)
+    {
+        inner = n < sz[0];
+        step0 = int(n) * st[0];
+        off = 0;
+        dig = uint4(0);
+        sd = uint4(0);
+        for (uint d = 0; d < 4; d++)
+        {
+            if (d < nd)
+            {
+                dig[d] = i % sz[d];
+                off += int(dig[d]) * st[d];
+                i /= sz[d];
+                sd[d] = n % sz[d];
+                n /= sz[d];
+            }
+        }
+    }
+    [mutating] void next(uint nd, uint4 sz, int4 st)
+    {
+        if (inner && dig[0] + sd[0] < sz[0])
+        {
+            dig[0] += sd[0];
+            off += step0;
+            return;
+        }
+        uint carry = 0;
+        for (uint d = 0; d < 4; d++)
+        {
+            if (d < nd)
+            {
+                uint v = dig[d] + sd[d] + carry;
+                carry = v >= sz[d] ? 1u : 0u;
+                v -= carry * sz[d];
+                off += (int(v) - int(dig[d])) * st[d];
+                dig[d] = v;
+            }
+        }
+    }
+};
+
 // The result (or partial) for slot i of out.
 void put(uint i, A v)
 {
@@ -237,8 +290,17 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             int base = offset(o, p.ond, p.osz, p.ost);
             uint end = min((c + 1) * p.chunk, p.n_red);
             A acc = identity(), comp = A(0);
-            for (uint i = c * p.chunk; i < end; i++)
-                accumulate(acc, comp, fetch(base + offset(i, p.rnd, p.rsz, p.rst), o));
+            if (p.rnd == 1)
+            {
+                for (uint i = c * p.chunk; i < end; i++)
+                    accumulate(acc, comp, fetch(base + int(i) * p.rst[0], o));
+            }
+            else
+            {
+                Walk wk = Walk(c * p.chunk, 1, p.rnd, p.rsz, p.rst);
+                for (uint i = c * p.chunk; i < end; i++, wk.next(p.rnd, p.rsz, p.rst))
+                    accumulate(acc, comp, fetch(base + wk.off, o));
+            }
             put(o * p.nchunks + c, p.nchunks == 1 ? finish(acc) : acc);
         }
         return;
@@ -254,8 +316,17 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
             if (o < p.n_out)
             {
                 int base = offset(o, p.ond, p.osz, p.ost);
-                for (uint i = lane; i < p.n_red; i += L)
-                    accumulate(acc, comp, fetch(base + offset(i, p.rnd, p.rsz, p.rst), o));
+                if (p.rnd == 1)
+                {
+                    for (uint i = lane; i < p.n_red; i += L)
+                        accumulate(acc, comp, fetch(base + int(i) * p.rst[0], o));
+                }
+                else
+                {
+                    Walk wk = Walk(lane, L, p.rnd, p.rsz, p.rst);
+                    for (uint i = lane; i < p.n_red; i += L, wk.next(p.rnd, p.rsz, p.rst))
+                        accumulate(acc, comp, fetch(base + wk.off, o));
+                }
             }
             sdata[tid.x] = acc;
             GroupMemoryBarrierWithGroupSync();
@@ -278,8 +349,17 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         int base = offset(o, p.ond, p.osz, p.ost);
         uint end = min((c + 1) * p.chunk, p.n_red);
         A acc = identity(), comp = A(0);
-        for (uint i = c * p.chunk + tid.x; i < end; i += WG)
-            accumulate(acc, comp, fetch(base + offset(i, p.rnd, p.rsz, p.rst), o));
+        if (p.rnd == 1)
+        {
+            for (uint i = c * p.chunk + tid.x; i < end; i += WG)
+                accumulate(acc, comp, fetch(base + int(i) * p.rst[0], o));
+        }
+        else
+        {
+            Walk wk = Walk(c * p.chunk + tid.x, WG, p.rnd, p.rsz, p.rst);
+            for (uint i = c * p.chunk + tid.x; i < end; i += WG, wk.next(p.rnd, p.rsz, p.rst))
+                accumulate(acc, comp, fetch(base + wk.off, o));
+        }
         sdata[tid.x] = acc;
         GroupMemoryBarrierWithGroupSync();
         for (uint s = WG / 2; s > 0; s >>= 1)

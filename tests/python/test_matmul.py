@@ -246,6 +246,47 @@ def test_subgroup_gemm_kernel(env):
     assert float(last_line(out.stdout)) < 1.0  # (errors in units of 1e-5 / 1e-13 of the largest entry)
 
 
+SUBGROUP_FOURS_SCRIPT = """
+import torch, torch_vulkan as tv
+# gemmsg.slang reads B's blocks in fours where B is 4-value aligned along
+# its contiguous dimension (VEC), one value at a time otherwise: the same
+# product with B aligned and with B one element off (VEC 0) must give the
+# same bits (M240), for both layouts, tails of k and n, a batch and split k
+caps = tv._native.capabilities()
+dtypes = [torch.float32] + [d for d, bit in ((torch.float16, 4), (torch.bfloat16, 2)) if caps & bit]
+g = torch.Generator().manual_seed(7)
+def offset_copy(x):  # x on the GPU at an address one element past alignment
+    y = torch.empty(x.numel() + 1, dtype=x.dtype, device="vk")[1:].view(x.shape)
+    y.copy_(x)
+    return y
+checked = 0
+for dt in dtypes:
+    for shape in ((130, 256, 512), (70, 1001, 512), (70, 512, 1001), (64, 8192, 64), (3, 100, 256, 260)):
+        *bt, m, k, n = shape
+        a = torch.randn(*bt, m, k, generator=g).to(dt).to("vk")
+        for km in (False, True):
+            b = torch.randn(*bt, *((n, k) if km else (k, n)), generator=g).to(dt).to("vk")
+            prod = (lambda x, y: x @ y.transpose(-1, -2)) if km else (lambda x, y: x @ y)
+            fours, ones = prod(a, b).cpu(), prod(a, offset_copy(b)).cpu()
+            assert torch.equal(fours.view(torch.uint8), ones.view(torch.uint8)), (dt, shape, km)
+            checked += 1
+print(checked)
+"""
+
+
+@pytest.mark.parametrize("env", [dict(TORCH_VK_SUBGROUP="8"), dict(TORCH_VK_SUBGROUP="16"), dict(TORCH_VK_SUBGROUP="32")])
+def test_subgroup_gemm_fours(env):
+    # gemmsg.slang's reads of B in fours against one value at a time (M240),
+    # at each subgroup size (float16 and bfloat16 on gemmsg too: TORCH_VK_GEMM)
+    if tv._native.kernel_subgroup_size("gemmsg_f32") == 0 or "Mali" in tv.device_name():
+        pytest.skip("products do not run on gemmsg here")
+    out = subprocess.run([sys.executable, "-c", SUBGROUP_FOURS_SCRIPT],
+                         env=dict(os.environ, TORCH_VK_GEMM="subgroup", **env), capture_output=True, text=True,
+                         timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert int(last_line(out.stdout)) >= 10
+
+
 def test_float4_subgroup_coverage():
     # gemm4s.slang (and conv4s.slang) run with exactly 16 lanes, or not at
     # all; on lavapipe with 512-bit vectors (CI's second pass, 16-lane

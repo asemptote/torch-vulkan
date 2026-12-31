@@ -3,6 +3,9 @@
 import contextlib
 import itertools
 import math
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -227,6 +230,66 @@ def test_column_reductions_per_thread_mode(dtype):
         with on_gpu():
             got = v.var(0)
         check(got, x.var(0), **red_tol(dtype, 3000))
+
+
+def _views():
+    # (name, CPU tensor, the dims to reduce): reductions over 2 to 4 dims
+    # that don't merge into one (reduce.slang's Walk, #293), on each of the
+    # three paths: a workgroup per output (the NCHW per-channel sum), a few
+    # threads per output (many short outputs), a thread per output and
+    # chunk (adjacent outputs, strided reduced dims: channels-last).
+    # Odd sizes, so every digit of the walk carries.
+    torch.manual_seed(0)
+    a = torch.randn(9, 37, 23, 21)  # (N H W = 4347: past 4096, the column path's least)
+    b = torch.randn(3, 5, 7, 11, 13)
+    return [
+        ("nchw (0,2,3)", a, (0, 2, 3)),
+        ("nchw (0,3)", a, (0, 3)),
+        ("cl (0,2,3)", a.contiguous(memory_format=torch.channels_last), (0, 2, 3)),
+        ("cl slice (0,2,3)", a.contiguous(memory_format=torch.channels_last)[:, :, ::2], (0, 2, 3)),
+        ("cl wide (0,2,3)", torch.randn(3, 300, 9, 7).contiguous(memory_format=torch.channels_last), (0, 2, 3)),
+        ("4 dims", b[..., ::2], (0, 1, 2, 4)),
+        ("4 dims, last kept", b[:, ::2], (0, 1, 2, 3)),
+        ("cl 3 channels", torch.randn(64, 3, 9, 9).contiguous(memory_format=torch.channels_last), (0, 2, 3)),
+        ("20 columns", torch.randn(6000, 20), (0,)),
+        ("short rows, 2 dims", torch.randn(777, 6, 5).permute(1, 0, 2), (0, 2)),
+        ("3 of 5, permuted", b.permute(4, 2, 0, 3, 1), (0, 2, 4)),
+    ]
+
+
+@pytest.mark.parametrize("case", range(11))
+def test_sums_over_dims_that_dont_merge(case):
+    # against float64: (float32 sums in another order only differ by rounding)
+    name, x, dims = _views()[case]
+    v = x.to("vk")
+    with on_gpu():
+        got = [v.sum(dims), v.amax(dims), v.mean(dims), v.var(dims), torch.linalg.vector_norm(v, dim=dims),
+               v.to(torch.bfloat16).sum(dims), (v > 0).sum(dims)]
+    x64 = x.double()
+    n = x.numel() // got[0].numel()
+    want = [x64.sum(dims), x64.amax(dims), x64.mean(dims), x64.var(dims), torch.linalg.vector_norm(x64, dim=dims),
+            x.to(torch.bfloat16).double().sum(dims), (x > 0).sum(dims)]
+    # float32 sums: within ~80 eps of the sum of |x| (a chunk of 64 summed
+    # in turn, then a tree), far below a wrong or missed element's effect
+    eps = torch.finfo(torch.float32).eps
+    absum = x64.abs().sum(dims)
+    bounds = [80 * eps * absum, 0 * absum, 80 * eps * absum / n, 200 * eps * want[3].clamp_min(1),
+              80 * eps * want[4], 80 * eps * absum + want[5].abs() * 2 ** -8]
+    for i, (g, w) in enumerate(zip(got, want)):
+        if i == 6:
+            assert torch.equal(g.cpu(), w), name
+            continue
+        err = (g.cpu().double() - w).abs()
+        assert (err <= bounds[i]).all(), (name, i, err.max().item(), bounds[i].min().item())
+
+
+def test_column_sums_with_few_columns_switched():
+    # the test above with a thread per output and chunk for every count of
+    # adjacent outputs (TORCH_VK_REDUCE_COLS=1), in a subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_sums_over_dims_that_dont_merge or test_column_reductions_per_thread_mode"],
+                         env=dict(os.environ, TORCH_VK_REDUCE_COLS="1"), capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.int64, torch.bool])
