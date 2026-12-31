@@ -586,6 +586,32 @@ def test_split_k_gemm(env):
     assert float(last_line(out.stdout)) <= 1.0  # (errors in units of the tolerance)
 
 
+def test_split_k_without_compute_units():
+    # gemmsg.slang's products with few output tiles and a long k (weight
+    # gradients) split k on every device that runs them, including those that
+    # report no compute units (Intel's integrated GPUs before Arc, lavapipe),
+    # whose pieces are sized for 3 (M242): two launches, gemmsg's and
+    # splitk.slang's, and the float32 sums' error at most the unsplit one's
+    # bound (sqrt(k) units of float32 rounding, relative to |a| |b|)
+    if tv._native.kernel_subgroup_size("gemmsg_f32") == 0 or "Mali" in tv.device_name():
+        pytest.skip("float32 products do not run on gemmsg here")
+    g = torch.Generator().manual_seed(9)
+    for m, k, n, bt in [(32, 65536, 32, False), (27, 40000, 32, False), (64, 30000, 64, True)]:
+        a = torch.randn(m, k, generator=g)
+        b = torch.randn(n, k, generator=g).t() if bt else torch.randn(k, n, generator=g)
+        va = a.to("vk")
+        vb = b.t().contiguous().to("vk").t() if bt else b.to("vk")
+        va @ vb
+        tv.synchronize()
+        before = tv._native.dispatch_count()
+        got = va @ vb
+        tv.synchronize()
+        assert tv._native.dispatch_count() - before == 2, (m, k, n, bt)
+        want, mag = a.double() @ b.double(), a.double().abs() @ b.double().abs()
+        err = ((got.cpu().double() - want).abs() / mag).max().item()
+        assert err <= k ** 0.5 * 2.0 ** -24, (m, k, n, bt, err)
+
+
 def test_coopmat_coverage():
     # where the device has 16-bit cooperative matrices, gemmcm runs in
     # subgroups of 32 (TORCH_VK_DISABLE=coopmat hides them, =bfloat16 the

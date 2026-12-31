@@ -88,6 +88,18 @@ int64_t compute_units() {
   return units;
 }
 
+// The compute units gemmsg.slang's split-k pieces are sized for: the
+// device's, or 3 where it reports none (Intel's integrated GPUs before Arc,
+// lavapipe). Without a count those products never split k: on the HD 530
+// (3 subslices), the weight gradient of ResNet's stem, float32 [147, 100352]
+// x [100352, 64], ran in 3 workgroups for 60.6 ms, against 20.3 in pieces
+// sized for 3 units. 2 units' fewer pieces and 4 units' more were slower
+// for some products (M242).
+int64_t split_units() {
+  VK_PER_DEVICE(int64_t, units, compute_units() > 0 ? compute_units() : 3);
+  return units;
+}
+
 // Testing and tuning switches: TORCH_VK_GEMM_TILE (l, m or s) forces
 // gemmcm.slang's tile, TORCH_VK_SPLIT_K=n splits every product's k n ways
 // where it can (1: never), TORCH_VK_GEMM_GROUP=g the launch order's bands
@@ -993,7 +1005,7 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
   }
-  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * split_units();
   int64_t splits = split_pieces(
       long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
                     long_k_pieces_sg(sg_groups)),
@@ -1050,7 +1062,7 @@ bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
   }
-  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * split_units();
   int64_t splits = split_pieces(
       long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
                     long_k_pieces_sg(sg_groups)),
@@ -1118,7 +1130,7 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
       int64_t kc = 0;
       // (pieces of k to fill twice gemmsg's slots, in multiples of 32 of
       // k, gemmsg's block: M121)
-      int64_t sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+      int64_t sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * split_units();
       int64_t splits = split_pieces(
           long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
                         long_k_pieces_sg(sg_groups)),
