@@ -2866,9 +2866,36 @@ at::Tensor& ldl_solve_out(const at::Tensor& LD, const at::Tensor& pivots, const 
 
 struct EigParams {
   uint64_t a, z, aux, aux2, state;
-  uint32_t n, budget;
+  uint32_t n, budget, k, pad;
 };
-static_assert(sizeof(EigParams) == 48, "must match shaders/eig.slang");
+static_assert(sizeof(EigParams) == 56, "must match shaders/eig.slang");
+
+// The Hessenberg reduction by columns (EIG_REFLECT, LEFT, RIGHT: gehd2's
+// steps over workgroups) from this many rows up, else in one kernel a
+// matrix (EIG_HESSENBERG) (TORCH_VK_EIG_COLUMNS: 0 never, 1 always; M222).
+bool eig_by_columns(int64_t n) {
+  static const int64_t from = [] {
+    const char* e = std::getenv("TORCH_VK_EIG_COLUMNS");
+    if (e == nullptr || *e == '\0') return int64_t(256);
+    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
+  }();
+  return n >= from;
+}
+
+// The rows a VECTOR_ROWS dispatch takes for n x n matrices: at most about
+// 2^17 steps a thread (M223).
+int64_t eig_vector_rows(int64_t n) {
+  return std::clamp<int64_t>((int64_t(1) << 17) / std::max<int64_t>(n, 1), 32, 256);
+}
+
+// eig's work a matrix for piece_matrices (M206 units): its longest
+// dispatch, the one-kernel Hessenberg reduction (about 10/3 n^3 complex
+// multiply-adds) or, by columns, a VECTOR_ROWS dispatch (rows n^2 / 2) or a
+// QR one (8 sweeps of about 3 n^2), each complex step four real ones (M222,
+// M223).
+int64_t eig_work(int64_t n) {
+  return 4 * (eig_by_columns(n) ? std::max(eig_vector_rows(n) * n * n / 2, 24 * n * n) : 10 * n * n * n / 3);
+}
 
 at::ScalarType complex_of(at::ScalarType t) {
   return t == at::kFloat || t == at::kComplexFloat ? at::kComplexFloat : at::kComplexDouble;
@@ -2883,7 +2910,19 @@ std::tuple<at::Tensor, at::Tensor> real_eig_pairs(const at::Tensor& w, const at:
 std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_vectors) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
   TORCH_CHECK(at::isfinite(a).all().item<bool>(), "torch.linalg.eig: input tensor should not contain infs or NaNs.");
+  BatchInvariantProducts invariant;  // (each matrix's results its own, in pieces: M206)
   at::ScalarType ct = complex_of(a.scalar_type());
+  if (int64_t step = piece_matrices(a, eig_work(a.size(-1)))) {
+    // (in pieces: M206, M222)
+    at::Tensor a3 = matrices3(a);
+    std::vector<at::Tensor> ws, vs;
+    in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+      auto [w, v] = general_eig(a3.narrow(0, i, len), want_vectors);
+      ws.push_back(w);
+      if (want_vectors) vs.push_back(v);
+    });
+    return {at::cat(ws), want_vectors ? at::cat(vs) : at::Tensor()};
+  }
   at::Tensor h = flat3(a).to(ct).clone(at::MemoryFormat::Contiguous);
   int64_t B = h.size(0), n = h.size(1);
   at::Tensor z = at::empty({B, n, n}, h.options());
@@ -2897,8 +2936,24 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   p.aux = gpu_address(aux);
   p.state = gpu_address(state);
   p.n = static_cast<uint32_t>(n);
-  if (B > 0 && n > 0) {
+  if (B > 0 && n > 0 && eig_by_columns(n)) {
+    // (column k's reflector, then its updates of H's columns and of H's
+    // and Z's rows over workgroups: no dispatch takes a matrix's O(n^3)
+    // work, as HESSENBERG's one workgroup does; the same arithmetic, M222)
+    at::Tensor taus = at::empty({B}, h.options());
+    p.aux2 = gpu_address(taus);
+    uint32_t b = static_cast<uint32_t>(B), rows = static_cast<uint32_t>((2 * n + 255) / 256);
+    for (int64_t k = 0; k + 2 < n; ++k) {
+      p.k = static_cast<uint32_t>(k);
+      dispatch(kernel, {op::EIG_REFLECT}, p, 1, b);
+      dispatch(kernel, {op::EIG_LEFT}, p, static_cast<uint32_t>((n - k - 1 + 255) / 256), b);
+      dispatch(kernel, {op::EIG_RIGHT}, p, rows, b);
+    }
+    p.aux2 = 0;
+  } else if (B > 0 && n > 0) {
     dispatch(kernel, {op::EIG_HESSENBERG}, p, static_cast<uint32_t>(B));
+  }
+  if (B > 0 && n > 0) {
     // A few sweeps per dispatch keeps each dispatch short; QR needs ~2-3
     // sweeps per eigenvalue, 30 per eigenvalue at most.
     p.budget = 8;
@@ -2921,13 +2976,35 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   at::Tensor smin = at::clamp_min(tabs * epsilon(c10::toRealValueType(ct)),
                                   std::numeric_limits<float>::min()).to(ct);
   p.aux2 = gpu_address(smin);
-  dispatch(kernel, {op::EIG_VECTORS}, p, static_cast<uint32_t>(B));
-  at::Tensor v = at::bmm(z, aux.narrow(1, 0, n * n).view({B, n, n}));
-  at::Tensor norms = abs2(v).sum(1, true).sqrt();
-  v = v / norms.to(ct);
-  at::Tensor big = at::gather(v, 1, abs2(v).argmax(1, true));  // [B, 1, n]
-  at::Tensor phase = at::conj_physical(big) / at::abs(big).to(ct);
-  return a.is_complex() ? std::make_tuple(values, v * phase) : real_eig_pairs(values, v * phase);
+  if (eig_by_columns(n)) {
+    // (blocks of rows from the bottom up, a thread a column over
+    // workgroups: at most about 2^17 steps a thread a dispatch, where
+    // VECTORS' thread walks its whole column, O(n^2); the same sums, M223)
+    int64_t rows = eig_vector_rows(n);
+    for (int64_t r1 = n; r1 > 0; r1 -= rows) {
+      p.k = static_cast<uint32_t>(std::max<int64_t>(r1 - rows, 0));
+      p.budget = static_cast<uint32_t>(r1);
+      dispatch(kernel, {op::EIG_VECTOR_ROWS}, p, static_cast<uint32_t>((n + 255) / 256), static_cast<uint32_t>(B));
+    }
+  } else {
+    dispatch(kernel, {op::EIG_VECTORS}, p, static_cast<uint32_t>(B));
+  }
+  at::Tensor v = at::bmm(z, aux.narrow(1, 0, n * n).view({B, n, n})).contiguous();
+  // (unit columns, each's largest component real, in a kernel: each
+  // matrix's own sums, whatever the batch, M222)
+  p.aux = gpu_address(v);
+  dispatch(kernel, {op::EIG_NORMALISE}, p, static_cast<uint32_t>((n + 255) / 256), static_cast<uint32_t>(B));
+  if (a.is_complex()) {
+    return {values, v};
+  }
+  // A real eigenvalue's vector is its complex one's real part: still an
+  // eigenvector, but shorter where the eigenvalue is repeated (any complex
+  // vector of its eigenspace): unit again (M222).
+  auto [w2, v2] = real_eig_pairs(values, v);
+  v2 = v2.contiguous();
+  p.aux = gpu_address(v2);
+  dispatch(kernel, {op::EIG_NORMALISE}, p, static_cast<uint32_t>((n + 255) / 256), static_cast<uint32_t>(B));
+  return {w2, v2};
 }
 
 // For a real matrix, eigenvalues as LAPACK's dgeev returns them: real ones
@@ -2955,7 +3032,7 @@ std::tuple<at::Tensor, at::Tensor> real_eig_pairs(const at::Tensor& w, const at:
 }
 
 bool eig_ok(const at::Tensor& a) {
-  return gpu_matrices(a) && is_square(a);
+  return gpu_matrices_any(a) && is_square(a);  // (in pieces: M222)
 }
 
 std::tuple<at::Tensor&, at::Tensor&> eig_out(const at::Tensor& a, at::Tensor& values, at::Tensor& vectors) {
