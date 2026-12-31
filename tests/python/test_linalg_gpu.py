@@ -778,6 +778,36 @@ def test_solves_in_pieces_match(tmp_path):
         split = run(cases, **env)
         for k, x in split.items():
             assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
+    # (the blocked LDL solve too, M220: its triangular solves in slabs)
+    blocked = {"TORCH_VK_LDL_BLOCKED": "1"}
+    whole = run("A,B", **blocked)
+    split = run("A,B", TORCH_VK_DENSE_ELEMENTS="32768", **blocked)
+    for k, x in split.items():
+        assert x.numpy().tobytes() == whole[k].numpy().tobytes(), k
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("hermitian", [False, True])
+def test_ldl_solve_blocked(dtype, hermitian):
+    # From 256 rows ldl_solve is sytrs2's blocked solve (M220): symmetric
+    # indefinite matrices (2 x 2 blocks), batched and broadcast
+    if hermitian and not dtype.is_complex:
+        pytest.skip("hermitian is the symmetric case for real dtypes")
+    g = torch.Generator().manual_seed(3)
+    n = 300
+    a = torch.randn(2, n, n, generator=g, dtype=torch.float64)
+    if dtype.is_complex:
+        a = a + 1j * torch.randn(2, n, n, generator=g, dtype=torch.float64)
+    a = ((a + a.mH) if hermitian else (a + a.mT)).to(dtype)
+    b = torch.randn(3, 1, n, 5, generator=g, dtype=torch.float64).to(dtype)
+    LD, piv = torch.linalg.ldl_factor(a.to("vk"), hermitian=hermitian)
+    assert (piv.cpu() < 0).any()  # (2 x 2 blocks)
+    x = torch.linalg.ldl_solve(LD, piv, b.to("vk"), hermitian=hermitian).cpu()
+    assert x.shape == (3, 2, n, 5)
+    wide = torch.complex128 if dtype.is_complex else torch.float64
+    a64, x64, b64 = a.to(wide), x.to(wide), b.to(wide)
+    res = torch.linalg.matrix_norm(a64 @ x64 - b64, 1) / (torch.linalg.matrix_norm(a64, 1) * torch.linalg.matrix_norm(x64, 1))
+    assert res.max().item() < 50 * torch.finfo(dtype).eps
 
 
 _FACTS = r"""

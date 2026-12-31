@@ -224,6 +224,9 @@ float m_atanh(float x)
 
 float m_erf(float x) { return erf32(x); }
 float m_erf_cr(float x) { return erf_cr32(x); }  // (correctly rounded, M149; m_erf stays for the backward kernels)
+// (correctly rounded, M209; m_erfc stays for _special), as a call like the
+// wrappers above (M175); erf and gelu time as on main with it (M209)
+[noinline] float m_erfc_cr(float x) { return erfc_cr32(x); }
 float m_erfc(float x) { return erfc32(x); }
 float m_erfinv(float x) { return erfinv32(x); }
 float m_lgamma(float x) { return lgamma32(x); }
@@ -485,6 +488,7 @@ double m_acosh(double x) { return acosh64(x); }
 double m_atanh(double x) { return atanh64(x); }
 double m_erf(double x) { return erf64(x); }
 double m_erf_cr(double x) { return erf64(x); }  // (float64: not yet correctly rounded)
+double m_erfc_cr(double x) { return erfc64(x); }
 double m_erfc(double x) { return erfc64(x); }
 double m_erfinv(double x) { return erfinv64(x); }
 double m_lgamma(double x) { return lgamma64(x); }
