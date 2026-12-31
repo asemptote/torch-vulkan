@@ -8,26 +8,31 @@
 //
 //   y[n, c, oh, ow] = sum_{kh, kw} w[c, kh, kw] x[n, c, oh S - ph + kh, ow S - pw + kw]  (+ bias[c])
 //
-// Each lane computes R outputs one above the other in a column (a strip):
-// it loads the (R - 1) S + K input rows' K values under the strip once
-// each, in order, and the channel's K K weights once. Neighbouring lanes
-// take neighbouring columns, so that each load of a subgroup reads
-// consecutive addresses (a stride of S), and an input element is read
-// about K / S times in all (by neighbouring lanes in the same loads)
-// rather than K K times; two divisions per strip find its place (dwconv.slang's MODE 0 spent eight per output and read every tap
-// from memory). Each output sums its taps exactly as MODE 0 does:
-// kh outer, kw inner, from zero, taps outside x skipped (an infinite or NaN
+// Each lane computes R = 4 consecutive outputs of one row (a strip): it
+// loads the strip's window of each of its K input rows ((R - 1) S + K
+// values) once, and the channel's K K weights once. On Intel's GPUs the
+// cost is the number of memory messages, not the bytes (docs/log/M235): so
+// the windows, the weights and the outputs move as vectors of up to 4
+// values (one message each) wherever the strip's window lies inside x and
+// its outputs inside y, and value by value, with the tests, only at the
+// planes' edges.
+//
+// Each output sums its taps exactly as dwconv.slang's MODE 0 does: kh
+// outer, kw inner, from zero, taps outside x skipped (an infinite or NaN
 // weight does not reach outputs whose window meets it only in the padding,
 // as the CPU's), the bias added last; so the results are MODE 0's, bit for
 // bit. Fused multiply-adds; float16 and bfloat16 sum in float32 and round
 // once (to nearest even).
 //
 // Workgroup (x, c, n) takes strips 64 x to 64 x + 63 of plane (n, c), strip
-// i being column i % Wo of rows R (i / Wo) to R (i / Wo) + R - 1; with
-// i < 2^22 (the host's limit) the quotient comes from a float reciprocal,
-// corrected to the exact one (no integer division: on Intel GPUs these are
-// sequences of dozens of instructions, which bounded MODE 0 and this
-// kernel's first version, docs/log/M235).
+// i being row i / spr's strip i % spr (spr strips per row); with i < 2^22
+// (the host's limit) the quotient comes from a float reciprocal, corrected
+// to the exact one (no integer divisions: on Intel GPUs these are sequences
+// of dozens of instructions).
+//
+// 16-bit types: the host passes x and y 4-byte aligned; windows are read as
+// the 32-bit words that hold them (up to one value past the window, inside
+// x: p.xn).
 
 #include "_half.slang"
 
@@ -37,7 +42,7 @@ struct Params
     T* w;          // 8   [C, 1, K, K] contiguous
     T* y;          // 16  [N, C, Ho, Wo] contiguous
     T* bias;       // 24  [C] (USE_BIAS)
-    uint planes;   // 32  N C
+    uint xn;       // 32  N C H W
     uint C;        // 36
     uint H;        // 40
     uint W;        // 44
@@ -45,9 +50,9 @@ struct Params
     uint Wo;       // 52
     int ph;        // 56  padding before (negative crops)
     int pw;        // 60
-    uint strips;   // 64  row blocks per plane: ceil(Ho / R)
-    uint per;      // 68  strips per plane: strips Wo (< 2^22)
-    float rwo;     // 72  1 / Wo
+    uint spr;      // 64  strips per row: ceil(Wo / R)
+    uint per;      // 68  strips per plane: Ho spr (< 2^22)
+    float rspr;    // 72  1 / spr
     uint pad_;     // 76
 };
 
@@ -67,8 +72,8 @@ static const int S = 1;
 #else
 static const int S = 2;
 #endif
-static const int R = 4;  // outputs per strip (docs/log/M235)
-static const int WIN = (R - 1) * S + K;
+static const int R = 4;                  // outputs per strip
+static const int WIN = (R - 1) * S + K;  // window values per row
 
 #define WG 64
 
@@ -104,76 +109,201 @@ T st(A f)
 #endif
 }
 
+#if !defined(T_f32)
+// The value in half h (0 low, 1 high) of word d, widened as ld does.
+A ld16(uint d, int h)
+{
+    uint u = h == 0 ? (d & 0xffffu) : (d >> 16);
+    return ld(bit_cast<T>(uint16_t(u)));
+}
+
+// st(f)'s 16 bits.
+uint st16(A f)
+{
+    return uint(bit_cast<uint16_t>(st(f)));
+}
+#endif
+
+// xr[j] = q[j], j < N (N compile-time; q 4-byte aligned).
+void load_run32<let N : int>(uint* q, out uint xr[N])
+{
+    [ForceUnroll]
+    for (int j = 0; j + 4 <= N; j += 4)
+    {
+        uint4 v = loadAligned<4>((uint4*)(q + j));
+        xr[j] = v.x;
+        xr[j + 1] = v.y;
+        xr[j + 2] = v.z;
+        xr[j + 3] = v.w;
+    }
+    static const int J = N - N % 4;
+    if (N % 4 == 3)
+    {
+        uint3 v = loadAligned<4>((uint3*)(q + J));
+        xr[J] = v.x;
+        xr[J + 1] = v.y;
+        xr[J + 2] = v.z;
+    }
+    else if (N % 4 == 2)
+    {
+        uint2 v = loadAligned<4>((uint2*)(q + J));
+        xr[J] = v.x;
+        xr[J + 1] = v.y;
+    }
+    else if (N % 4 == 1)
+        xr[J] = q[J];
+}
+
+// Values loaded for a run of N from element e on: N for float32; for
+// 16-bit types the words holding them, N / 2 + 1 words.
+#if defined(T_f32)
+static const int REACH = WIN;
+#else
+static const int REACH = 2 * (WIN / 2 + 1);
+#endif
+
+// xr[j] = x[e + j], j < WIN, from the words or values from e on (REACH
+// values, inside x).
+void load_window(uint e, out A xr[WIN])
+{
+#if defined(T_f32)
+    uint d[WIN];
+    load_run32<WIN>((uint*)p.x + e, d);
+    [ForceUnroll]
+    for (int j = 0; j < WIN; j++)
+        xr[j] = asfloat(d[j]);
+#else
+    static const int ND = WIN / 2 + 1;
+    uint d[ND];
+    load_run32<ND>((uint*)p.x + (e >> 1), d);
+    bool odd = (e & 1u) != 0;
+    [ForceUnroll]
+    for (int j = 0; j < WIN; j++)
+        xr[j] = odd ? ld16(d[(j + 1) >> 1], (j + 1) & 1) : ld16(d[j >> 1], j & 1);
+#endif
+}
+
 void strip(uint i, uint c, uint n)
 {
-    int b = int(float(i) * p.rwo), ow = int(i) - b * int(p.Wo);
-    if (ow < 0)
+    int oh = int(float(i) * p.rspr), s = int(i) - oh * int(p.spr);
+    if (s < 0)
     {
-        b--;
-        ow += int(p.Wo);
+        oh--;
+        s += int(p.spr);
     }
-    else if (ow >= int(p.Wo))
+    else if (s >= int(p.spr))
     {
-        b++;
-        ow -= int(p.Wo);
+        oh++;
+        s -= int(p.spr);
     }
+    int ow0 = s * R;
     uint plane = n * p.C + c;
-    uint oh0 = uint(b) * uint(R);
 
     A wk[K * K];
+#if defined(T_f32)
+    uint wd[K * K];
+    load_run32<K * K>((uint*)p.w + c * uint(K * K), wd);
+    [ForceUnroll]
+    for (int t = 0; t < K * K; t++)
+        wk[t] = asfloat(wd[t]);
+#else
     [ForceUnroll]
     for (int t = 0; t < K * K; t++)
         wk[t] = ld(p.w[c * uint(K * K) + uint(t)]);
+#endif
 
     A acc[R];
     [ForceUnroll]
     for (int r = 0; r < R; r++)
         acc[r] = A(0);
 
-    int h0 = int(oh0) * S - p.ph, w0 = ow * S - p.pw;
-    bool colok[K];
-    [ForceUnroll]
-    for (int kw = 0; kw < K; kw++)
-        colok[kw] = w0 + kw >= 0 && w0 + kw < int(p.W);
+    int h0 = oh * S - p.ph, w0 = ow0 * S - p.pw;
     uint xplane = plane * p.H * p.W;
-    // Input row t of the strip's window is tap row kh = t - r S of output
-    // r: going down the rows, each output meets its tap rows in order.
-    [ForceUnroll]
-    for (int t = 0; t < WIN; t++)
+    if (w0 >= 0 && w0 + WIN <= int(p.W))
     {
-        int ih = h0 + t;
-        if (ih < 0 || ih >= int(p.H))
-            continue;
-        uint row = xplane + uint(ih) * p.W;
-        A xr[K];
+        // (the window's columns all inside x)
         [ForceUnroll]
-        for (int kw = 0; kw < K; kw++)
-            xr[kw] = colok[kw] ? ld(p.x[row + uint(w0 + kw)]) : A(0);
-        [ForceUnroll]
-        for (int r = 0; r < R; r++)
+        for (int kh = 0; kh < K; kh++)
         {
-            int kh = t - r * S;
-            if (kh < 0 || kh >= K)
+            int ih = h0 + kh;
+            if (ih < 0 || ih >= int(p.H))
                 continue;
-            [ForceUnroll]
-            for (int kw = 0; kw < K; kw++)
+            uint e = xplane + uint(ih) * p.W + uint(w0);
+            A xr[WIN];
+            if (e + uint(REACH) <= p.xn)
+                load_window(e, xr);
+            else
             {
-                if (colok[kw])
-                    acc[r] = fma(xr[kw], wk[kh * K + kw], acc[r]);
+                [ForceUnroll]
+                for (int j = 0; j < WIN; j++)
+                    xr[j] = ld(p.x[e + uint(j)]);
+            }
+            [ForceUnroll]
+            for (int r = 0; r < R; r++)
+            {
+                [ForceUnroll]
+                for (int kw = 0; kw < K; kw++)
+                    acc[r] = fma(xr[r * S + kw], wk[kh * K + kw], acc[r]);
             }
         }
     }
+    else
+    {
+        bool colok[WIN];
+        [ForceUnroll]
+        for (int j = 0; j < WIN; j++)
+            colok[j] = w0 + j >= 0 && w0 + j < int(p.W);
+        [ForceUnroll]
+        for (int kh = 0; kh < K; kh++)
+        {
+            int ih = h0 + kh;
+            if (ih < 0 || ih >= int(p.H))
+                continue;
+            uint row = xplane + uint(ih) * p.W;
+            A xr[WIN];
+            [ForceUnroll]
+            for (int j = 0; j < WIN; j++)
+                xr[j] = colok[j] ? ld(p.x[row + uint(w0 + j)]) : A(0);
+            [ForceUnroll]
+            for (int r = 0; r < R; r++)
+            {
+                [ForceUnroll]
+                for (int kw = 0; kw < K; kw++)
+                {
+                    if (colok[r * S + kw])
+                        acc[r] = fma(xr[r * S + kw], wk[kh * K + kw], acc[r]);
+                }
+            }
+        }
+    }
+
+    if (USE_BIAS != 0)
+    {
+        A b = ld(p.bias[c]);
+        [ForceUnroll]
+        for (int r = 0; r < R; r++)
+            acc[r] = acc[r] + b;
+    }
+    uint o = (plane * p.Ho + uint(oh)) * p.Wo + uint(ow0);
+#if defined(T_f32)
+    if (ow0 + R <= int(p.Wo))
+    {
+        storeAligned<4>((float4*)(p.y + o), float4(acc[0], acc[1], acc[2], acc[3]));
+        return;
+    }
+#else
+    if (ow0 + R <= int(p.Wo) && (o & 1u) == 0)
+    {
+        uint2 v = uint2(st16(acc[0]) | (st16(acc[1]) << 16), st16(acc[2]) | (st16(acc[3]) << 16));
+        storeAligned<4>((uint2*)p.y + (o >> 1), v);
+        return;
+    }
+#endif
     [ForceUnroll]
     for (int r = 0; r < R; r++)
     {
-        uint oh = oh0 + uint(r);
-        if (oh < p.Ho)
-        {
-            A v = acc[r];
-            if (USE_BIAS != 0)
-                v = v + ld(p.bias[c]);
-            p.y[(plane * p.Ho + oh) * p.Wo + uint(ow)] = st(v);
-        }
+        if (ow0 + r < int(p.Wo))
+            p.y[o + uint(r)] = st(acc[r]);
     }
 }
 
