@@ -295,7 +295,7 @@ void strip(uint i, uint c, uint n)
     if (ow0 + R <= int(p.Wo) && (o & 1u) == 0)
     {
         uint2 v = uint2(st16(acc[0]) | (st16(acc[1]) << 16), st16(acc[2]) | (st16(acc[3]) << 16));
-        storeAligned<4>((uint2*)p.y + (o >> 1), v);
+        storeAligned<4>((uint2*)((uint*)p.y + (o >> 1)), v);
         return;
     }
 #endif
