@@ -332,4 +332,5 @@ pub extern "C" fn vkt_capabilities() -> u32 {
         | ((c.shader_int64 as u32) << 8)
         | ((c.f16_widen_hw as u32) << 9)
         | (((c.f16_narrow_rte != 0) as u32) << 10)
+        | (((c.max_shared_memory >= 38912) as u32) << 11)
 }
