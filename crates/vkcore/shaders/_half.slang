@@ -4,6 +4,10 @@
 
 #pragma once
 
+// (as calls, not inlined: gemmsg's unrolled 16-bit loads and stores each
+// inlined a copy, and slangc took 4.6 GB compiling gemmsg_f16 against 2.5 GB
+// as calls, M175)
+[noinline]
 uint16_t f16_bits_rne(float f)
 {
     uint x = bit_cast<uint>(f);
@@ -47,6 +51,7 @@ half to_half(float f)
 // kernel asks for DenormPreserve 16. A denormal h = m 2^-24 is a normal
 // float32, and so is m * 2^-24. widen_f16 below uses the GPU's conversion
 // where vkcore adds that mode.
+[noinline]
 float f32_from_f16_bits(uint h)
 {
     // (without branches, M81: both results computed, one selected; a
