@@ -1355,9 +1355,10 @@ int64_t floor_div(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1)
 // Whether a strided transposed convolution takes conv_transpose_exact_phases,
 // given the taps conv_transpose_phases would run (padded) against the real
 // ones (exact) and the multiply-adds: on Intel where that saves a third of
-// the taps or more (3 x 3 at stride 2: 16 for 9) and there are at least 2^23
-// multiply-adds, as measured there (M234: 1.2 to 2.1 times faster; 5 x 5 at
-// stride 2, 36 for 25, and launch-bound sizes were slower). Other GPUs keep
+// the taps or more (3 x 3 at stride 2: 16 for 9) and there are at least 2^25
+// multiply-adds, as measured there (M234: 1.2 to 2.1 times faster from 38
+// million; 5 x 5 at stride 2, 36 for 25, and 9 million or fewer were
+// slower). Other GPUs keep
 // conv_transpose_phases until measured. TORCH_VK_CONVT_EXACT=0 or 1 forces it.
 bool exact_phases_wanted(int64_t padded, int64_t exact, int64_t macs) {
   static const int forced = [] {
@@ -1366,7 +1367,7 @@ bool exact_phases_wanted(int64_t padded, int64_t exact, int64_t macs) {
   }();
   if (forced >= 0) return forced == 1;
   VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
-  return intel && 2 * padded >= 3 * exact && macs >= (int64_t{1} << 23);
+  return intel && 2 * padded >= 3 * exact && macs >= (int64_t{1} << 25);
 }
 
 // Transposed convolution by phases, each phase with its own taps (M234).
