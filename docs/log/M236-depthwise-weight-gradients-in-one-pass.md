@@ -51,10 +51,12 @@ GB/s count x and g once):
 | 960 @ 7, s1, 2 | 1.89 (1.6) | 0.84 (3.6) | 0.19 (16.3) |
 | all, times count | 61.5 | 23.9 | 11.9 |
 
-bfloat16 (11:52–12:01): MODE 2 86.2 ms, dw2dw 46.5, copy 11.7. So
-in bfloat16 dw2dw takes about twice its float32 time for half the bytes,
-while M235's forward takes about its float32 time; the 16-bit loads, which
-both make, do not explain it. Left for later.
+bfloat16 (11:52–12:01): MODE 2 86.2 ms, dw2dw 46.5, copy 11.7. The
+16-bit times are not this kernel's: where 16-bit products run neither on
+cooperative matrices nor on gemmsg (the HD 530), `convolution_backward` in
+16-bit widens x and the gradient to float32, runs `dw2dw_f32`, and casts
+back, so the casts take most of the time. M238 runs the 16-bit variants
+directly.
 
 MobileNetV2 training step (batch 8, 224², SGD with momentum; M235's
 method), this branch built 11:37, two alternating rounds (12:38–12:41):
