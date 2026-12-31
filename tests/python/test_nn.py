@@ -175,6 +175,52 @@ def test_conv_transpose_phases_dtypes(dtype):
     check(got, want, **tol)
 
 
+@pytest.mark.parametrize("dims,n,cin,cout,k,stride,pad,outpad,groups,length", [
+    # ResNet's stride-2 3 x 3 input gradient (scaled down), even and odd sizes
+    (2, 2, 8, 6, 3, 2, 1, 1, 1, 7),
+    (2, 1, 6, 4, 3, 2, 1, 0, 2, 8),
+    # padding 0 (phase 1's outputs start at q = 0), K = 5, stride 3, groups
+    (2, 2, 4, 6, (5, 3), (3, 2), (0, 1), (2, 1), 2, 6),
+    # one strided dim beside a stride-1 dim, 7 taps (a stem's gradient)
+    (2, 1, 3, 5, 7, (2, 1), 3, (1, 0), 1, 9),
+    (1, 3, 5, 4, 3, 2, 2, 1, 1, 11),
+    (3, 1, 2, 3, 3, 2, 1, 1, 1, 5),
+])
+def test_conv_transpose_exact_phases(dims, n, cin, cout, k, stride, pad, outpad, groups, length):
+    # strided transposed convolutions whose kernel is not a multiple of the
+    # stride run one convolution per phase with that phase's own taps
+    # (convolution.cpp: conv_transpose_exact_phases, M234); float32 against
+    # float64, and int32 exactly
+    spatial = (length, length - 1, length - 2)[:dims]
+    ks = k if isinstance(k, tuple) else (k,) * dims
+    x = make((n, cin) + spatial, torch.float64)
+    w = make((cin, cout // groups) + ks, torch.float64, 1)
+    b = make((cout,), torch.float64, 2)
+    conv = [F.conv_transpose1d, F.conv_transpose2d, F.conv_transpose3d][dims - 1]
+    want = conv(x, w, b, stride, pad, outpad, groups)
+    with on_gpu():
+        got = conv(x.float().to("vk"), w.float().to("vk"), b.float().to("vk"), stride, pad, outpad, groups).cpu()
+    assert got.shape == want.shape
+    mag = conv(x.abs(), w.abs(), b.abs(), stride, pad, outpad, groups)
+    assert ((got.double() - want).abs() <= 16 * 2**-24 * mag + 1e-30).all()
+    xi, wi, bi = (t.mul(3).round().to(torch.int32) for t in (x, w, b))
+    with on_gpu():
+        got = conv(xi.to("vk"), wi.to("vk"), bi.to("vk"), stride, pad, outpad, groups)
+    check(got, conv(xi.double(), wi.double(), bi.double(), stride, pad, outpad, groups).to(torch.int32),
+          rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("exact", ["0", "1"])
+def test_conv_transpose_phase_routes_switched(exact):
+    # the phase tests with the exact-tap phases forced off and on
+    # (TORCH_VK_CONVT_EXACT), in a subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv_transpose and not switched"],
+                         env=dict(os.environ, TORCH_VK_CONVT_EXACT=exact), capture_output=True, text=True,
+                         timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 def depthwise_case(dims, mult, k, stride, pad, dil, n, length):
     """A depthwise convolution (5 channels, mult outputs each) and its inputs."""
     c = 5
