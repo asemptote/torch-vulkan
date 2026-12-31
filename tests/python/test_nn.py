@@ -1,6 +1,7 @@
 """Neural-network ops on "vk" vs the CPU (M12), forward and backward."""
 
 import contextlib
+import hashlib
 import itertools
 import os
 import subprocess
@@ -175,6 +176,52 @@ def test_conv_transpose_phases_dtypes(dtype):
     check(got, want, **tol)
 
 
+@pytest.mark.parametrize("dims,n,cin,cout,k,stride,pad,outpad,groups,length", [
+    # ResNet's stride-2 3 x 3 input gradient (scaled down), even and odd sizes
+    (2, 2, 8, 6, 3, 2, 1, 1, 1, 7),
+    (2, 1, 6, 4, 3, 2, 1, 0, 2, 8),
+    # padding 0 (phase 1's outputs start at q = 0), K = 5, stride 3, groups
+    (2, 2, 4, 6, (5, 3), (3, 2), (0, 1), (2, 1), 2, 6),
+    # one strided dim beside a stride-1 dim, 7 taps (a stem's gradient)
+    (2, 1, 3, 5, 7, (2, 1), 3, (1, 0), 1, 9),
+    (1, 3, 5, 4, 3, 2, 2, 1, 1, 11),
+    (3, 1, 2, 3, 3, 2, 1, 1, 1, 5),
+])
+def test_conv_transpose_exact_phases(dims, n, cin, cout, k, stride, pad, outpad, groups, length):
+    # strided transposed convolutions whose kernel is not a multiple of the
+    # stride run one convolution per phase with that phase's own taps
+    # (convolution.cpp: conv_transpose_exact_phases, M234); float32 against
+    # float64, and int32 exactly
+    spatial = (length, length - 1, length - 2)[:dims]
+    ks = k if isinstance(k, tuple) else (k,) * dims
+    x = make((n, cin) + spatial, torch.float64)
+    w = make((cin, cout // groups) + ks, torch.float64, 1)
+    b = make((cout,), torch.float64, 2)
+    conv = [F.conv_transpose1d, F.conv_transpose2d, F.conv_transpose3d][dims - 1]
+    want = conv(x, w, b, stride, pad, outpad, groups)
+    with on_gpu():
+        got = conv(x.float().to("vk"), w.float().to("vk"), b.float().to("vk"), stride, pad, outpad, groups).cpu()
+    assert got.shape == want.shape
+    mag = conv(x.abs(), w.abs(), b.abs(), stride, pad, outpad, groups)
+    assert ((got.double() - want).abs() <= 16 * 2**-24 * mag + 1e-30).all()
+    xi, wi, bi = (t.mul(3).round().to(torch.int32) for t in (x, w, b))
+    with on_gpu():
+        got = conv(xi.to("vk"), wi.to("vk"), bi.to("vk"), stride, pad, outpad, groups)
+    check(got, conv(xi.double(), wi.double(), bi.double(), stride, pad, outpad, groups).to(torch.int32),
+          rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("exact", ["0", "1"])
+def test_conv_transpose_phase_routes_switched(exact):
+    # the phase tests with the exact-tap phases forced off and on
+    # (TORCH_VK_CONVT_EXACT), in a subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_conv_transpose and not switched"],
+                         env=dict(os.environ, TORCH_VK_CONVT_EXACT=exact), capture_output=True, text=True,
+                         timeout=600)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 def depthwise_case(dims, mult, k, stride, pad, dil, n, length):
     """A depthwise convolution (5 channels, mult outputs each) and its inputs."""
     c = 5
@@ -308,6 +355,115 @@ def test_conv_depthwise_grouped_products():
     assert last_line(out.stdout) == "ok"
 
 
+DW2D_CASES = [
+    # batch, channels, height, width, kernel, stride, padding, bias, dtype
+    (2, 5, 12, 13, 3, 1, 1, True, "float32"), (1, 3, 9, 7, 3, 1, 0, False, "float32"),
+    (3, 4, 15, 14, 3, 2, 1, True, "float32"), (2, 3, 16, 17, 3, 2, 0, False, "float32"),
+    (2, 3, 11, 10, 5, 1, 2, True, "float32"), (1, 2, 6, 5, 5, 2, 2, True, "float32"),
+    (2, 3, 13, 12, 7, 1, 3, False, "float32"), (2, 3, 17, 16, 7, 2, 3, True, "float32"),
+    (2, 4, 10, 9, 3, 1, 2, True, "float32"), (1, 2, 5, 1, 3, 1, 1, True, "float32"),
+    (2, 4, 14, 11, 3, 1, 1, True, "float16"), (2, 4, 13, 15, 3, 2, 1, True, "bfloat16"),
+    (1, 3, 12, 12, 5, 1, 2, False, "bfloat16"), (1, 3, 9, 10, 7, 2, 3, True, "float16"),
+    # (many strips a plane: the kernel's quotients by Wo; 16-bit rows of odd
+    # widths)
+    (1, 2, 300, 27, 3, 1, 1, False, "float32"), (1, 1, 20000, 25, 3, 1, 1, True, "float32"),
+    (2, 3, 21, 27, 5, 1, 2, True, "bfloat16"), (2, 3, 23, 25, 3, 2, 1, False, "float16"),
+]
+
+
+def dw2d_outputs():
+    """For each of the DW2D_CASES' outputs on vk, the inputs' gradients of
+    stride-1 cases (depthwise convolutions of the output's gradient by the
+    flipped kernel, with negative padding where the padding passes K - 1)
+    and a case with an infinite and a NaN weight: its dtype, shape and the
+    SHA-256 of its bytes, a line each (for
+    test_conv_depthwise2d_bit_identical)."""
+    outs = []
+    for n, c, h, w_, k, s, pad, bias, dt in DW2D_CASES:
+        dtype = getattr(torch, dt)
+        x = make((n, c, h, w_), torch.float32).to(dtype).to("vk")
+        w = make((c, 1, k, k), torch.float32, 1).to(dtype).to("vk")
+        b = make((c,), torch.float32, 2).to(dtype).to("vk") if bias else None
+        outs.append(F.conv2d(x, w, b, s, pad, 1, c).cpu())
+    for k, pad in [(3, 1), (3, 3), (5, 1), (7, 3)]:
+        x = make((2, 4, 12, 11), torch.float32).to("vk").requires_grad_()
+        w = make((4, 1, k, k), torch.float32, 1).to("vk")
+        y = F.conv2d(x, w, None, 1, pad, 1, 4)
+        g = make(y.shape, torch.float32, 2).to("vk")
+        outs.append(torch.autograd.grad(y, x, g)[0].cpu())
+    x = make((2, 4, 9, 8), torch.float32)
+    w = make((4, 1, 3, 3), torch.float32, 1)
+    w[1, 0, 0, 0] = float("inf")
+    w[2, 0, 2, 1] = float("nan")
+    outs.append(F.conv2d(x.to("vk"), w.to("vk"), None, 1, 1, 1, 4).cpu())
+    for t in outs:
+        data = t.contiguous().view(torch.uint8).numpy().tobytes()
+        print(t.dtype, tuple(t.shape), hashlib.sha256(data).hexdigest())
+
+
+def test_conv_depthwise2d_bit_identical():
+    # 2-D depthwise convolutions in strips (shaders/dw2d.slang, M235; on
+    # Intel GPUs by default) give dwconv.slang MODE 0's results bit for bit,
+    # forward and the stride-1 input's gradient, whatever the dtype, sizes,
+    # padding (negative included) or bias; and dw2d.slang does run with
+    # TORCH_VK_DW2D=1. Each route in a subprocess.
+    script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
+              "import test_nn as t\n"
+              "t.dw2d_outputs()\n"
+              "print('ok')\n")
+    got = []
+    for on in ("0", "1"):
+        out = subprocess.run([sys.executable, "-c", script],
+                             env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_TRACE="1"),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert last_line(out.stdout) == "ok"
+        launches = out.stderr.count("[torch_vulkan] dw2d_")
+        assert (launches > 0) == (on == "1"), out.stderr[-2000:]
+        got.append(out.stdout.splitlines()[-len(DW2D_CASES) - 6:-1])
+    for other in got[1:]:
+        for i, (a, b) in enumerate(zip(got[0], other, strict=True)):
+            assert a == b, (i, a, b)
+
+
+def dw2d_weight_grads():
+    """Checks the weight's gradient of each of DW2D_CASES on vk against
+    float64 (for test_conv_depthwise2d_weight_grad): within one rounding to
+    the dtype plus n eps32 sum |g x| per tap, n the longest chain of float32
+    additions dw2dw.slang makes (a lane's strips' taps, then 64 lanes, then
+    the pieces), less than N Ho Wo / 16 + 64 + 1024."""
+    for n, c, h, w_, k, s, pad, _, dt in DW2D_CASES:
+        dtype = getattr(torch, dt)
+        x = make((n, c, h, w_), torch.float32).to(dtype)
+        w = make((c, 1, k, k), torch.float32, 1).to(dtype)
+        y = F.conv2d(x.double(), w.double(), None, s, pad, 1, c)
+        g = make(y.shape, torch.float32, 2).to(dtype)
+        args = (None, [s, s], [pad, pad], [1, 1], False, [0, 0], c, [False, True, False])
+        want = torch.ops.aten.convolution_backward(g.double(), x.double(), w.double(), *args)[1]
+        mag = torch.ops.aten.convolution_backward(g.double().abs(), x.double().abs(), w.double(), *args)[1]
+        got = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), *args)[1].cpu().double()
+        chain = y.shape[0] * y.shape[2] * y.shape[3] / 16 + 64 + 1024
+        bound = chain * 2.0 ** -24 * mag + torch.finfo(dtype).eps / 2 * want.abs()
+        err = (got - want).abs()
+        assert bool((err <= bound * 1.01 + 1e-30).all()), (n, c, h, w_, k, s, pad, dt, float((err - bound).max()))
+
+
+def test_conv_depthwise2d_weight_grad():
+    # the weight's gradient of 2-D depthwise convolutions by
+    # shaders/dw2dw.slang (M235; on Intel GPUs by default), every tap summed
+    # in one pass over x and g, in float32, against float64; in a
+    # subprocess with TORCH_VK_DW2D=1 (and checked to have run there)
+    script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
+              "import test_nn as t\n"
+              "t.dw2d_weight_grads()\n"
+              "print('ok')\n")
+    out = subprocess.run([sys.executable, "-c", script], env=dict(os.environ, TORCH_VK_DW2D="1", TORCH_VK_TRACE="1"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-3000:]
+    assert last_line(out.stdout) == "ok"
+    assert "[torch_vulkan] dw2dw_" in out.stderr
+
+
 def test_subprocesses_reference_on_one_thread():
     # On Termux the scripts that tests run in a subprocess compute their CPU
     # references with one thread too (conftest.py): OpenBLAS there is not
@@ -424,6 +580,52 @@ def test_conv_pointwise(dims, cin, cout, n, size, bias):
     # a non-contiguous input
     xt = make((n,) + size + (cin,), torch.float32).movedim(-1, 1)
     compare_with_cpu(lambda x, w: conv(x, w), xt, w)
+
+
+BROADCAST_BMM_SCRIPT = """
+import sys; sys.path.insert(0, %r)
+import torch, torch.nn.functional as F
+import test_nn as t
+from _util import make
+# 1 x 1 convolutions with more than 16 outputs (the weight as a broadcast
+# batch, the positions in place), forward and backward
+for (n, cin, cout, size, bias) in [(3, 16, 40, 17, True), (2, 24, 33, 9, False), (1, 48, 20, 16, True)]:
+    x = make((n, cin, size, size), torch.float32)
+    w = make((cout, cin, 1, 1), torch.float32, 1)
+    b = make((cout,), torch.float32, 2)
+    if bias:
+        t.compare_with_cpu(lambda x, w, b: F.conv2d(x, w, b), x, w, b)
+    else:
+        t.compare_with_cpu(lambda x, w: F.conv2d(x, w), x, w)
+# bmm of a broadcast matrix, and the same products side by side
+a = make((7, 300), torch.float32)
+bb = make((5, 300, 290), torch.float32, 1)
+t.compare_with_cpu(lambda a, b: torch.bmm(a.expand(5, 7, 300), b), a, bb)
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("mode", ["1", "0"])
+def test_broadcast_bmm_in_place(mode):
+    # TORCH_VK_BCAST_BMM=1: a broadcast A's batch as one batched product
+    # reading B and writing the result in place (M244), on every GPU; =0: the
+    # batches side by side (before M244). A trace of the forward with 1 must
+    # show no copies.
+    env = dict(os.environ, TORCH_VK_BCAST_BMM=mode)
+    out = subprocess.run([sys.executable, "-c", BROADCAST_BMM_SCRIPT % os.path.dirname(__file__)], env=env,
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert last_line(out.stdout) == "ok"
+    if mode == "1":
+        script = ("import torch, torch.nn.functional as F, torch_vulkan as tv\n"
+                  "x = torch.randn(2, 16, 20, 20).to('vk'); w = torch.randn(40, 16, 1, 1).to('vk')\n"
+                  "tv.synchronize(); print('--', flush=True); import sys; print('--', file=sys.stderr, flush=True)\n"
+                  "F.conv2d(x, w); tv.synchronize()\n")
+        out = subprocess.run([sys.executable, "-c", script], env=dict(env, TORCH_VK_TRACE="1"),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        launches = [s for s in out.stderr.split("--\n", 1)[-1].splitlines() if s.startswith("[torch_vulkan] ")]
+        assert launches and not any("im2col" in s or " move_" in s for s in launches), launches
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16,

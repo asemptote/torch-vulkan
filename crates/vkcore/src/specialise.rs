@@ -882,7 +882,7 @@ mod tests {
             eprintln!("specialise: no spirv-val (VULKAN_SDK, PATH or SPIRV_VAL): modules not validated");
         }
         let names: Vec<&str> = crate::kernels::SPIRV.iter().map(|(n, _)| *n).filter(|n| n.ends_with("_slots")).collect();
-        assert_eq!(names.len(), 6, "{names:?}");
+        assert_eq!(names.len(), 9, "{names:?}");
         let programs = programs();
         for name in names {
             let words = words_of(name);
@@ -911,6 +911,19 @@ mod tests {
                 found
             };
             for (what, values, keep) in &programs {
+                let mut values = values.clone();
+                if name.starts_with("fused_row") {
+                    // (fused_row.slang's phases: the first ops the
+                    // prologue, the next three the scalar phase, the rest
+                    // the epilogue; inputs 0 and 1 read where they may be,
+                    // outputs made in the epilogue, two registers rounded)
+                    let get = |id: u32| values.iter().find(|v| v.0 == id).map_or(0, |v| v.1);
+                    let (nops, nconst) = ((get(6) >> 4) & 63, (get(6) >> 13) & 63);
+                    let p_end = (nconst + 2).min(nops);
+                    let s_end = (p_end + 3).min(nops);
+                    values.extend([(10, p_end | s_end << 6 | 3 << 12 | 1 << 16 | 2 << 20), (11, 3 | 3 << 8), (12, 0b1100 | 1 << 16)]);
+                }
+                let values = &values;
                 // (with the float16 conversions the GPU does, as most
                 // devices with float16 arithmetic get: kernels.rs's
                 // F16_HW and F16_NARROW, constant_id 100 and 101)

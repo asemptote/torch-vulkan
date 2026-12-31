@@ -1,16 +1,30 @@
-// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16v=float bf16v=float
 //
 // out = op(a), strided. OP (specialization constant 0) is a UNARY_* code
 // from opcodes.txt; parameters alpha, beta, gamma. Float math
 // comes from _fmath.slang (GPU built-ins for float32, software for float64).
 // f16 and bf16 read and write 16-bit tensors and compute as f32 does
-// (_store16.slang).
+// (_store16.slang). f16v and bf16v are f16 and bf16 on contiguous operands,
+// four values per access (launch.cpp picks them; p.n counts the groups of
+// four): the same conversions and bits, a quarter of the accesses (M243).
 
+#if defined(T_f16v)
+#define T_f16 1
+#define VEC4 1
+#elif defined(T_bf16v)
+#define T_bf16 1
+#define VEC4 1
+#endif
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
 #include "_store16.slang"
+#if defined(VEC4)
+#define OUT_T vector<S16, 4>
+#define IN_T vector<S16, 4>
+#else
 #define OUT_T S16
 #define IN_T S16
+#endif
 #define LOAD(x) load16(x)
 #define STORE(x) store16(x)
 #else
@@ -37,9 +51,18 @@ T apply(T x) { return unary_op(OP, x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id: SV_DispatchThreadID)
 {
+#if defined(VEC4)
+    for (uint i = id.x; i < p.n; i += p.stride)
+    {
+        IN_T x = p.a[i];
+        p.out[i] = OUT_T(STORE(apply(LOAD(x.x))), STORE(apply(LOAD(x.y))), STORE(apply(LOAD(x.z))),
+                         STORE(apply(LOAD(x.w))));
+    }
+#else
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         Offsets o = offsets(i);
         p.out[o.o] = STORE(apply(LOAD(p.a[o.a])));
     }
+#endif
 }

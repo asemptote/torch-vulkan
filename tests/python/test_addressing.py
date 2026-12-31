@@ -133,7 +133,9 @@ def test_wide_kernels():
         pytest.skip("no shaderInt64: the 64-bit address kernels are refused (test_wide_kernels_need_int64)")
     here = os.path.dirname(__file__)
     files = [os.path.join(here, f) for f in ("test_core.py", "test_indexing.py", "test_sorting.py")]
-    sel = "not test_wide and not past_4_gib and not subprocess and not environment"
+    # (not test_sorting.py's route tests, which start processes of their own
+    # with their switches: the wide kernels are what is checked here)
+    sel = "not test_wide and not past_4_gib and not subprocess and not environment and not _route"
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", *files, "-k", sel],
                          env={**os.environ, "TORCH_VK_WIDE_ADDRESSES": "1"}, capture_output=True, text=True,
                          timeout=1800)

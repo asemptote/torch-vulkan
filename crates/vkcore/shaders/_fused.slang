@@ -34,7 +34,9 @@
 //                              unary op CODE of r[A]; 1: binary op CODE of
 //                              r[A], r[B]; 2: compare CODE of r[A], r[B] as
 //                              1.0 / 0.0; 3: r[A] != 0 ? r[B] : r[C]; 4: the
-//                              constant ALPHA.
+//                              constant ALPHA; 5 (PROG=slots: fused_row's
+//                              epilogue) r[A] rounded to the dtype, as a
+//                              store and a load round it.
 // Input k starts in register k.
 
 
@@ -394,6 +396,9 @@ FUSED_COMPARE(C_FN)
         r[DST##n] = asfloat(prog[38 + 9 * n]);
 #define SLOT(n) \
     if (LIVE##n) \
+        SLOT_BODY(n)
+// (fused_row.slang runs slots by ranges: the same body)
+#define SLOT_BODY(n) \
     { \
         float a = r[A##n], b = r[B##n], c = r[C##n]; \
         s_alpha = asfloat(prog[32 + 9 * n + 6]); \
@@ -412,6 +417,7 @@ FUSED_COMPARE(C_FN)
             switch (CODE##n) { FUSED_COMPARE(C_SLOT) default: v = 0.0; break; } \
             break; \
         case 3: v = a != 0.0 ? b : c; break; \
+        case 5: v = LOAD(STORE(a)); break; \
         default: v = s_alpha; break; \
         } \
         r[DST##n] = v; \
