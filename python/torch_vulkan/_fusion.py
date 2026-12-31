@@ -52,6 +52,12 @@ MIN_ROWS = 32  # (fewer rows than this: the reduction stays its own kernel)
 
 aten = torch.ops.aten
 
+# The kernel the fused ops run (csrc/fusion.cpp; docs/log/M208): 0 the
+# device's own choice (specialised to each program on AMD GPUs, interpreting
+# it elsewhere; TORCH_VK_FUSED_SPEC), 1 the interpreter, 2 the specialised
+# kernel. Read when a graph is fused (tests set it).
+KERNEL = 0
+
 
 def _u(name, *params):
     return lambda args, kw: (UNARY, "UNARY_" + name, [args[0]], params)
@@ -525,12 +531,12 @@ def _emit(gm, run, ops, renamed, reduce=None):
     if reduce is None:
         with graph.inserting_after(ops[-1].node):
             call = graph.call_function(torch.ops.torch_vulkan.fused_elementwise.default,
-                                       (inputs, words, list(run.shape), len(outputs), run.dtype))
+                                       (inputs, words, list(run.shape), len(outputs), run.dtype, KERNEL))
     else:
         with graph.inserting_after(red_node):
             call = graph.call_function(torch.ops.torch_vulkan.fused_reduce.default,
                                        (inputs, words, list(run.shape), len(outputs), run.dtype, red_reg, kind,
-                                        list(_val(red_node).shape), length))
+                                        list(_val(red_node).shape), length, KERNEL))
     after = call
     for k, o in enumerate(outputs + ([red_node] if reduce is not None else [])):
         with graph.inserting_after(after):
@@ -596,11 +602,11 @@ def vk(gm, example_inputs):
 
 
 @torch.library.register_fake("torch_vulkan::fused_elementwise")
-def _fused_elementwise_fake(inputs, program, sizes, nout, dtype):
+def _fused_elementwise_fake(inputs, program, sizes, nout, dtype, kernel=0):
     return [inputs[0].new_empty(sizes, dtype=dtype) for _ in range(nout)]
 
 
 @torch.library.register_fake("torch_vulkan::fused_reduce")
-def _fused_reduce_fake(inputs, program, sizes, nout, dtype, reg, kind, reduced_sizes, length):
+def _fused_reduce_fake(inputs, program, sizes, nout, dtype, reg, kind, reduced_sizes, length, kernel=0):
     return [inputs[0].new_empty(sizes, dtype=dtype) for _ in range(nout)] + [inputs[0].new_empty(reduced_sizes,
                                                                                                  dtype=dtype)]
