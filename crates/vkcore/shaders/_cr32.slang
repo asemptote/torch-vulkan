@@ -694,8 +694,10 @@ float erf_cr32(float x)
     }
     else
     {
-        int i = int(a * 8.0f + 0.5f);
-        float t = a - float(i) * 0.125f;  // (exact)
+        // the nearest i/8, so |t| <= 1/16 and t is exact: from a 16 (exact),
+        // not round(a 8), whose + 0.5 rounds a just under 1/16 up to i = 1
+        int i = (int(a * 16.0f) + 1) >> 1;
+        float t = a - float(i) * 0.125f;
         int b = 33 * i;  // k <= 5 at b + 3k, 6..10 at b + 18 + 2(k - 6), 11..15 at b + 28 + k - 11
         float p = cr32_f(CR32_ERF[b + 26]);
         [ForceUnroll]
