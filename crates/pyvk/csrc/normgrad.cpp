@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 
 namespace vk {
@@ -86,6 +87,43 @@ int64_t cols_parts(int64_t K, int64_t O) {
   return std::clamp<int64_t>((512 + blocks - 1) / blocks, 1, std::max<int64_t>(1, K / 64));
 }
 
+// Threads per slice for NORMGRAD_MOMENTS and NORMGRAD_STATS (the kernels'
+// LANES), a power of two from 16 to 256: a workgroup takes 256 / lanes
+// slices, so that short slices (batch norm's last layers: 196 values a
+// channel) do not each cost a workgroup's two tree reductions (M230).
+// TORCH_VK_NORM_LANES=n forces n.
+int64_t slice_lanes(int64_t count) {
+  static const int64_t forced = [] {
+    const char* e = std::getenv("TORCH_VK_NORM_LANES");
+    int64_t n = e ? std::atoll(e) : 0;
+    return n >= 16 && n <= 256 && (n & (n - 1)) == 0 ? n : 0;
+  }();
+  if (forced != 0) return forced;
+  VK_PER_DEVICE(uint32_t, vendor, vkt_vendor_id());
+  int64_t lanes = 256;
+  if (vendor == 0x8086) {
+    // (Intel: about 128 values a thread, measured on the HD 530)
+    lanes = 16;
+    while (lanes < 256 && lanes * 128 < count) lanes *= 2;
+  } else if (vendor == 0x1002 && count <= 512) {
+    lanes = 64;  // (AMD: only the shortest slices gain, measured on an RDNA GPU)
+  }
+  return lanes;
+}
+
+// Batch norm's training statistics in one pass over x (the kernels'
+// ONEPASS: Welford's update and Chan et al.'s combination) rather than two
+// (M230). TORCH_VK_NORM_ONEPASS=0 or 1 forces it.
+bool moments_one_pass() {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_NORM_ONEPASS");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(bool, measured, vkt_vendor_id() == 0x8086 || vkt_vendor_id() == 0x1002);
+  return measured;
+}
+
 // NORMGRAD_STATS_PART over P parts of the batch into scratch, then
 // NORMGRAD_STATS_MERGE (with FINISH as given) with the rest of p as the
 // one-launch NORMGRAD_STATS would have it.
@@ -127,9 +165,10 @@ std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g
     stats_in_parts(x, p, parts, center.defined(), 0u);
     return {sg, sgx};
   }
-  int64_t groups = std::min<int64_t>(O, kMaxGroups);
+  int64_t lanes = slice_lanes(K * L), groups = std::min<int64_t>((O * lanes + 255) / 256, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u, 0u}, p,
+  dispatch(normgrad_kernel(x),
+           {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u, 0u, static_cast<uint32_t>(lanes)}, p,
            static_cast<uint32_t>(groups));
   return {sg, sgx};
 }
@@ -184,9 +223,10 @@ BnCoefficients bn_backward_coefficients(const at::Tensor& x, const at::Tensor& g
     stats_in_parts(x, p, parts, true, 1u);
     return r;
   }
-  int64_t groups = std::min<int64_t>(O, kMaxGroups);
+  int64_t lanes = slice_lanes(K * L), groups = std::min<int64_t>((O * lanes + 255) / 256, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, 1u, 1u, 1u}, p, static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, 1u, 1u, 1u, static_cast<uint32_t>(lanes)}, p,
+           static_cast<uint32_t>(groups));
   return r;
 }
 
@@ -444,16 +484,20 @@ std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
     p.parts = static_cast<uint32_t>(parts);
     int64_t groups = std::min<int64_t>((cols ? (O + 63) / 64 : O) * parts, kMaxGroups);
     p.ngroups = static_cast<uint32_t>(groups);
-    dispatch(normgrad_kernel(x3), {cols ? op::NORMGRAD_MOMENTS_COLS : op::NORMGRAD_MOMENTS_PART, 0u, 1u}, p,
-             static_cast<uint32_t>(groups));
+    dispatch(normgrad_kernel(x3),
+             {cols ? op::NORMGRAD_MOMENTS_COLS : op::NORMGRAD_MOMENTS_PART, 0u, 1u, 0u, 256u,
+              moments_one_pass() ? 1u : 0u},
+             p, static_cast<uint32_t>(groups));
     int64_t merge = std::min<int64_t>((O + 255) / 256, kMaxGroups);
     p.ngroups = static_cast<uint32_t>(merge);
     dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS_MERGE, 0u, 1u}, p, static_cast<uint32_t>(merge));
     return {mean, var};
   }
-  int64_t groups = std::min<int64_t>(O, kMaxGroups);
+  int64_t lanes = slice_lanes(K * L), groups = std::min<int64_t>((O * lanes + 255) / 256, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x3), {op::NORMGRAD_MOMENTS, 0u, 1u}, p, static_cast<uint32_t>(groups));
+  dispatch(normgrad_kernel(x3),
+           {op::NORMGRAD_MOMENTS, 0u, 1u, 0u, static_cast<uint32_t>(lanes), moments_one_pass() ? 1u : 0u}, p,
+           static_cast<uint32_t>(groups));
   return {mean, var};
 }
 
