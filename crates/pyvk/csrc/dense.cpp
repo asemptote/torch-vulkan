@@ -2975,12 +2975,18 @@ int64_t eig_shift_count(int64_t N) {
 // The multishift QR on one matrix (h, z: n x n; state: its 4 ints, hi
 // set): passes until H is triangular, each from SCAN's bottom block
 // [l, hi]. Small blocks (under 48 rows) take QR's single-shift sweeps (8 a
-// dispatch); larger ones a chain of m shifts, the eigenvalues of the
-// block's trailing m x m (by QR on a copy) or, after 6 passes without
-// deflation, ad hoc ones (as zlaqr0's). The chain moves down in windows of
-// 4 m + 4 rows (CHASE, one workgroup), each window's accumulated rotations
-// U then applied to H's rows right of it, its columns above it and Z's
-// columns by matrix products over the whole GPU (M224).
+// dispatch); larger ones a chain of m shifts. Before each chain, aggressive
+// early deflation (zlaqr3's, the trailing run only; M225): QR on a copy of
+// the trailing window of 3 m / 2 rows with its vectors V, then the spike
+// H[kw, kw - 1] V[0, :] decides how many of the window's last eigenvalues
+// are converged; those deflate at once (the rest of the window is reduced
+// back to Hessenberg form and V applied as a chain's U is), and if enough
+// did (over 14 %), the pass ends there. Otherwise the shifts are the
+// window's undeflated eigenvalues nearest its bottom or, after 6 passes
+// without deflation, ad hoc ones (as zlaqr0's). The chain moves down in
+// windows of 4 m + 4 rows (CHASE, one workgroup), each window's accumulated
+// rotations U then applied to H's rows right of it, its columns above it
+// and Z's columns by matrix products over the whole GPU (M224).
 void eig_multishift_qr(const std::string& kernel, const at::Tensor& h, const at::Tensor& z, const at::Tensor& state) {
   int64_t n = h.size(0);
   EigParams p{};
