@@ -478,6 +478,15 @@ def test_conv_pointwise_weight_grad_float64():
     check(got, want, rtol=1e-12, atol=1e-12)
 
 
+def _conv_coop(dtype):
+    # whether 16-bit convolutions of dtype run as convcm.slang and
+    # convcmw.slang: the dtype's cooperative matrices (16 float16, 32
+    # bfloat16) and the 38 KiB of shared memory their tiles need (2048; with
+    # less, their columns' products run on gemmcm.slang: M207)
+    caps = tv._native.capabilities()
+    return bool(caps & (16 if dtype == torch.float16 else 32)) and bool(caps & 2048)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True), (4, 3, True), (8, 2, False)])
 def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
@@ -538,8 +547,8 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     # with C a multiple of 8 read their windows in place (convcm.slang, M110):
     # no im2col columns, the output written as [N, Co, OH, OW]; float32 sums
     # rounded once, within half an ulp of the format at the sum's magnitude.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     g = torch.Generator().manual_seed(11)
     x = torch.randn(n, c, *hw, generator=g).to(dtype)
     w = (torch.randn(co, c, *k, generator=g) / (c * k[0] * k[1]) ** 0.5).to(dtype)
@@ -588,8 +597,8 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
 def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, layout):
     # Grouped 3 x 3 convolutions on cooperative matrices (M113): each group's
     # product in its own workgroups, reading its channels of x in place.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     g = torch.Generator().manual_seed(13)
     x = torch.randn(n, c, *hw, generator=g).to(dtype)
     w = (torch.randn(co, c // groups, 3, 3, generator=g) / (c // groups * 9) ** 0.5).to(dtype)
@@ -655,8 +664,8 @@ def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, di
     # with stride 1 and C a multiple of 8 read g and the input's windows in
     # place (convcmw.slang, M110), summed in float32 in pieces and rounded once:
     # within half an ulp of the format at the sum's magnitude.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     gen = torch.Generator().manual_seed(12)
     x = torch.randn(n, c, *hw, generator=gen).to(dtype)
     w = torch.randn(co, c, *k, generator=gen).to(dtype)
@@ -681,8 +690,8 @@ def test_conv_weight_grad_g_last():
     # TORCH_VK_CONVCMW=glast (off by default until measured on the L40S,
     # M113): the weight gradient reads a channels-last g in place; the
     # all_last cases above with the switch on, in a subprocess
-    if not tv._native.capabilities() & (16 | 32):
-        pytest.skip("no cooperative matrices")
+    if not (_conv_coop(torch.float16) or _conv_coop(torch.bfloat16)):
+        pytest.skip("no cooperative-matrix convolutions")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           "test_conv_implicit_weight_grad_16bit and all_last"],
                          env=dict(os.environ, TORCH_VK_CONVCMW="glast"), capture_output=True, text=True, timeout=600)
@@ -704,8 +713,8 @@ def test_conv_implicit_grouped_weight_grad_16bit(dtype, n, c, co, groups, hw, st
     # Grouped 3 x 3 weight gradients on cooperative matrices (M113), for
     # groups of more than 8 channels (fewer: conv_grouped_weight_grad, M92):
     # each group's g against its channels of x, in place.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     gen = torch.Generator().manual_seed(14)
     x = torch.randn(n, c, *hw, generator=gen).to(dtype)
     w = torch.randn(co, c // groups, 3, 3, generator=gen).to(dtype)
@@ -1139,6 +1148,49 @@ def test_16bit_reductions_to_float32(dtype):
         assert torch.equal(got.cpu(), r.cpu())
 
 
+ELEMENTWISE_SCRIPT = """
+import sys, torch, torch.nn.functional as F, torch_vulkan
+out = []
+for dtype in (torch.float32, torch.bfloat16):
+    for shape in [(2, 3, 1, 1), (3, 5, 7, 1), (5, 3, 17, 19), (4, 64, 14, 14), (2, 37, 9, 9), (1, 1, 513, 1)]:
+        g = torch.Generator().manual_seed(len(out))
+        x = torch.randn(shape, generator=g).to(dtype).to("vk")
+        gy = torch.randn(shape, generator=g).to(dtype).to("vk")
+        c = shape[1]
+        w, b = torch.randn(c, generator=g).to("vk"), torch.randn(c, generator=g).to("vk")
+        rm, rv = torch.randn(c, generator=g).to("vk"), torch.rand(c, generator=g).to("vk") + 0.5
+        y, m, i = torch.ops.aten.native_batch_norm(x, w, b, rm, rv, True, 0.1, 1e-5)
+        out += [y, torch.ops.aten.native_batch_norm(x, w, b, rm, rv, False, 0.1, 1e-5)[0]]
+        for train in (True, False):
+            out += [t for t in torch.ops.aten.native_batch_norm_backward(gy, x, w, rm, rv, m, i, train, 1e-5,
+                                                                         [True, True, True]) if t is not None]
+        if x.numel() // shape[0] >= 4:
+            xg = x.float().requires_grad_()
+            F.group_norm(xg, 1, w, b).backward(gy.float())
+            out.append(xg.grad)
+torch.save([t.cpu() for t in out], sys.argv[1])
+"""
+
+
+@pytest.mark.parametrize("per", [3, 8, 16])
+def test_norm_elementwise_per_thread(per, tmp_path):
+    # batch norm's and group norm's element-wise launches (NORMGRAD_AFFINE,
+    # _APPLY_BN, _APPLY_GN) with several elements a thread
+    # (TORCH_VK_NORM_PER, M231) give the bits that one a thread gives: the
+    # same arithmetic per element, in subprocesses
+    files = []
+    for n in (1, per):
+        path = str(tmp_path / f"per{n}.pt")
+        out = subprocess.run([sys.executable, "-c", ELEMENTWISE_SCRIPT, path],
+                             env=dict(os.environ, TORCH_VK_NORM_PER=str(n)), capture_output=True, text=True,
+                             timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        files.append(torch.load(path))
+    assert len(files[0]) == len(files[1])
+    for a, b in zip(*files):
+        assert torch.equal(a, b) or (a.isnan().any() and torch.equal(a.nan_to_num(), b.nan_to_num()))
+
+
 @pytest.mark.parametrize("shape", [(2, 3, 1, 1), (3, 5, 7, 1), (2, 4, 16, 16), (5, 3, 17, 19), (2, 2, 300, 3),
                                    (300, 2, 1, 1), (1, 1, 513, 1)], ids=str)
 def test_norm_kernels_walk_every_element(shape):
@@ -1169,6 +1221,77 @@ def test_norm_kernels_walk_every_element(shape):
         torch.testing.assert_close(out.detach().cpu(), ref.detach(), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(xv.grad.cpu(), xc.grad, atol=1e-4, rtol=1e-4)
 
+
+
+@pytest.mark.parametrize("shape", [(4, 37, 7, 7), (3, 9, 2, 2), (2, 5, 3, 3), (8, 20, 7, 7), (1, 300, 1, 1),
+                                   (4, 64, 14, 14), (2, 33, 1, 17), (3, 70, 1, 1), (8, 4, 120, 100)], ids=str)
+@pytest.mark.parametrize("offset", [5, 1000])
+def test_norm_statistics_against_float64(shape, offset):
+    # batch norm's training statistics (NORMGRAD_MOMENTS), outputs and
+    # backward (NORMGRAD_STATS with FINISH, and the separate sums for a
+    # missing weight), and group norm's, against float64 on the CPU: within
+    # a few times the CPU's own float32 error (plus a small floor). Short
+    # slices, fewer values than threads per slice, channel counts that leave
+    # a workgroup's last slices empty, few long slices (in parts of the
+    # batch), a mean far from 0 (1000, with a spread of 0.01); also run with
+    # every number of threads per slice and in one pass
+    # (test_norm_slices_per_workgroup, M230)
+    x = (make(shape, torch.float64, 11) * (2 if offset == 5 else 0.01) + offset).float().double()
+    gy = make(shape, torch.float64, 12).float().double()
+    c = shape[1]
+    w, b = make((c,), torch.float64, 13).float().double(), make((c,), torch.float64, 14).float().double()
+
+    def no_worse(got, want, cpu32, floor):
+        err = (got.detach().cpu().double() - want).abs().max().item()
+        ref = (cpu32.detach().double() - want).abs().max().item()
+        assert err <= 4 * ref + floor, (err, ref)
+
+    def run(f, device, dtype, *args):
+        xs = x.to(dtype).to(device).detach().clone().requires_grad_()
+        ps = [t.to(dtype).to(device).detach().clone().requires_grad_() if t is not None else None for t in args]
+        outs = f(xs, *ps)
+        outs[0].backward(gy.to(dtype).to(device))
+        return list(outs) + [xs.grad] + [t.grad for t in ps if t is not None]
+
+    for weight in (True, False):
+        wb = (w, b) if weight else (None, None)
+        f = lambda xs, ws, bs: torch.ops.aten.native_batch_norm(xs, ws, bs, None, None, True, 0.1, 1e-5)
+        want = run(f, "cpu", torch.float64, *wb)
+        cpu32 = run(f, "cpu", torch.float32, *wb)
+        with on_gpu():
+            got = run(f, "vk", torch.float32, *wb)
+        n = x.numel() // c
+        for g, r, q, floor in zip(got[1:], want[1:], cpu32[1:], [1e-6, 1e-6, 1e-4, 1e-5 * n ** 0.5, 1e-5 * n ** 0.5]):
+            no_worse(g, r, q, floor * max(1.0, r.abs().max().item()))
+        # (and the output, x scale + shift as the CPU computes it, to within
+        # the rounding of x scale, large where the spread is small)
+        scale = want[2] * (w.abs() if weight else 1)
+        big = (x.abs().amax((0, 2, 3)) * scale).max().item()
+        assert (got[0].detach().cpu().double() - want[0]).abs().max().item() <= 8 * torch.finfo(torch.float32).eps * big
+    if shape[1] % 2 == 0 and shape[1] * shape[2] * shape[3] >= 32:
+        f = lambda xs, ws, bs: (F.group_norm(xs, 2, ws, bs),)
+        want = run(f, "cpu", torch.float64, w, b)
+        cpu32 = run(f, "cpu", torch.float32, w, b)
+        with on_gpu():
+            got = run(f, "vk", torch.float32, w, b)
+        for g, r, q, floor in zip(got, want, cpu32, [1e-5, 1e-4, 1e-4, 1e-4]):
+            no_worse(g, r, q, floor * max(1.0, r.abs().max().item()))
+
+
+@pytest.mark.parametrize("lanes,onepass", [(16, 0), (32, 0), (64, 0), (128, 0), (256, 0), (16, 1), (64, 1),
+                                           (256, 1)])
+def test_norm_slices_per_workgroup(lanes, onepass):
+    # the test above and those around it with every number of threads per
+    # slice in NORMGRAD_MOMENTS and NORMGRAD_STATS (TORCH_VK_NORM_LANES; a
+    # workgroup takes 256 / lanes slices), and the moments in one pass and in
+    # two (TORCH_VK_NORM_ONEPASS; also in parts of the batch), M230, in a
+    # subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_norm_statistics_against_float64 or test_norm_kernels_walk_every_element or "
+                          "test_batch_norm_statistics_in_parts"],
+                         env=dict(os.environ, TORCH_VK_NORM_LANES=str(lanes), TORCH_VK_NORM_ONEPASS=str(onepass)),
+                         capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
 @pytest.mark.parametrize("shape", [(32, 16, 48, 48), (7, 3, 100, 100), (10, 100, 70, 100), (2, 2, 300, 300)], ids=str)

@@ -3,7 +3,8 @@
 // Batch norm and group norm backward over a contiguous tensor seen as
 // [K, O, L] (batch norm: [N, C, HxW], slice o a channel; group norm:
 // [1, N C, HxW], slice o an (n, c)). OP:
-//   NORMGRAD_STATS:    one workgroup per slice o: sum_g[o] = sum of g,
+//   NORMGRAD_STATS:    LANES threads per slice o (G / LANES slices a
+//                      workgroup; M230): sum_g[o] = sum of g,
 //                      sum_gx[o] = sum of g (x - center[o]) (center 0
 //                      without HAS_CENTER). FINISH (batch norm's training
 //                      backward, center the batch mean): the workgroup goes
@@ -18,9 +19,11 @@
 //   NORMGRAD_APPLY_BN: gx = ((g - (x - center[o]) b[o]) - c[o]) a[o]
 //                      (PyTorch's batch norm backward; TRAIN = 0: g a[o])
 //   NORMGRAD_APPLY_GN: gx = a[o] g + b[o] x + c[o] (group norm's)
-//   NORMGRAD_MOMENTS:  (batch norm forward) one workgroup per slice: its
-//                      mean into sum_g[o] and biased variance into
-//                      sum_gx[o], in two passes
+//   NORMGRAD_MOMENTS:  (batch norm forward) LANES threads per slice, as
+//                      NORMGRAD_STATS: its mean into sum_g[o] and biased
+//                      variance into sum_gx[o], of the values less the
+//                      slice's first, in two passes, or (ONEPASS) in one
+//                      by Welford's update and Chan et al.'s combination
 //   NORMGRAD_AFFINE:   out = x a[o] + c[o] (batch norm's output)
 //   NORMGRAD_MOMENTS_PART, NORMGRAD_MOMENTS_MERGE, NORMGRAD_STATS_PART,
 //   NORMGRAD_STATS_MERGE: NORMGRAD_MOMENTS and NORMGRAD_STATS in P (parts)
@@ -79,6 +82,13 @@ struct Params
 [vk::constant_id(1)] const int HAS_CENTER = 0;
 [vk::constant_id(2)] const int TRAIN = 1;
 [vk::constant_id(3)] const int FINISH = 0;
+// NORMGRAD_MOMENTS and NORMGRAD_STATS: threads per slice, a power of two up
+// to G; a workgroup takes G / LANES slices (short slices: M230)
+[vk::constant_id(4)] const int LANES = 256;
+// NORMGRAD_MOMENTS and NORMGRAD_MOMENTS_PART: one pass over x (Welford's
+// update per thread, the threads' results combined by Chan et al.'s
+// formula) rather than two (M230)
+[vk::constant_id(5)] const int ONEPASS = 0;
 
 T scalar(uint2 w)
 {
@@ -92,19 +102,20 @@ T scalar(uint2 w)
 static const uint G = 256;
 groupshared T shared_[G];
 
-// Thread tid's walk over slice o's K L elements, i = tid, tid + G, ...,
-// i = k L + j at offset (k O + o) L + j, without a division per element:
-// the offset grows by a fixed step, and by O L - L more when j wraps.
+// Thread tid's walk over slice o's K L elements, i = tid, tid + n, ...
+// (n = G, or LANES with lane tid), i = k L + j at offset (k O + o) L + j,
+// without a division per element: the offset grows by a fixed step, and by
+// O L - L more when j wraps.
 struct SliceWalk
 {
     uint j, off, dj, step, wrap, L;
-    __init(uint tid, uint o, uint O, uint L)
+    __init(uint tid, uint o, uint O, uint L, uint n = G)
     {
         uint k = tid / L;
         j = tid - k * L;
         off = (k * O + o) * L + j;
-        uint dk = G / L;
-        dj = G - dk * L;
+        uint dk = n / L;
+        dj = n - dk * L;
         step = dk * O * L + dj;
         wrap = O * L - L;
         this.L = L;
@@ -130,6 +141,59 @@ T reduce_sum(T v, uint tid)
         GroupMemoryBarrierWithGroupSync();
     }
     T r = shared_[0];
+    GroupMemoryBarrierWithGroupSync();
+    return r;
+}
+
+// reduce_sum within each run of LANES threads (lane = tid % LANES): the
+// run's total, to all of its threads. LANES = G: reduce_sum's tree.
+T reduce_lanes(T v, uint tid)
+{
+    shared_[tid] = v;
+    GroupMemoryBarrierWithGroupSync();
+    uint lane = tid % uint(LANES);
+    for (uint s = uint(LANES) / 2; s > 0; s >>= 1)
+    {
+        if (lane < s)
+            shared_[tid] += shared_[tid + s];
+        GroupMemoryBarrierWithGroupSync();
+    }
+    T r = shared_[tid - lane];
+    GroupMemoryBarrierWithGroupSync();
+    return r;
+}
+
+groupshared T shared_m[G];
+groupshared T shared_q[G];
+
+// One thread's values, count n, mean m and sum of squared deviations q
+// (Welford), combined within each run of LANES threads by Chan et al.'s
+// formula in reduce_lanes's tree: the run's mean, and its q into q.
+T reduce_welford(uint n, T m, inout T q, uint tid)
+{
+    shared_[tid] = T(n);
+    shared_m[tid] = m;
+    shared_q[tid] = q;
+    GroupMemoryBarrierWithGroupSync();
+    uint lane = tid % uint(LANES);
+    for (uint s = uint(LANES) / 2; s > 0; s >>= 1)
+    {
+        if (lane < s)
+        {
+            T na = shared_[tid], nb = shared_[tid + s];
+            if (nb > T(0))
+            {
+                T n2 = na + nb, d = shared_m[tid + s] - shared_m[tid];
+                T f = nb / n2;
+                shared_m[tid] += d * f;
+                shared_q[tid] += shared_q[tid + s] + d * d * na * f;
+                shared_[tid] = n2;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+    T r = shared_m[tid - lane];
+    q = shared_q[tid - lane];
     GroupMemoryBarrierWithGroupSync();
     return r;
 }
@@ -174,23 +238,51 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
     uint L = p.inner, O = p.slices;
     if (OP == NORMGRAD_MOMENTS)
     {
-        uint count = p.outer * L;
-        for (uint o = gid.x; o < O; o += p.ngroups)
+        // (G / LANES slices a workgroup, LANES threads each: slice ob + run)
+        uint count = p.outer * L, per = G / uint(LANES);
+        uint lane = tid % uint(LANES), run = tid / uint(LANES);
+        for (uint ob = gid.x * per; ob < O; ob += p.ngroups * per)
         {
+            uint o = ob + run;
+            uint n = o < O ? count : 0u;
+            // (the values less the slice's first, c: sums of small values
+            // where the mean is far from 0)
+            T c = n > 0 ? LOAD(p.x[o * L]) : T(0);
+            if (ONEPASS != 0)
+            {
+                uint k = 0;
+                T m = T(0), q = T(0);
+                SliceWalk w = SliceWalk(lane, o, O, L, uint(LANES));
+                for (uint i = lane; i < n; i += uint(LANES), w.next())
+                {
+                    T v = LOAD(p.x[w.off]) - c;
+                    k++;
+                    T d = v - m;
+                    m += d / T(k);
+                    q += d * (v - m);
+                }
+                m = reduce_welford(k, m, q, tid);
+                if (lane == 0 && o < O)
+                {
+                    p.sum_g[o] = c + m;
+                    p.sum_gx[o] = q / T(count);
+                }
+                continue;
+            }
             T s = T(0);
-            SliceWalk w = SliceWalk(tid, o, O, L);
-            for (uint i = tid; i < count; i += G, w.next())
-                s += LOAD(p.x[w.off]);
-            T mean = reduce_sum(s, tid) / T(count);
+            SliceWalk w = SliceWalk(lane, o, O, L, uint(LANES));
+            for (uint i = lane; i < n; i += uint(LANES), w.next())
+                s += LOAD(p.x[w.off]) - c;
+            T mean = c + reduce_lanes(s, tid) / T(count);
             T q = T(0);
-            w = SliceWalk(tid, o, O, L);
-            for (uint i = tid; i < count; i += G, w.next())
+            w = SliceWalk(lane, o, O, L, uint(LANES));
+            for (uint i = lane; i < n; i += uint(LANES), w.next())
             {
                 T d = LOAD(p.x[w.off]) - mean;
                 q += d * d;
             }
-            T var = reduce_sum(q, tid) / T(count);
-            if (tid == 0)
+            T var = reduce_lanes(q, tid) / T(count);
+            if (lane == 0 && o < O)
             {
                 p.sum_g[o] = mean;
                 p.sum_gx[o] = var;
@@ -210,11 +302,35 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             uint o = w / P, part = w - o * P;
             uint k0 = part * kc, k1 = min(p.outer, k0 + kc);
             uint count = k1 > k0 ? (k1 - k0) * L : 0u, base = k0 * O * L;
+            // (less the part's first value, as NORMGRAD_MOMENTS)
+            T c = count > 0 ? LOAD(p.x[base + o * L]) : T(0);
+            if (ONEPASS != 0)
+            {
+                // (with LANES = G here)
+                uint k = 0;
+                T m = T(0), q = T(0);
+                SliceWalk sw = SliceWalk(tid, o, O, L);
+                for (uint i = tid; i < count; i += G, sw.next())
+                {
+                    T v = LOAD(p.x[base + sw.off]) - c;
+                    k++;
+                    T d = v - m;
+                    m += d / T(k);
+                    q += d * (v - m);
+                }
+                m = reduce_welford(k, m, q, tid);
+                if (tid == 0)
+                {
+                    p.a[w] = c + m;
+                    p.b[w] = q;
+                }
+                continue;
+            }
             T s = T(0);
             SliceWalk sw = SliceWalk(tid, o, O, L);
             for (uint i = tid; i < count; i += G, sw.next())
-                s += LOAD(p.x[base + sw.off]);
-            T mean = reduce_sum(s, tid) / T(max(count, 1u));
+                s += LOAD(p.x[base + sw.off]) - c;
+            T mean = c + reduce_sum(s, tid) / T(max(count, 1u));
             T q = T(0);
             sw = SliceWalk(tid, o, O, L);
             for (uint i = tid; i < count; i += G, sw.next())
@@ -385,23 +501,27 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
     }
     if (OP == NORMGRAD_STATS)
     {
-        uint count = p.outer * L;
-        for (uint o = gid.x; o < O; o += p.ngroups)
+        // (G / LANES slices a workgroup, as NORMGRAD_MOMENTS)
+        uint count = p.outer * L, per = G / uint(LANES);
+        uint lane = tid % uint(LANES), run = tid / uint(LANES);
+        for (uint ob = gid.x * per; ob < O; ob += p.ngroups * per)
         {
-            T ctr = HAS_CENTER != 0 ? p.center[o] : T(0);
+            uint o = ob + run;
+            uint n = o < O ? count : 0u;
+            T ctr = HAS_CENTER != 0 && o < O ? p.center[o] : T(0);
             T sg = T(0), sgx = T(0);
-            SliceWalk w = SliceWalk(tid, o, O, L);
-            for (uint i = tid; i < count; i += G, w.next())
+            SliceWalk w = SliceWalk(lane, o, O, L, uint(LANES));
+            for (uint i = lane; i < n; i += uint(LANES), w.next())
             {
                 T gv = LOAD(p.g[w.off]);
                 sg += gv;
                 sgx += gv * (LOAD(p.x[w.off]) - ctr);
             }
-            sg = reduce_sum(sg, tid);
-            sgx = reduce_sum(sgx, tid);
-            if (tid == 0 && FINISH != 0)
+            sg = reduce_lanes(sg, tid);
+            sgx = reduce_lanes(sgx, tid);
+            if (lane == 0 && o < O && FINISH != 0)
                 finish(o, sg, sgx);
-            else if (tid == 0)
+            else if (lane == 0 && o < O)
             {
                 p.sum_g[o] = sg;
                 p.sum_gx[o] = sgx;
