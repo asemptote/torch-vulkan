@@ -951,9 +951,9 @@ uint32_t gemmsg_vec(const GemmParams& p, at::ScalarType t) {
 // gemmsg.slang's spec constants for the product p of type t: USE_CIN,
 // SPLIT (0; split_k_gemm sets it), VEC (gemmsg_vec) and PREFETCH: B's next
 // block loaded during this one's multiply-adds, except on Intel GPUs, where
-// the registers it holds made the kernel spill more and products 10-20%
-// slower on the HD 530 (M240). TORCH_VK_GEMMSG_PREFETCH=0 or 1 sets it (for
-// testing: the results are the same bits).
+// the registers it holds made the kernel spill more and float32 products
+// 10-20% slower than before on the HD 530 (M240). TORCH_VK_GEMMSG_PREFETCH=0
+// or 1 sets it (for testing: the results are the same bits).
 std::vector<uint32_t> gemmsg_spec(const GemmParams& p, at::ScalarType t) {
   VK_PER_DEVICE(uint32_t, prefetch,
                 static_cast<uint32_t>(env_int("TORCH_VK_GEMMSG_PREFETCH", vkt_vendor_id() != 0x8086 ? 1 : 0) != 0));

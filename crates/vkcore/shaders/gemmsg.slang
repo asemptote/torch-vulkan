@@ -38,17 +38,19 @@
 // B's block is staged through registers (M240): each thread's share of
 // block k0 + S is loaded before block k0's multiply-adds and stored to
 // shared memory after them, so the loads are in flight while the lanes
-// compute; a thread's values keep one row (or, KM, one column) of the
-// block and step by a fixed number of rows or columns, so their addresses
-// are one offset per thread plus constants. With VEC (csrc/linalg.cpp's
-// gemmsg_vec: B's address and strides multiples of 4 values, and n, or
-// with KM k, a multiple of 4) a thread reads fours along the direction
-// B is contiguous in, in one load (one float4, or two 32-bit words of
-// 16-bit values).
-// Only where the values come from changes: Bs holds the same values, zeros
-// past k and n, and the multiply-adds run in the same order, so results are
-// bit-identical to the one-value-per-load staging. (On the 680M at 2048^2
-// that staging took about 43% of the time: M240.)
+// compute (PREFETCH; on Intel's GPUs, where the registers this holds cost
+// more than it saves, each block is loaded just before it is stored:
+// csrc/linalg.cpp's gemmsg_spec). A thread's values keep one row (or, KM,
+// one column) of the block and step by a fixed number of rows or columns,
+// so their addresses are one offset per thread plus constants. With VEC
+// (csrc/linalg.cpp's gemmsg_vec: B's address and strides multiples of 4
+// values, and n, or with KM k, a multiple of 4) a thread reads fours along
+// the direction B is contiguous in, in one load (one float4, or two 32-bit
+// words of 16-bit values). Only where the values come from changes: Bs
+// holds the same values, zeros past k and n, and the multiply-adds run in
+// the same order, so results are bit-identical to the one-value-per-load
+// staging. (On the 680M at 2048^2 that staging took about 43% of the time:
+// M240.)
 //
 // f16 and bf16 read float16 / bfloat16 operands and write a result of the
 // same type (_store16.slang), computing as f32 does: float32 products and
