@@ -50,8 +50,14 @@ instruction words, a rewritten module or nothing). Given the pipeline's
   structured-control-flow rules still hold (an `if` becomes such a
   switch); a conditional break or continue becomes an `OpBranch`; a
   loop's own condition is left to the driver;
-- removes the blocks no longer reachable (a merge block a live header
-  still names stays, as `OpUnreachable`), the phi entries from them, and
+- puts a decision back (for the driver to fold) where taking it would
+  leave a live header's merge block unreachable: an `if` whose chosen
+  side leaves through an outer construct's merge, as slang compiles an
+  early return (`_store16.slang`'s float16 widening with F16_HW set).
+  That is valid SPIR-V, an `OpUnreachable` merge, and spirv-val accepts
+  it, but Mesa's compiler fails such a pipeline (VK_ERROR_UNKNOWN on the
+  HD 530, every float16 program);
+- removes the blocks no longer reachable, the phi entries from them, and
   the functions no longer called;
 - removes the names and decorations of what it removed, and the SpecId
   decorations of what it froze.
@@ -65,9 +71,9 @@ wide addresses, the float modes) and with F16_HW / F16_NARROW's values.
 `TORCH_VK_FUSED_PRUNE=0` turns it off, to compare with the unpruned
 module (slow to build).
 
-The pass takes 17 to 59 ms per program on the Windows PC (a release
-build; 16 ms for GELU's on the lab machine), mostly reading the
-377k-word module; the result is 15k to 199k words (GELU's: 50k).
+The pass takes 17 to 31 ms per program on the Windows PC (a release
+build, the test programs below), mostly reading the 377k- to 382k-word
+module; the result is 28k to 155k words.
 
 ## Where it runs
 
@@ -194,8 +200,11 @@ their default.
   twelve programs (every fused op at least once, in chains of up to 14;
   GPT-2's GELU with its constants; where, a compare, a scalar input,
   eight inputs and four outputs; one op; 32 ops), as compiled and after
-  M58's integer-pointer rewrite: the pass handles every one, keeps exactly
-  the program's op functions and no specialisation constant, and
+  M58's integer-pointer rewrite, and with F16_HW and F16_NARROW set (the
+  float16 conversions most devices with float16 arithmetic get): the
+  pass handles every one, keeps exactly the program's op functions and no
+  specialisation constant, leaves no block unreachable that was not
+  already, and
   `spirv-val` (Vulkan 1.1, SPIR-V 1.4 rules, scalar block layout)
   accepts every module, pruned or not. `spirv-val` comes from
   `SPIRV_VAL`, the Vulkan SDK or PATH; without one the modules are not
@@ -203,7 +212,8 @@ their default.
   unsigned.
 - Python (`test_fusion.py`): every fused op through kernels 1 (the
   interpreter) and 3 (pruned slots), ten of them also through 2 (M208's
-  loop), GELU and RMSNorm forward and backward in float32 and bfloat16,
+  loop), GELU and RMSNorm forward and backward in float32, float16 and
+  bfloat16,
   and the three reductions, through all three: the same bits on AMD and
   the HD 530, signed zeros, NaN and infinities included. CI's lavapipe
   runs them too.
