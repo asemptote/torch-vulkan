@@ -2882,12 +2882,19 @@ bool eig_by_columns(int64_t n) {
   return n >= from;
 }
 
+// The rows a VECTOR_ROWS dispatch takes for n x n matrices: at most about
+// 2^17 steps a thread (M223).
+int64_t eig_vector_rows(int64_t n) {
+  return std::clamp<int64_t>((int64_t(1) << 17) / std::max<int64_t>(n, 1), 32, 256);
+}
+
 // eig's work a matrix for piece_matrices (M206 units): its longest
 // dispatch, the one-kernel Hessenberg reduction (about 10/3 n^3 complex
-// multiply-adds) or, by columns, the eigenvectors' back substitution (a
-// thread a column, n^3 / 6), each complex step four real ones (M222).
+// multiply-adds) or, by columns, a VECTOR_ROWS dispatch (rows n^2 / 2) or a
+// QR one (8 sweeps of about 3 n^2), each complex step four real ones (M222,
+// M223).
 int64_t eig_work(int64_t n) {
-  return 4 * (eig_by_columns(n) ? n * n * n / 6 : 10 * n * n * n / 3);
+  return 4 * (eig_by_columns(n) ? std::max(eig_vector_rows(n) * n * n / 2, 24 * n * n) : 10 * n * n * n / 3);
 }
 
 at::ScalarType complex_of(at::ScalarType t) {
@@ -2969,7 +2976,19 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   at::Tensor smin = at::clamp_min(tabs * epsilon(c10::toRealValueType(ct)),
                                   std::numeric_limits<float>::min()).to(ct);
   p.aux2 = gpu_address(smin);
-  dispatch(kernel, {op::EIG_VECTORS}, p, static_cast<uint32_t>(B));
+  if (eig_by_columns(n)) {
+    // (blocks of rows from the bottom up, a thread a column over
+    // workgroups: at most about 2^17 steps a thread a dispatch, where
+    // VECTORS' thread walks its whole column, O(n^2); the same sums, M223)
+    int64_t rows = eig_vector_rows(n);
+    for (int64_t r1 = n; r1 > 0; r1 -= rows) {
+      p.k = static_cast<uint32_t>(std::max<int64_t>(r1 - rows, 0));
+      p.budget = static_cast<uint32_t>(r1);
+      dispatch(kernel, {op::EIG_VECTOR_ROWS}, p, static_cast<uint32_t>((n + 255) / 256), static_cast<uint32_t>(B));
+    }
+  } else {
+    dispatch(kernel, {op::EIG_VECTORS}, p, static_cast<uint32_t>(B));
+  }
   at::Tensor v = at::bmm(z, aux.narrow(1, 0, n * n).view({B, n, n})).contiguous();
   // (unit columns, each's largest component real, in a kernel: each
   // matrix's own sums, whatever the batch, M222)

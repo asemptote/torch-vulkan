@@ -29,6 +29,9 @@
 //   RIGHT       H <- H P and Z <- Z P on columns k+1.., a thread a row
 //   NORMALISE   each column of the n x n matrix at aux scaled to unit norm,
 //               its largest component real (geev's), a thread a column
+//   VECTOR_ROWS VECTORS for rows p.k .. p.budget - 1 of every column, a
+//               thread a column over workgroups, the blocks of rows taken
+//               from the bottom up: each sum in VECTORS' order (M223)
 
 #include "opcodes.slang"
 
@@ -269,6 +272,36 @@ void normalise(uint t, uint zi, uint bx)
         }
 }
 
+// VECTORS' back substitution for rows [p.k, p.budget) of column c (rows
+// below already done): the same sums, in the same order, so that no thread
+// walks a whole column's O(n^2) in one dispatch (M223).
+void vector_rows(uint t, uint zi, uint bx)
+{
+    uint n = p.n, r0 = p.k, r1 = p.budget;
+    T* tm = p.a + zi * n * n;
+    T* x = p.aux + zi * n * n;
+    S smin = p.aux2[zi].x;
+    uint k0 = bx * WG + t, k = min(k0, n - 1);  // (lanes past n load, but do not store)
+    T lam = tm[k * n + k];
+    for (uint j1 = r1; j1 > r0; j1--)
+    {
+        uint u = j1 - 1;
+        T val = u == k ? cone() : czero();
+        if (u < k)
+        {
+            T s = czero();
+            for (uint m = u + 1; m <= k; m++)
+                s += cmul(tm[u * n + m], x[m * n + k]);
+            T dd = tm[u * n + u] - lam;
+            if (abs1(dd) < smin)
+                dd = T(smin, S(0));
+            val = -cdiv(s, dd);
+        }
+        if (k0 < n)
+            x[u * n + k] = val;
+    }
+}
+
 // ---------------------------------------------------------------- shifted QR
 
 // G = [[c, s], [-conj(s), c]] with G (f, g)^T = (r, 0)^T.
@@ -455,6 +488,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case EIG_LEFT: left(lid.x, gid.y, gid.x); break;
     case EIG_RIGHT: right(lid.x, gid.y, gid.x); break;
     case EIG_NORMALISE: normalise(lid.x, gid.y, gid.x); break;
+    case EIG_VECTOR_ROWS: vector_rows(lid.x, gid.y, gid.x); break;
     default: vectors(lid.x, gid.x); break;  // EIG_VECTORS
     }
 }
