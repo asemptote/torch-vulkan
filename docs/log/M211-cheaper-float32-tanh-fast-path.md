@@ -58,7 +58,18 @@ lab's shared lock):
 dispatch (default 24, one chunk), to keep each dispatch short on a slow GPU
 or with a slow path forced.
 
-On the AMD Radeon: to do (its GPU was blocked while this was written).
+On the AMD Radeon (Windows; a17dbe9, built 31 Dec 08:29, the forced
+build 08:31):
+
+- every float32 input, at most 2^22 inputs a dispatch: 0 wrong (mpmath
+  decided 414 inputs where the float64 reference was too close to call);
+- every input again with the slow path forced, at most 2^20 a dispatch:
+  0 wrong;
+- `test_cr32.py`'s sinh, cosh and tanh tests pass, and its tanh tests pass
+  with the slow path forced.
+
+Speed on the AMD Radeon is not measured yet: other work on that machine
+was disturbing its timings when this was written.
 
 ## Speed
 
