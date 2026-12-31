@@ -805,11 +805,9 @@ at::Tensor dwconv_forward(const at::Tensor& x_in, const at::Tensor& w, const std
 // shaders/dw2d.slang's Params.
 struct Dw2dParams {
   uint64_t x, w, y, bias;
-  uint32_t xn, C, H, W, Ho, Wo;
+  uint32_t C, H, W, Ho, Wo;
   int32_t ph, pw;
-  uint32_t spr, per;
-  float rspr;
-  uint32_t pad_;
+  uint32_t tb, tc, tcols, pad0, pad1;
 };
 static_assert(sizeof(Dw2dParams) == 80, "must match shaders/dw2d.slang");
 
@@ -827,8 +825,8 @@ bool dw2d_wanted() {
   return intel;
 }
 
-// Outputs per strip (of a row) in shaders/dw2d.slang (its R).
-constexpr int64_t kDw2dStrip = 4;
+// shaders/dw2d.slang's outputs per lane (R) and shared values a tile (TILE).
+constexpr int64_t kDw2dStrip = 4, kDw2dTile = 2048;
 
 // A depthwise convolution x [N, C, H, W] by w [C, 1, K, K] (K = 3, 5 or 7),
 // stride 1 or 2 in both dims, dilation 1, 32-bit offsets, by
@@ -844,15 +842,18 @@ at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::
       dilation[1] != 1 || stride[0] != stride[1] || (stride[0] != 1 && stride[0] != 2) || out[0] < 1 || out[1] < 1) {
     return {};
   }
-  int64_t N = x_in.size(0), Ho = out[0], Wo = out[1];
-  int64_t spr = ceil_div(Wo, kDw2dStrip), per = Ho * spr, groups_x = ceil_div(per, int64_t{64});
-  if (per >= (int64_t(1) << 22) || groups_x > 65535 || C > 65535 || N > 65535 ||
-      N * C * Ho * Wo >= (int64_t(1) << 31)) {
+  int64_t N = x_in.size(0), Ho = out[0], Wo = out[1], S = stride[0];
+  // a tile of TB strips of R rows x TC columns (TB TC <= 64 lanes), its
+  // input in TILE shared values
+  int64_t TC = std::min<int64_t>(Wo, 64), TB = 64 / TC;
+  while (TB > 1 && ((TB * kDw2dStrip - 1) * S + K) * ((TC - 1) * S + K) > kDw2dTile) --TB;
+  int64_t tcols = ceil_div(Wo, TC), trows = ceil_div(ceil_div(Ho, kDw2dStrip), TB);
+  if (((TB * kDw2dStrip - 1) * S + K) * ((TC - 1) * S + K) > kDw2dTile || tcols * trows > 65535 || C > 65535 ||
+      N > 65535) {
     return {};
   }
   bool use_bias = bias.has_value() && bias->defined();
   at::Tensor x = x_in.contiguous(), wc = w.contiguous();
-  if (gpu_address(x) % 4 != 0) x = x.clone();  // (16-bit windows are read as 32-bit words)
   at::Tensor y = at::empty({N, C, Ho, Wo}, x.options());
   at::Tensor b = use_bias ? bias->contiguous() : at::Tensor();
   Dw2dParams p{};
@@ -860,7 +861,6 @@ at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::
   p.w = gpu_address(wc);
   p.y = gpu_address_out(y);
   p.bias = use_bias ? gpu_address(b) : 0;
-  p.xn = static_cast<uint32_t>(x.numel());
   p.C = static_cast<uint32_t>(C);
   p.H = static_cast<uint32_t>(x.size(2));
   p.W = static_cast<uint32_t>(x.size(3));
@@ -868,11 +868,11 @@ at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::
   p.Wo = static_cast<uint32_t>(Wo);
   p.ph = static_cast<int32_t>(pad[0].first);
   p.pw = static_cast<int32_t>(pad[1].first);
-  p.spr = static_cast<uint32_t>(spr);
-  p.per = static_cast<uint32_t>(per);
-  p.rspr = 1.0f / static_cast<float>(spr);
-  dispatch(std::string("dw2d_") + dwconv_label(t) + "_k" + std::to_string(K) + "s" + std::to_string(stride[0]),
-           {use_bias ? 1u : 0u}, p, static_cast<uint32_t>(groups_x), static_cast<uint32_t>(C),
+  p.tb = static_cast<uint32_t>(TB);
+  p.tc = static_cast<uint32_t>(TC);
+  p.tcols = static_cast<uint32_t>(tcols);
+  dispatch(std::string("dw2d_") + dwconv_label(t) + "_k" + std::to_string(K) + "s" + std::to_string(S),
+           {use_bias ? 1u : 0u}, p, static_cast<uint32_t>(tcols * trows), static_cast<uint32_t>(C),
            static_cast<uint32_t>(N));
   return y;
 }
