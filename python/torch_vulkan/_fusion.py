@@ -593,11 +593,17 @@ def _emit(gm, run, ops, renamed, reduce=None):
 # A's shape that reads them broadcast ("E": `x * r * w`), in one launch of
 # one program in three phases. Each phase's ops are the separate runs' own,
 # and the values the separate kernels stored are rounded where they stored
-# them, so the row kernel gives their bits. Opt-in until timed on both
-# GPUs: TORCH_VK_FUSED_ROW=1 (read when a graph is fused).
+# them, so the row kernel gives their bits. TORCH_VK_FUSED_ROW (read when
+# a graph is fused) turns them on or off; by default on Intel's GPUs.
 
 def _row_fusion():
-    return os.environ.get("TORCH_VK_FUSED_ROW", "") == "1"
+    """TORCH_VK_FUSED_ROW: 1 on, 0 off; by default on Intel's GPUs, where
+    they were timed (the HD 530: no slower for any normalisation measured,
+    forward or backward; docs/log/M251), off elsewhere until timed."""
+    env = os.environ.get("TORCH_VK_FUSED_ROW", "")
+    if env in ("0", "1"):
+        return env == "1"
+    return _native.vendor_id() == 0x8086
 
 
 def _row_triples(runs):
@@ -633,6 +639,8 @@ def _closure(ops, wanted, resolve):
 
 
 ROUND = 5  # (fused_row's epilogue: a value rounded to the dtype, shaders/_fused.slang)
+_CHEAP = {"BINARY_ADD", "BINARY_SUB", "BINARY_MUL", "BINARY_DIV", "BINARY_MAXIMUM", "BINARY_MINIMUM", "UNARY_NEG",
+          "UNARY_ABS", "UNARY_RELU", "UNARY_CLAMP", "UNARY_HARDTANH"}  # (ops an epilogue recomputes, not reads back)
 
 
 class _Rounded:
@@ -758,11 +766,18 @@ def _replace_row(gm, a, s, e, renamed):
     # the prologue: what the reduction and the outputs read; the epilogue
     # recomputes the prologue values it reads, rounded as their store was
     p_out = [op.node for op in a.ops if read_outside(op.node)]
-    p_ops = [plain(op) for op in _closure(a.ops, [reduced] + p_out, resolve)]
     # (an output of the prologue's the epilogue reads back from memory, where
-    # the same thread stored it: rounded, and no work again)
-    reload = [x for x in from_a if x in p_out]
-    recompute = [x for x in from_a if x not in p_out]
+    # the same thread stored it: rounded, and no work again; a value only
+    # the epilogue reads it recomputes if that takes cheap ops only, and
+    # otherwise reads back from a scratch output, as the separate kernels
+    # would: an exp an element costs more than its store and load)
+    recompute, scratch = [], []
+    for x in from_a:
+        if x not in p_out:
+            cheap = all(op.kind in (COMPARE, WHERE, CONST) or op.code in _CHEAP for op in _closure(a.ops, [x], resolve))
+            (recompute if cheap else scratch).append(x)
+    reload = [x for x in from_a if x not in recompute]
+    p_ops = [plain(op) for op in _closure(a.ops, [reduced] + p_out + scratch, resolve)]
     rounded = {x: _Rounded(x) for x in recompute}
     e_ops = [plain(op) for op in _closure(a.ops, recompute, resolve)]
     e_ops += [(rounded[x], ROUND, None, [x], ()) for x in recompute]
@@ -770,8 +785,8 @@ def _replace_row(gm, a, s, e, renamed):
     s_list = [plain(op) for op in s_ops]
     s_out = [x for x in [red_node] + [op.node for op in s_ops] if read_outside(x)]
     e_out = [op.node for op in e.ops if read_outside(op.node)]
-    outputs = e_out + p_out + s_out
-    where = [0] * len(e_out) + [1] * len(p_out) + [2] * len(s_out)
+    outputs = e_out + p_out + scratch + s_out
+    where = [0] * len(e_out) + [1] * len(p_out + scratch) + [2] * len(s_out)
     if not outputs or len(outputs) > MAX_OUTPUTS:
         return False
     inputs, used = [], {0: set(), 1: set(), 2: set()}
@@ -825,6 +840,8 @@ def _replace_row(gm, a, s, e, renamed):
                                     list(_val(red_node).shape)))
     after = call
     for k, o in enumerate(outputs):
+        if o in scratch:
+            continue  # (the row program's own)
         with graph.inserting_after(after):
             g = graph.call_function(operator.getitem, (call, k))
         g.meta["val"] = _val(o)

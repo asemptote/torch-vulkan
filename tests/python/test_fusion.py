@@ -21,6 +21,9 @@ def fusing(monkeypatch):
     """Fusion on every device, Intel's too (where backend "vk" would run the
     ops eagerly by default: docs/log/M198)."""
     monkeypatch.setenv("TORCH_VK_FUSION", "1")
+    # (the separate kernels, as these tests count them; the row programs'
+    # own tests turn them on: on Intel's GPUs they are the default)
+    monkeypatch.setenv("TORCH_VK_FUSED_ROW", "0")
 
 
 @pytest.fixture
@@ -435,8 +438,8 @@ def test_specialised_reduce_gives_the_interpreters_bits():
 
 
 # Row programs (shaders/fused_row.slang; docs/log/M251): a reduction over
-# rows and the element-wise ops on both sides of it in one launch, opt-in
-# (TORCH_VK_FUSED_ROW=1). The row program is a slots kernel (kernel 3), so
+# rows and the element-wise ops on both sides of it in one launch
+# (TORCH_VK_FUSED_ROW; by default on Intel's GPUs). The row program is a slots kernel (kernel 3), so
 # both sides run kernel 3: the same bits with and without it, forward and
 # backward, signed zeros and NaN included.
 
@@ -517,9 +520,30 @@ def test_row_program_nan_and_amax(row_programs, monkeypatch):
     assert row_programs[2] >= 1
 
 
-def test_row_programs_off_by_default(row_programs, monkeypatch):
-    monkeypatch.delenv("TORCH_VK_FUSED_ROW", raising=False)
+@pytest.mark.parametrize("vendor, env, on", [(0x8086, "", True), (0x1002, "", False), (0x10DE, "", False),
+                                             (0x8086, "0", False), (0x1002, "1", True)])
+def test_row_programs_by_default_on_intel(row_programs, monkeypatch, vendor, env, on):
+    monkeypatch.setenv("TORCH_VK_FUSED_ROW", env)
+    monkeypatch.setattr(_fusion._native, "vendor_id", lambda: vendor)
     x = torch.randn(64, 96, device="vk")
     w = torch.randn(96, device="vk")
     torch.testing.assert_close(torch.compile(rms_norm, backend="vk")(x, w), rms_norm(x, w))
-    assert row_programs == [0]
+    assert row_programs == [1 if on else 0]
+
+
+@pytest.mark.parametrize("which", ["softmax", "layer_norm"])
+def test_row_programs_without_grad(row_programs, monkeypatch, which):
+    # (no backward: nothing saves softmax's exp, which the epilogue reads
+    # back from a scratch output; layer norm's x - mean it recomputes)
+    torch.manual_seed(0)
+    x = torch.randn(64, 300, device="vk")
+    w, b = torch.randn(300, device="vk"), torch.randn(300, device="vk")
+    f, args = (softmax, (x, w)) if which == "softmax" else (layer_norm, (x, w, b))
+    out = []
+    for on in ("0", "1"):
+        monkeypatch.setenv("TORCH_VK_FUSED_ROW", on)
+        torch._dynamo.reset()
+        with torch.no_grad():
+            out.append(torch.compile(f, backend="vk")(*args))
+    assert torch.equal(out[0], out[1])
+    assert row_programs == [0, 1]

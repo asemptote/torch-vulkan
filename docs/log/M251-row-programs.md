@@ -7,8 +7,8 @@ element a row: RMSNorm's `+ eps` and `rsqrt`), and the run over the full
 shape that reads both broadcast (`x * r * w`). The middle launch does
 almost nothing, and the last one reads back what the first just read.
 `fused_row` runs all three as one program in three phases, one row a
-workgroup, opt-in with `TORCH_VK_FUSED_ROW=1` until it is timed on both
-GPUs.
+workgroup. It is on by default on Intel's GPUs, where it was timed, and
+off elsewhere until it is (`TORCH_VK_FUSED_ROW=1` or `0` either way).
 
 ## Same bits as the three kernels
 
@@ -45,9 +45,9 @@ stored and the next loaded:
   loaded inputs give the value the prologue had, and a few ops an
   element cost less than storing and loading a full-shape tensor.
 
-The first version recomputed in both cases, and softmax was 18 to 25%
-slower with row programs than without on the HD 530: a correctly
-rounded `exp` an element costs more than the load it saves.
+The first version recomputed in both cases, and softmax's forward took
+1.18 to 1.23 times as long with row programs as without on the HD 530:
+a correctly rounded `exp` an element costs more than the load it saves.
 
 The ops themselves are the separate kernels' ops (the same slots, the
 same functions), in the same order.
@@ -104,14 +104,57 @@ Otherwise A, S and E fuse as before. Values of A or S read outside the
 row program are its outputs too (RMSNorm's forward saves `rsqrt` for
 the backward).
 
+A value of the prologue's that nothing outside keeps and only the
+epilogue reads is recomputed only if it takes cheap ops (add, subtract,
+multiply, divide, negate, abs, minimum, maximum, clamps, comparisons);
+otherwise the prologue stores it to a scratch output of the row
+program's own and the epilogue reads it back, as above. Inference's
+softmax is the case: nothing saves `exp` without a backward.
+
 ## Tests
 
 `test_fusion.py`: RMSNorm, layer norm and softmax, written out, forward
 and backward, in float32, float16 and bfloat16, rows of 48 (shorter than
 a workgroup), 128 and 1000 elements: the same bits, signed zeros
 included, with and without row programs, and at least one row program
-when on; a NaN in a row; off by default.
+when on; a NaN in a row; softmax and layer norm without grad (the
+scratch output, the recomputed value); the default by vendor. The other
+fusion tests pin `TORCH_VK_FUSED_ROW=0`, as they count the separate
+kernels. All pass on the HD 530 and AMD. `specialise.rs`'s test covers
+the row kernels with M250's pass, M58's rewrites and spirv-val.
+
+The run split is covered by softmax's tests (its forward's last run
+ends in the mask), with and without row programs, and by the whole of
+`test_fusion.py`.
 
 ## Timings
 
-(To come: both GPUs.)
+The HD 530 (Mesa), `torch.compile(backend="vk")` of the three written
+out over (rows, row length), one process each with row programs off and
+on, alternating, three rounds; each figure the median of the rounds'
+medians of seven timings of 20 calls, in ms, off -> on. Forward without
+grad; forward and backward as one training step's share.
+
+| | | float32 fwd | float32 fwd+bwd | bfloat16 fwd | bfloat16 fwd+bwd |
+|---|---|--:|--:|--:|--:|
+| RMSNorm | 4096 x 768 | 3.07 -> 1.81 | 13.59 -> 11.21 | 3.20 -> 1.91 | 14.13 -> 11.23 |
+| | 2048 x 2048 | 3.86 -> 1.90 | 18.06 -> 13.10 | 4.00 -> 2.11 | 18.31 -> 14.17 |
+| | 512 x 4096 | 2.06 -> 1.07 | 9.10 -> 6.84 | 1.97 -> 1.16 | 9.20 -> 7.20 |
+| layer norm | 4096 x 768 | 6.50 -> 6.12 | 19.33 -> 19.17 | 6.71 -> 6.32 | 20.19 -> 19.94 |
+| | 2048 x 2048 | 7.16 -> 6.71 | 24.06 -> 23.72 | 7.36 -> 6.91 | 24.81 -> 24.61 |
+| | 512 x 4096 | 3.35 -> 3.21 | 12.02 -> 11.90 | 3.47 -> 3.28 | 12.25 -> 12.20 |
+| softmax | 4096 x 768 | 9.34 -> 7.92 | 29.10 -> 27.70 | 9.72 -> 8.29 | 30.38 -> 29.00 |
+| | 2048 x 2048 | 10.95 -> 9.09 | 35.69 -> 33.84 | 11.42 -> 9.54 | 37.15 -> 35.28 |
+| | 512 x 4096 | 5.36 -> 4.53 | 17.73 -> 16.80 | 5.57 -> 4.72 | 18.28 -> 17.35 |
+
+RMSNorm gains most: its middle kernel and the epilogue's reread of `x`
+were most of its time. Layer norm and softmax keep a reduction of the
+input itself (its mean, its maximum) as an aten op, as fusion leaves a
+reduction with no element-wise op before it (M152), so less of their
+time is in what the row program joins. A second round of layer norm
+timings gave the same figures to within 1%; none of the 18 cases is
+slower with row programs.
+
+Nothing has been timed on AMD or NVIDIA yet (AMD's timings wait for a
+quiet CPU), so the default is Intel's only; the bits are the same on
+AMD.
