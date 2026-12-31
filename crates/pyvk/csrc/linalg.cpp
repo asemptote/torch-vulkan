@@ -928,6 +928,38 @@ bool gemm4s(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor& c_
   return true;
 }
 
+// gemmsg.slang's VEC for the product p (gemm_params) of type t: 1 where
+// B's block can be read in fours along its contiguous axis, n (b_sn = 1)
+// or with the kernel's KM layout k (b_sk = 1, as W.t() in x @ W.t()): B's
+// address 4-value aligned (16 bytes for float32, 8 for 16-bit), its other
+// strides multiples of 4, and n, or k, a multiple of 4, so that every four
+// starts aligned and lies wholly inside or outside the product (M240).
+// float64 reads one value at a time. TORCH_VK_GEMMSG_VEC=0 turns fours off
+// (for testing: the results are the same bits).
+uint32_t gemmsg_vec(const GemmParams& p, at::ScalarType t) {
+  static const bool off = env_int("TORCH_VK_GEMMSG_VEC", 1) == 0;
+  uint64_t bytes = t == at::kFloat ? 16 : t == at::kHalf || t == at::kBFloat16 ? 8 : 0;
+  if (off || bytes == 0 || p.b % bytes != 0 || p.b_sb % 4 != 0) {
+    return 0;
+  }
+  if (p.b_sk == 1 && p.b_sn != 1) {  // (KM)
+    return p.b_sn % 4 == 0 && p.k % 4 == 0 ? 1 : 0;
+  }
+  return p.b_sn == 1 && p.b_sk % 4 == 0 && p.n % 4 == 0 ? 1 : 0;
+}
+
+// gemmsg.slang's spec constants for the product p of type t: USE_CIN,
+// SPLIT (0; split_k_gemm sets it), VEC (gemmsg_vec) and PREFETCH: B's next
+// block loaded during this one's multiply-adds, except on Intel GPUs, where
+// the registers it holds made the kernel spill more and float32 products
+// 10-20% slower than before on the HD 530 (M240). TORCH_VK_GEMMSG_PREFETCH=0
+// or 1 sets it (for testing: the results are the same bits).
+std::vector<uint32_t> gemmsg_spec(const GemmParams& p, at::ScalarType t) {
+  VK_PER_DEVICE(uint32_t, prefetch,
+                static_cast<uint32_t>(env_int("TORCH_VK_GEMMSG_PREFETCH", vkt_vendor_id() != 0x8086 ? 1 : 0) != 0));
+  return {p.cin != 0 ? 1u : 0u, 0u, gemmsg_vec(p, t), prefetch};
+}
+
 // gemm()'s float16 and bfloat16 products on shaders/gemmsg.slang's f16 and
 // bf16 instances, where the device runs gemmsg (subgroup_lanes) and has
 // 16-bit storage: the operands read as they are and the result written
@@ -969,7 +1001,7 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
   GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
   p.alpha = pack_param(alpha, at::kFloat);  // (the kernel scales in float32)
   p.beta = pack_param(beta, at::kFloat);
-  std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, 0u};
+  std::vector<uint32_t> spec = gemmsg_spec(p, t);
   // (split as the float32 product would be: float32 partial sums, added up
   // and rounded once by splitk's 16-bit instance, M171)
   if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, at::kFloat)) {
@@ -1025,7 +1057,7 @@ bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
       k, kc, kSgSplitAlign);
   at::Tensor prod = at::empty({batch, m, n}, c.options().dtype(at::kFloat));
   GemmParams p = gemm_params(a, b, prod, nullptr, 1.0, 0.0);
-  std::vector<uint32_t> spec = {0u, 0u};
+  std::vector<uint32_t> spec = gemmsg_spec(p, t);  // (no Cin)
   if (splits > 1) {
     if (!split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, prod, nullptr, 1.0, 0.0, at::kFloat)) {
       return false;
@@ -1082,7 +1114,7 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
     if (sx <= kMaxGroups && sy <= kMaxGroups) {
       GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
       std::string kernel = std::string("gemmsg_") + dtype_label(c.scalar_type());
-      std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, 0u};
+      std::vector<uint32_t> spec = gemmsg_spec(p, c.scalar_type());
       int64_t kc = 0;
       // (pieces of k to fill twice gemmsg's slots, in multiples of 32 of
       // k, gemmsg's block: M121)
