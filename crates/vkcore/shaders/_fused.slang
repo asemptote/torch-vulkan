@@ -17,7 +17,9 @@
 // a fifth of a pass over memory: docs/log/M151), so a long chain no longer
 // runs at memory speed, but well under the ops' separate kernels. On AMD
 // GPUs a pipeline is instead specialised to the whole program (PROG=spec,
-// below; docs/log/M208), with the same per-element arithmetic.
+// below; docs/log/M208), with the same per-element arithmetic; PROG=slots
+// does the same with the program unrolled into slots that vkcore prunes
+// before the driver sees them (docs/log/M250).
 //   0  NIN, NOPS, NOUT         inputs (1..8), ops (0..32), outputs (1..4)
 //   3  OUTREG0..3              each output's register
 //   7  MODE0..7                per input: 0 element i; 1 element 0 (a
@@ -94,6 +96,30 @@ bool has_binary(uint c)
 #define U_CASE(c) case c: if (has_unary(c)) return unary_op(c, x); break
 #define B_CASE(c) case c: if (has_binary(c)) return binary_op(c, a, b); break
 
+// The ops fusion takes (python/torch_vulkan/_fusion.py's table), as
+// X-macro lists: fused_unary's and fused_binary's cases, and PROG=slots'
+// per-op functions.
+#define FUSED_UNARY(X) X(UNARY_NEG) X(UNARY_ABS) X(UNARY_RELU) X(UNARY_SQRT) \
+    X(UNARY_RSQRT) X(UNARY_RECIPROCAL) X(UNARY_EXP) X(UNARY_EXP2) \
+    X(UNARY_EXPM1) X(UNARY_LOG) X(UNARY_LOG2) X(UNARY_LOG1P) X(UNARY_SIN) \
+    X(UNARY_COS) X(UNARY_TANH) X(UNARY_SIGMOID) X(UNARY_ERF) X(UNARY_ERFC) \
+    X(UNARY_FLOOR) X(UNARY_CEIL) X(UNARY_TRUNC) X(UNARY_SILU) X(UNARY_MISH) \
+    X(UNARY_HARDSWISH) X(UNARY_HARDSIGMOID) X(UNARY_GELU) X(UNARY_GELU_TANH) \
+    X(UNARY_CLAMP) X(UNARY_HARDTANH) X(UNARY_LEAKY_RELU)
+#define FUSED_BINARY(X) X(BINARY_ADD) X(BINARY_SUB) X(BINARY_MUL) \
+    X(BINARY_DIV) X(BINARY_MAXIMUM) X(BINARY_MINIMUM) X(BINARY_POW) \
+    X(BINARY_ATAN2) X(BINARY_GELU_BACKWARD) X(BINARY_GELU_TANH_BACKWARD) \
+    X(BINARY_SILU_BACKWARD) X(BINARY_SIGMOID_BACKWARD) \
+    X(BINARY_TANH_BACKWARD) X(BINARY_MISH_BACKWARD) \
+    X(BINARY_HARDSWISH_BACKWARD) X(BINARY_HARDSIGMOID_BACKWARD) \
+    X(BINARY_THRESHOLD_BACKWARD) X(BINARY_LEAKY_RELU_BACKWARD) \
+    X(BINARY_HARDTANH_BACKWARD)
+#define FUSED_COMPARE(X) X(COMPARE_EQ) X(COMPARE_NE) X(COMPARE_LT) X(COMPARE_LE) \
+    X(COMPARE_GT) X(COMPARE_GE) X(COMPARE_LOGICAL_AND) X(COMPARE_LOGICAL_OR) \
+    X(COMPARE_LOGICAL_NOT) X(COMPARE_ISNAN)
+#define U_CASE_(c) U_CASE(c);
+#define B_CASE_(c) B_CASE(c);
+
 struct Params
 {
     ST* out0;
@@ -119,7 +145,7 @@ struct Params
 [[vk::push_constant]] ConstantBuffer<Params> p;
 
 static const uint MAX_OPS = 32;
-#if defined(PROG_spec)
+#if defined(PROG_spec) || defined(PROG_slots)
 [vk::constant_id(9)] const uint S_RED = 0u;  // (fused_reduce.slang's register)
 #endif
 static const uint REGS = 16;
@@ -165,36 +191,7 @@ float fused_unary(uint code, float x)
 {
     switch (code)
     {
-    U_CASE(UNARY_NEG);
-    U_CASE(UNARY_ABS);
-    U_CASE(UNARY_RELU);
-    U_CASE(UNARY_SQRT);
-    U_CASE(UNARY_RSQRT);
-    U_CASE(UNARY_RECIPROCAL);
-    U_CASE(UNARY_EXP);
-    U_CASE(UNARY_EXP2);
-    U_CASE(UNARY_EXPM1);
-    U_CASE(UNARY_LOG);
-    U_CASE(UNARY_LOG2);
-    U_CASE(UNARY_LOG1P);
-    U_CASE(UNARY_SIN);
-    U_CASE(UNARY_COS);
-    U_CASE(UNARY_TANH);
-    U_CASE(UNARY_SIGMOID);
-    U_CASE(UNARY_ERF);
-    U_CASE(UNARY_ERFC);
-    U_CASE(UNARY_FLOOR);
-    U_CASE(UNARY_CEIL);
-    U_CASE(UNARY_TRUNC);
-    U_CASE(UNARY_SILU);
-    U_CASE(UNARY_MISH);
-    U_CASE(UNARY_HARDSWISH);
-    U_CASE(UNARY_HARDSIGMOID);
-    U_CASE(UNARY_GELU);
-    U_CASE(UNARY_GELU_TANH);
-    U_CASE(UNARY_CLAMP);
-    U_CASE(UNARY_HARDTANH);
-    U_CASE(UNARY_LEAKY_RELU);
+    FUSED_UNARY(U_CASE_)
     default: break;
     }
     return x;
@@ -207,25 +204,7 @@ float fused_binary(uint code, float a, float b)
 {
     switch (code)
     {
-    B_CASE(BINARY_ADD);
-    B_CASE(BINARY_SUB);
-    B_CASE(BINARY_MUL);
-    B_CASE(BINARY_DIV);
-    B_CASE(BINARY_MAXIMUM);
-    B_CASE(BINARY_MINIMUM);
-    B_CASE(BINARY_POW);
-    B_CASE(BINARY_ATAN2);
-    B_CASE(BINARY_GELU_BACKWARD);
-    B_CASE(BINARY_GELU_TANH_BACKWARD);
-    B_CASE(BINARY_SILU_BACKWARD);
-    B_CASE(BINARY_SIGMOID_BACKWARD);
-    B_CASE(BINARY_TANH_BACKWARD);
-    B_CASE(BINARY_MISH_BACKWARD);
-    B_CASE(BINARY_HARDSWISH_BACKWARD);
-    B_CASE(BINARY_HARDSIGMOID_BACKWARD);
-    B_CASE(BINARY_THRESHOLD_BACKWARD);
-    B_CASE(BINARY_LEAKY_RELU_BACKWARD);
-    B_CASE(BINARY_HARDTANH_BACKWARD);
+    FUSED_BINARY(B_CASE_)
     default: break;
     }
     return a;
@@ -253,7 +232,7 @@ float compare(uint code, float a, float b)
 }
 
 
-#if defined(PROG_spec)
+#if defined(PROG_spec) || defined(PROG_slots)
 // The program's structure as specialisation constants (docs/log/M208): the
 // pipeline is specialised to one program, its op loop unrolled, so the
 // driver folds each op's dispatch and register numbers into straight-line
@@ -272,7 +251,9 @@ S_OP(0) S_OP(1) S_OP(2) S_OP(3) S_OP(4) S_OP(5) S_OP(6) S_OP(7)
 S_OP(8) S_OP(9) S_OP(10) S_OP(11) S_OP(12) S_OP(13) S_OP(14) S_OP(15)
 S_OP(16) S_OP(17) S_OP(18) S_OP(19) S_OP(20) S_OP(21) S_OP(22) S_OP(23)
 S_OP(24) S_OP(25) S_OP(26) S_OP(27) S_OP(28) S_OP(29) S_OP(30) S_OP(31)
+#endif
 
+#if defined(PROG_spec)
 uint spec_op(uint o)
 {
     switch (o)
@@ -361,6 +342,112 @@ void fused_element(uint i, inout float r[REGS])
         if (k < nout)
             store_output(k, i, r[(S_OUTS >> (4 * k)) & 15u]);
     }
+}
+#elif defined(PROG_slots)
+// The program's ops unrolled into MAX_OPS slots, each slot's decisions
+// (live or not, kind, op, registers) specialisation-constant expressions
+// (OpSpecConstantOp), each op its own small function (docs/log/M250).
+// Handed to the driver as it is, every slot would cost pipeline creation
+// time (about 0.7 s on AMD); vkcore's specialise.rs instead freezes the
+// constants and removes the dead slots, cases and functions first, so the
+// driver gets the program's ops as straight-line code.
+static const uint NIN = S_HEAD & 15u;
+static const uint NOPS = (S_HEAD >> 4) & 63u;
+static const uint NOUT = (S_HEAD >> 10) & 7u;
+static const uint NCONST = (S_HEAD >> 13) & 63u;
+#define SLOT_CONSTS(n) \
+    static const bool LIVE##n = n >= NCONST && n < NOPS; \
+    static const bool CONST##n = n < NCONST; \
+    static const uint KIND##n = S_OP##n & 7u; \
+    static const uint CODE##n = (S_OP##n >> 3) & 127u; \
+    static const uint DST##n = (S_OP##n >> 10) & 15u; \
+    static const uint A##n = (S_OP##n >> 14) & 15u; \
+    static const uint B##n = (S_OP##n >> 18) & 15u; \
+    static const uint C##n = (S_OP##n >> 22) & 15u;
+SLOT_CONSTS(0) SLOT_CONSTS(1) SLOT_CONSTS(2) SLOT_CONSTS(3) SLOT_CONSTS(4) SLOT_CONSTS(5)
+SLOT_CONSTS(6) SLOT_CONSTS(7) SLOT_CONSTS(8) SLOT_CONSTS(9) SLOT_CONSTS(10) SLOT_CONSTS(11)
+SLOT_CONSTS(12) SLOT_CONSTS(13) SLOT_CONSTS(14) SLOT_CONSTS(15) SLOT_CONSTS(16) SLOT_CONSTS(17)
+SLOT_CONSTS(18) SLOT_CONSTS(19) SLOT_CONSTS(20) SLOT_CONSTS(21) SLOT_CONSTS(22) SLOT_CONSTS(23)
+SLOT_CONSTS(24) SLOT_CONSTS(25) SLOT_CONSTS(26) SLOT_CONSTS(27) SLOT_CONSTS(28) SLOT_CONSTS(29)
+SLOT_CONSTS(30) SLOT_CONSTS(31)
+#define IN_CONSTS(k) \
+    static const bool IN##k = k < NIN; \
+    static const uint MODE##k = (S_MODES >> (2 * k)) & 3u;
+IN_CONSTS(0) IN_CONSTS(1) IN_CONSTS(2) IN_CONSTS(3) IN_CONSTS(4) IN_CONSTS(5) IN_CONSTS(6) IN_CONSTS(7)
+#define OUT_CONSTS(k) \
+    static const bool OUT##k = k < NOUT; \
+    static const uint OUTREG##k = (S_OUTS >> (4 * k)) & 15u;
+OUT_CONSTS(0) OUT_CONSTS(1) OUT_CONSTS(2) OUT_CONSTS(3)
+
+#define U_FN(c) [noinline] float u_##c(float x) { return unary_op(c, x); }
+#define B_FN(c) [noinline] float b_##c(float a, float b) { return binary_op(c, a, b); }
+#define C_FN(c) [noinline] float c_##c(float a, float b) { return compare(c, a, b); }
+FUSED_UNARY(U_FN)
+FUSED_BINARY(B_FN)
+FUSED_COMPARE(C_FN)
+#define U_SLOT(c) case c: v = u_##c(a); break;
+#define B_SLOT(c) case c: v = b_##c(a, b); break;
+#define C_SLOT(c) case c: v = c_##c(a, b); break;
+
+#define CONST_SLOT(n) \
+    if (CONST##n) \
+        r[DST##n] = asfloat(prog[38 + 9 * n]);
+#define SLOT(n) \
+    if (LIVE##n) \
+    { \
+        float a = r[A##n], b = r[B##n], c = r[C##n]; \
+        s_alpha = asfloat(prog[32 + 9 * n + 6]); \
+        s_beta = asfloat(prog[32 + 9 * n + 7]); \
+        s_gamma = asfloat(prog[32 + 9 * n + 8]); \
+        float v = 0.0; \
+        switch (KIND##n) \
+        { \
+        case 0: \
+            switch (CODE##n) { FUSED_UNARY(U_SLOT) default: v = a; break; } \
+            break; \
+        case 1: \
+            switch (CODE##n) { FUSED_BINARY(B_SLOT) default: v = a; break; } \
+            break; \
+        case 2: \
+            switch (CODE##n) { FUSED_COMPARE(C_SLOT) default: v = 0.0; break; } \
+            break; \
+        case 3: v = a != 0.0 ? b : c; break; \
+        default: v = s_alpha; break; \
+        } \
+        r[DST##n] = v; \
+    }
+#define IN_SLOT(k) \
+    if (IN##k) \
+        r[k] = load_input(k, MODE##k == 0 ? i : (MODE##k == 1 ? 0 : (i / prog[15 + k]) % prog[23 + k]));
+#define OUT_SLOT(k) \
+    if (OUT##k) \
+        store_output(k, i, r[OUTREG##k]);
+
+[ForceInline]
+void fused_setup(uint lid, inout float r[REGS])
+{
+    uint words = 32 + 9 * min(p.prog[1], MAX_OPS);
+    for (uint w = lid; w < words; w += 64)
+        prog[w] = p.prog[w];
+    GroupMemoryBarrierWithGroupSync();
+    [ForceUnroll]
+    for (uint k = 0; k < REGS; ++k)
+        r[k] = 0.0;
+    CONST_SLOT(0) CONST_SLOT(1) CONST_SLOT(2) CONST_SLOT(3) CONST_SLOT(4) CONST_SLOT(5) CONST_SLOT(6) CONST_SLOT(7)
+    CONST_SLOT(8) CONST_SLOT(9) CONST_SLOT(10) CONST_SLOT(11) CONST_SLOT(12) CONST_SLOT(13) CONST_SLOT(14) CONST_SLOT(15)
+    CONST_SLOT(16) CONST_SLOT(17) CONST_SLOT(18) CONST_SLOT(19) CONST_SLOT(20) CONST_SLOT(21) CONST_SLOT(22) CONST_SLOT(23)
+    CONST_SLOT(24) CONST_SLOT(25) CONST_SLOT(26) CONST_SLOT(27) CONST_SLOT(28) CONST_SLOT(29) CONST_SLOT(30) CONST_SLOT(31)
+}
+
+[ForceInline]
+void fused_element(uint i, inout float r[REGS])
+{
+    IN_SLOT(0) IN_SLOT(1) IN_SLOT(2) IN_SLOT(3) IN_SLOT(4) IN_SLOT(5) IN_SLOT(6) IN_SLOT(7)
+    SLOT(0) SLOT(1) SLOT(2) SLOT(3) SLOT(4) SLOT(5) SLOT(6) SLOT(7)
+    SLOT(8) SLOT(9) SLOT(10) SLOT(11) SLOT(12) SLOT(13) SLOT(14) SLOT(15)
+    SLOT(16) SLOT(17) SLOT(18) SLOT(19) SLOT(20) SLOT(21) SLOT(22) SLOT(23)
+    SLOT(24) SLOT(25) SLOT(26) SLOT(27) SLOT(28) SLOT(29) SLOT(30) SLOT(31)
+    OUT_SLOT(0) OUT_SLOT(1) OUT_SLOT(2) OUT_SLOT(3)
 }
 #else
 // Copies the program to shared memory (every thread of the workgroup calls

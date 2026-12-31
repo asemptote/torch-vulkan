@@ -202,7 +202,7 @@ def test_kernel_takes_every_op_the_pass_makes():
     import re
 
     source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
-    cases = set(re.findall(r"(?:case |_CASE\()((?:UNARY|BINARY|COMPARE)_\w+)[:)]", source))
+    cases = set(re.findall(r"(?:case |_CASE\(|X\()((?:UNARY|BINARY|COMPARE)_\w+)[:)]", source))
     made = set()
     x = torch.fx.Node.__new__(torch.fx.Node)  # (a stand-in operand)
     for op, spec in _fusion._OPS.items():
@@ -220,7 +220,7 @@ def _kernel_cases(prefix):
     import re
 
     source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
-    return sorted(set(re.findall(r"(?:case |_CASE\()(" + prefix + r"_\w+)[:)]", source)))
+    return sorted(set(re.findall(r"(?:case |_CASE\(|X\()(" + prefix + r"_\w+)[:)]", source)))
 
 
 @pytest.mark.parametrize("name", _kernel_cases("UNARY") + _kernel_cases("BINARY"))
@@ -349,10 +349,12 @@ def test_mean_backward_reads_the_rows(made):
     assert made == [1, 1]
 
 
-# The kernel specialised to each program (docs/log/M208), the default on AMD
-# GPUs only, is forced on here, on every device (CI's lavapipe too): the
-# same programs through both kernels give the same bits. (A subset of the
-# ops: each program is a pipeline of its own, compiled at its first launch.)
+# The kernels specialised to each program, by the driver (kernel 2: docs/log/
+# M208, the default on AMD GPUs only) and by vkcore's specialise.rs (kernel
+# 3, PROG=slots: M250), are forced on here, on every device (CI's lavapipe
+# too): the same programs through every kernel give the same bits. (Kernel
+# 2 on a subset of the ops: each program is a pipeline of its own, compiled
+# at its first launch, slowly on some drivers.)
 
 
 def _same_bits(a, b):
@@ -380,21 +382,27 @@ def test_specialised_kernel_gives_the_interpreters_bits(kernel, f, dtype):
     g = torch.randn_like(x)
     fn = (lambda x, w: new_gelu(x) * w) if f == "gelu" else rms_norm
     results = []
-    for k in (1, 2):
+    for k in (1, 2, 3):
         kernel(k)
         xc, wc = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
         y = torch.compile(fn, backend="vk")(xc, wc)
         y.backward(g)
         results.append((y.detach(), xc.grad, wc.grad))
-    for a, b in zip(*results):
-        assert _same_bits(a, b)
+    for other in results[1:]:
+        for a, b in zip(results[0], other):
+            assert _same_bits(a, b)
 
 
 _SPEC_OPS = ["UNARY_TANH", "UNARY_ERF", "UNARY_EXP", "UNARY_LOG", "UNARY_RSQRT", "UNARY_SIGMOID", "BINARY_POW",
              "BINARY_DIV", "BINARY_GELU_TANH_BACKWARD", "COMPARE_GT"]
 
 
-@pytest.mark.parametrize("name", _SPEC_OPS)
+# Every op fusion takes (_fused.slang's FUSED_UNARY, FUSED_BINARY and
+# FUSED_COMPARE)
+_FUSED_OPS = _kernel_cases("UNARY") + _kernel_cases("BINARY") + _kernel_cases("COMPARE")
+
+
+@pytest.mark.parametrize("name", _FUSED_OPS)
 def test_specialised_ops_give_the_interpreters_bits(name):
     codes = torch_vulkan._native.opcodes()
     torch.manual_seed(0)
@@ -405,8 +413,10 @@ def test_specialised_ops_give_the_interpreters_bits(name):
     head = [2, 3, 1, 4, 0, 0, 0] + [0] * 8 + [1] * 8 + [1] * 8 + [0]
     program = head + [kind, codes[name], 2, 0, 1, 0, 0x3F000000, 0x3F800000, 0]
     program += [1, codes["BINARY_MUL"], 3, 2, 0, 0, 0, 0, 0] + [1, codes["BINARY_ADD"], 4, 3, 1, 0, 0, 0, 0]
-    outs = [torch.ops.torch_vulkan.fused_elementwise([x, y], program, [1000], 1, torch.float32, k)[0] for k in (1, 2)]
-    assert _same_bits(*outs)
+    x[:5] = torch.tensor([0.0, -0.0, float("nan"), float("inf"), -1.0])
+    kernels = (1, 2, 3) if name in _SPEC_OPS else (1, 3)
+    outs = [torch.ops.torch_vulkan.fused_elementwise([x, y], program, [1000], 1, torch.float32, k)[0] for k in kernels]
+    assert all(_same_bits(outs[0], o) for o in outs[1:])
 
 
 def test_specialised_reduce_gives_the_interpreters_bits():
@@ -416,6 +426,7 @@ def test_specialised_reduce_gives_the_interpreters_bits():
     head = [2, 1, 1, 2, 0, 0, 0] + [0, 2] + [0] * 6 + [1, 1] + [0] * 6 + [1, 77] + [0] * 6 + [0]
     program = head + [1, codes["BINARY_MUL"], 2, 0, 1, 0, 0, 0, 0]
     for kind in (0, 1, 2):
-        a, b = (torch.ops.torch_vulkan.fused_reduce([x, v], program, [40, 77], 1, torch.float32, 2, kind, [40], 77, k)
-                for k in (1, 2))
-        assert _same_bits(a[0], b[0]) and _same_bits(a[1], b[1])
+        a, *others = (torch.ops.torch_vulkan.fused_reduce([x, v], program, [40, 77], 1, torch.float32, 2, kind, [40],
+                                                          77, k) for k in (1, 2, 3))
+        for b in others:
+            assert _same_bits(a[0], b[0]) and _same_bits(a[1], b[1])

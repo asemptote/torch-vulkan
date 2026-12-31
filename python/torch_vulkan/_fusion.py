@@ -52,10 +52,11 @@ MIN_ROWS = 32  # (fewer rows than this: the reduction stays its own kernel)
 
 aten = torch.ops.aten
 
-# The kernel the fused ops run (csrc/fusion.cpp; docs/log/M208): 0 the
-# device's own choice (specialised to each program on AMD GPUs, interpreting
-# it elsewhere; TORCH_VK_FUSED_SPEC), 1 the interpreter, 2 the specialised
-# kernel. Read when a graph is fused (tests set it).
+# The kernel the fused ops run (csrc/fusion.cpp; docs/log/M208, M250): 0
+# the device's own choice (specialised to each program on AMD GPUs,
+# interpreting it elsewhere; TORCH_VK_FUSED_SPEC), 1 the interpreter, 2 the
+# kernel the driver specialises, 3 the one vkcore specialises (slots).
+# Read when a graph is fused (tests set it).
 KERNEL = 0
 
 
