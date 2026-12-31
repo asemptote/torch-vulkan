@@ -44,8 +44,36 @@ unchanged.
 
 ## Checks
 
-CHECKS
+On the AMD Radeon (Windows):
+
+- every float32 input (`tools/dev/cr32_check.py erf`, all 256 chunks of
+  2^24): 0 wrong. The reference is the CPU's float64 `math.erf` rounded to
+  float32, with mpmath (200 bits) deciding the 4,000 or so inputs whose
+  float64 value lies within 2^-44 of a rounding boundary;
+- the slow paths alone (a build with both rounding-test bounds set to 1,
+  so every input but NaN and |x| > 3.92 takes them): `test_cr32.py -k erf`
+  passes, and every float32 input from 0x30000000 to 0x4fffffff (the small-a
+  path from 2^-31 up, all of the series intervals and the saturated range)
+  is correct;
+- `test_cr32.py` samples erf around the interval edges, 2^-13, the
+  saturation point and the subnormals, and `test_cpu_rounding.py` checks
+  `F.gelu` bitwise against the CPU's formula.
 
 ## Speed and first use
 
-SPEED
+AMD Radeon (Windows), float32, 2^24 elements, ms (`torch.erf`; `F.gelu`):
+
+| | before | after |
+|---|--:|--:|
+| erf, x uniform in (-4, 4) | 8.33 | 4.27 |
+| erf, x ~ N(0, 1) | 7.09 | 4.41 |
+| gelu | 4.73 | 4.44 |
+
+The old loops (up to 60 and 120 terms) cost more than a 16-term
+polynomial and one table row, so erf got faster as well.
+
+The float32 unary module grows from 2.03 to 2.25 MB of SPIR-V (the table
+and one inlined body, called once). First use with the disk cache off
+(`TORCH_VK_CACHE_DIR=`) and the driver's cache missed (one table entry's
+lowest bit changed, as in M146): erf 1.1 s, against 2.0 s for exp, 1.9 s
+for abs and 2.0 s for tanh in the same build.
