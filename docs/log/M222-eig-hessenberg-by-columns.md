@@ -107,7 +107,7 @@ times that at 1024).
 ## Left for later
 
 - VECTORS by blocks of rows, so that its dispatch is bounded at 1024 rows
-  and more (the next item; proposed separately).
+  and more: done in M223.
 - The QR iteration: one workgroup a matrix, about 28 s for one 1024 x 1024
   matrix in float32. A multishift QR with small bulges and aggressive early
   deflation (LAPACK's `hqr`'s successors) would spread it; logged on #52.
