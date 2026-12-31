@@ -815,16 +815,16 @@ static_assert(sizeof(Dw2dParams) == 80, "must match shaders/dw2d.slang");
 
 // Whether 2-D depthwise convolutions take shaders/dw2d.slang (strips of
 // outputs, MODE 0's sums bit for bit) rather than dwconv.slang's MODE 0:
-// on Intel GPUs, where it was measured (docs/log/M235); TORCH_VK_DW2D=0 or
-// 1 turns it off or on everywhere.
+// on Intel and AMD GPUs, where it was measured (docs/log/M235, M262);
+// TORCH_VK_DW2D=0 or 1 turns it off or on everywhere.
 bool dw2d_wanted() {
   static const int forced = [] {
     const char* env = std::getenv("TORCH_VK_DW2D");
     return env == nullptr || *env == '\0' ? -1 : std::strcmp(env, "0") == 0 ? 0 : 1;
   }();
   if (forced >= 0) return forced == 1;
-  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
-  return intel;
+  VK_PER_DEVICE(bool, measured, vkt_vendor_id() == 0x8086 || vkt_vendor_id() == 0x1002);
+  return measured;
 }
 
 // Outputs per strip (a column) in shaders/dw2d.slang (its R).
@@ -1502,7 +1502,8 @@ int64_t floor_div(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1)
 // the taps or more (3 x 3 at stride 2: 16 for 9) and there are at least 2^25
 // multiply-adds, as measured there (M234: 1.2 to 2.1 times faster from 38
 // million; 5 x 5 at stride 2, 36 for 25, and 9 million or fewer were
-// slower). Other GPUs keep
+// slower), and on AMD under the same rule (M262: 1.06 to 1.7 times faster
+// on ResNet's 3 x 3 stride-2 input gradients). Other GPUs keep
 // conv_transpose_phases until measured. TORCH_VK_CONVT_EXACT=0 or 1 forces it.
 bool exact_phases_wanted(int64_t padded, int64_t exact, int64_t macs) {
   static const int forced = [] {
@@ -1510,8 +1511,8 @@ bool exact_phases_wanted(int64_t padded, int64_t exact, int64_t macs) {
     return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
   }();
   if (forced >= 0) return forced == 1;
-  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
-  return intel && 2 * padded >= 3 * exact && macs >= (int64_t{1} << 25);
+  VK_PER_DEVICE(bool, measured, vkt_vendor_id() == 0x8086 || vkt_vendor_id() == 0x1002);
+  return measured && 2 * padded >= 3 * exact && macs >= (int64_t{1} << 25);
 }
 
 // Transposed convolution by phases, each phase with its own taps (M234).
