@@ -44,7 +44,7 @@ unchanged.
 
 ## Checks
 
-On the AMD Radeon (Windows):
+On the AMD Radeon (Windows), unless stated:
 
 - every float32 input (`tools/dev/cr32_check.py erf`, all 256 chunks of
   2^24): 0 wrong. The reference is the CPU's float64 `math.erf` rounded to
@@ -55,6 +55,8 @@ On the AMD Radeon (Windows):
   passes, and every float32 input from 0x30000000 to 0x4fffffff (the small-a
   path from 2^-31 up, all of the series intervals and the saturated range)
   is correct;
+- on the Intel HD 530 (Linux, Mesa), the same check of every float32
+  input: 0 wrong; `test_cr32.py -k erf` and the gelu tests pass;
 - `test_cr32.py` samples erf around the interval edges, 2^-13, the
   saturation point and the subnormals, and `test_cpu_rounding.py` checks
   `F.gelu` bitwise against the CPU's formula.
