@@ -142,5 +142,6 @@ instructions (4551 from 4824), but Mesa's cycle estimate rose (361k from
 
 ## Suites
 
-The full suite, `tests/python`, passed on the 680M and on the HD 530 (counts
-in the PR).
+`tests/python`: 3855 passed, 217 skipped on the 680M; 3889 passed, 183
+skipped on the HD 530 (without prefetch, its default). The new test ran
+(not skipped) on both.
