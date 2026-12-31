@@ -339,8 +339,9 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_NORM_LANES=n` | kernel | Batch norm's (and group norm's) statistics, forward and backward: `n` threads per channel (16, 32, 64, 128 or 256; a workgroup of 256 takes 256 / `n` channels). The default is 256, except on Intel GPUs (about one thread per 128 values of a channel, from 16) and AMD GPUs (64 for up to 512 values a channel), where fewer were measured faster for short channels (docs/log/M230). |
 | `TORCH_VK_NORM_ONEPASS=0` or `1` | kernel | Batch norm's and group norm's forward statistics in one pass over the input (Welford's update, then Chan et al.'s combination) or two (the mean, then the squared deviations). One pass is the default on AMD and Intel GPUs, where it was measured faster, two elsewhere (docs/log/M230). |
 | `TORCH_VK_DWCONV=0` | kernel | Depthwise convolutions (one input channel per group) without the depthwise kernel (`dwconv.slang`): as grouped products of im2col columns. |
-| `TORCH_VK_FUSION=1` or `0` | kernel | `torch.compile(backend="vk")`: `1` fuses on every device, `0` on none (the graph's ops run as with `backend="eager"`). By default it fuses except on Intel GPUs, where fused kernels are slower than the ops they replace (docs/log/M198). |
-| `TORCH_VK_FUSED_SPEC=1` or `0` | kernel | `torch.compile(backend="vk")`'s fused kernels: `1` runs each program with a pipeline specialised to it on every device, `0` interprets it everywhere. By default specialised on AMD GPUs only, where it was measured faster (GPT-2's GELU forward and backward about 1.6 times); other GPUs have not been timed, and Intel's driver leaves the specialised loop rolled (docs/log/M208). Each new program then takes a pipeline of its own, compiled at its first launch (1.5 to 2 s on an AMD iGPU, as a new op set takes the interpreter). |
+| `TORCH_VK_FUSION=1` or `0` | kernel | `torch.compile(backend="vk")`: `1` fuses on every device, `0` on none (the graph's ops run as with `backend="eager"`). By default it fuses on every device (until M250 not on Intel GPUs, where the interpreted fused kernels were slower than the ops they replace: docs/log/M198). |
+| `TORCH_VK_FUSED_SPEC=2`, `1` or `0` | kernel | `torch.compile(backend="vk")`'s fused kernels: `2` runs each program with a pipeline vkcore specialises to it before the driver sees it (32 op slots pruned to the program's: docs/log/M250); `1` with one the driver specialises (docs/log/M208: as fast on AMD, but 2.7 to 3.7 s to build a pipeline rather than 0.1 to 0.8 s, and Intel's driver leaves its op loop rolled); `0` interprets it. By default `2` on AMD and Intel GPUs, where it was measured (an AMD iGPU; Intel's HD 530 only: GPT-2's GELU forward and backward 3.4 times faster than eager there), `0` elsewhere (NVIDIA, Mali and lavapipe have not been timed). Each new program takes a pipeline of its own, compiled at its first launch. |
+| `TORCH_VK_FUSED_PRUNE=0` | kernel | With `TORCH_VK_FUSED_SPEC=2`: hands the driver the fused kernel's 32 slots unpruned, to compare (slow to build: about 0.7 s a slot on AMD; docs/log/M250). |
 | `TORCH_VK_SDPA=math` or `flash` | kernel | `scaled_dot_product_attention`: `math` prefers the math path (the full attention matrix, as before 0.3), `flash` the fused kernel (`attention.slang`) wherever it applies, when `torch.nn.attention.sdpa_kernel` leaves both enabled. By default the fused kernel wherever it applies: float32, float16 and bfloat16, head dims up to 256, no mask gradient (see [kernel-routes.md](kernel-routes.md#attention)). `sdpa_kernel([SDPBackend.MATH])` or `([SDPBackend.OVERRIDEABLE])` chooses per call. |
 | `TORCH_VK_GEMV=vector` or `scalar` | kernel | Matrix products with one to eight vectors (decoding steps: `x @ W.t()` for a few rows of `x`, `W @ v`, `addmv`, `_weight_int8pack_mm` with up to 8 rows): `vector` reads the weights in 16-byte loads and keeps float32 sums (`gemv4.slang`), `scalar` uses `gemv.slang` and the GEMM kernels for float weights and `qmm8.slang` for int8 ones. By default `vector`, except for float32 weights on NVIDIA and AMD GPUs. `_weight_int4pack_mm` always reads its 4-bit weights in 16-byte loads. |
 | `TORCH_VK_EIGH_QL=1` | kernel | `eigh`: tridiagonal QL instead of divide and conquer for every size from 4 (Jacobi below). |
@@ -417,9 +418,9 @@ dtype (float32, float16, bfloat16) becomes one kernel that reads its inputs
 once and writes its outputs once, such as GPT-2's tanh GELU written as seven
 ops, or a bias, activation and residual add. Tensors of the run's shape,
 scalars, and tensors broadcast along the other dimensions (a bias, a
-per-channel scale, a per-row value, and expands of them, as in `mean`'s backward) can be its inputs. The kernel interprets a small program (on AMD GPUs,
-a pipeline specialised to the program runs it: docs/log/M208), so a long
-chain costs more than its memory traffic alone, but far less than the ops'
+per-channel scale, a per-row value, and expands of them, as in `mean`'s backward) can be its inputs. The kernel runs a small program (interpreted, or on AMD
+and Intel GPUs in a pipeline specialised to it: below), so a long chain
+can cost more than its memory traffic alone, but far less than the ops'
 separate kernels: GPT-2's GELU forward and backward run about three times as
 fast as eagerly. Each op computes its own kernel's formula, in float32
 between the ops of a run (16-bit values are rounded once at the end, as with
@@ -427,7 +428,6 @@ Inductor's fusion on CUDA). Other ops run as they would eagerly; it does not
 replay graphs as `vk_graphs` does. A reduction over the innermost dims of a
 value of the run (RMSNorm's mean of squares, the row sums of a backward)
 runs in the same kernel. Design and limitations: docs/log/M151 and M152.
-On Intel GPUs, `backend="vk"` runs the graph's ops as `backend="eager"`
-does: there the fused kernels are slower than the ops they replace (GPT-2's
-GELU forward three to four times; docs/log/M198). `TORCH_VK_FUSION=1` fuses
-anyway.
+On AMD and Intel GPUs each program runs in a pipeline specialised to it
+(docs/log/M250); elsewhere one kernel interprets it. `TORCH_VK_FUSION=0`
+runs the graph's ops as `backend="eager"` does.
