@@ -3,6 +3,9 @@
 import contextlib
 import itertools
 import math
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
@@ -606,6 +609,54 @@ def test_16bit_nan_to_num_one_launch(dtype, kw):
     assert launches == 1
     assert torch.equal(got.cpu().view(torch.int16), want.view(torch.int16))
     assert torch.equal(inplace.cpu().view(torch.int16), want.view(torch.int16))
+
+
+VECTOR16_SCRIPT = r"""
+import sys, torch, torch_vulkan as tv
+dtype = getattr(torch, sys.argv[1])
+ops = {
+    "add": lambda a, b: a + b,
+    "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),
+    "mul scalar": lambda a, b: a * 1.5,
+    "div scalar": lambda a, b: a / 3.0,
+    "maximum": lambda a, b: torch.maximum(a, b),
+    "relu": lambda a, b: torch.relu(a),
+    "sigmoid": lambda a, b: torch.sigmoid(a),
+    "gelu": lambda a, b: torch.nn.functional.gelu(a),
+    "silu": lambda a, b: torch.nn.functional.silu(a),
+    "hardtanh": lambda a, b: torch.nn.functional.hardtanh(a, -0.5, 2.0),
+}
+g = torch.Generator().manual_seed(243)
+special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
+bits = lambda t: t.cpu().view(torch.int16)
+strided = lambda t: torch.empty(t.numel(), 2, dtype=t.dtype, device=t.device)[:, 0].copy_(t)
+for n in [4, 12, 1001, 4100]:
+    x, y = (torch.cat([special, torch.randn(n + 1, generator=g) * 3])[:n + 1].to(dtype) for _ in range(2))
+    xv, yv = x.to("vk"), y.to("vk")
+    for name, f in ops.items():
+        for case, (a, b) in {"contiguous": (xv[:n], yv[:n]), "unaligned": (xv[1:], yv[1:])}.items():
+            got, one = f(a, b), f(strided(a), b)
+            assert torch.equal(bits(got), bits(one)), (name, n, case)
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_vectors_and_strided_agree(dtype):
+    # Contiguous float16/bfloat16 unary and binary ops whose length is a
+    # multiple of 4 run four values per access (f16v, bf16v, M243;
+    # TORCH_VK_VEC16=1 turns them on on every GPU); lengths that are not,
+    # unaligned starts (x[1:]) and strided views run the one-value kernels.
+    # The two give the same bits, NaN included. (The CPU is no reference at
+    # lengths like these: its scalar tail can differ from its vectorised
+    # body, e.g. in the sign of gelu(-0) or a fused multiply-add.)
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, str(dtype)[6:]], capture_output=True, text=True,
+                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_TRACE="1"), timeout=600)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
+    label = "f16" if dtype == torch.float16 else "bf16"
+    assert f"unary_{label}v" in out.stderr and f"binary_{label}v" in out.stderr
 
 
 _MIXED_OPS = {

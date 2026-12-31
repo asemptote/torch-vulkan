@@ -8,7 +8,9 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
+#include <string>
 #include <string_view>
 
 namespace vk {
@@ -134,6 +136,41 @@ void launch_dims(const char* kernel, const std::vector<uint32_t>& spec, const St
   });
 }
 
+// 16-bit unary and binary kernels over one contiguous run (after merging
+// dims) of a multiple of 4 values, every operand present 8-byte aligned and
+// not broadcast: their f16v and bf16v versions, which take four values per
+// access (shaders/unary.slang, binary.slang; M243). The same conversions and
+// bits. On by default where measured faster: Intel and AMD; NVIDIA keeps the
+// one-value kernels until it is measured. TORCH_VK_VEC16=1 (0) turns them on
+// (off) everywhere.
+bool vector16_on() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_VEC16");
+    if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
+    uint32_t vendor = vkt_vendor_id();
+    return vendor == 0x8086 || vendor == 0x1002;
+  }());
+  return on;
+}
+
+template <size_t K>
+bool vector16(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
+              std::array<int64_t, K>& itemsize) {
+  std::string_view name(kernel);
+  if (K != 3 || !(name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
+      dims.ndim() != 1 || dims.size[0] % 4 != 0 || dims.size[0] / 4 >= (int64_t(1) << 31) || !vector16_on()) {
+    return false;
+  }
+  for (size_t k = 0; k < K; ++k) {
+    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % 8 != 0 || itemsize[k] != 2)) {
+      return false;
+    }
+  }
+  dims.size[0] /= 4;
+  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? 8 : itemsize[k];
+  return true;
+}
+
 template <size_t K>
 void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::array<const at::Tensor*, K>& ops,
             c10::ArrayRef<uint64_t> bits) {
@@ -147,7 +184,12 @@ void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::ar
     base[k] = !ops[k] ? 0 : k == 0 ? gpu_address_out(*ops[k]) : gpu_address(*ops[k]);
     itemsize[k] = ops[k] ? ops[k]->itemsize() : 0;
   }
-  launch_dims<K>(kernel, spec, plan_operands<K>(out, ops), base, itemsize, bits);
+  StridedDims<K> dims = plan_operands<K>(out, ops);
+  if (vector16<K>(kernel, dims, base, itemsize)) {
+    launch_dims<K>((std::string(kernel) + "v").c_str(), spec, dims, base, itemsize, bits);
+    return;
+  }
+  launch_dims<K>(kernel, spec, dims, base, itemsize, bits);
 }
 
 struct Copy8Layout {
