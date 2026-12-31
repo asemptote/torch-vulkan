@@ -1206,6 +1206,13 @@ _NORMS_16 = {
 }
 
 
+# Whether 16-bit kernels take four values per access (TORCH_VK_VEC16, on by
+# default on Intel; M243, M260, M261).
+def _vec16():
+    env = os.environ.get("TORCH_VK_VEC16", "")
+    return env != "0" if env else tv._native.vendor_id() == 0x8086
+
+
 @pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
 @pytest.mark.parametrize("name", list(_NORMS_16))
 def test_16bit_norms_read_16_bits(dtype, name):
@@ -1234,6 +1241,14 @@ def test_16bit_norms_read_16_bits(dtype, name):
     got, n16 = launches(lambda: f(xv, gyv, p))
     want, nwide = launches(lambda: f(xv.float(), gyv.float(), p).to(dtype))
     assert n16 < nwide, (n16, nwide)
+    if _vec16() and name.startswith(("batch_norm train", "batch_norm backward", "group_norm")):
+        # (four values a step in the 16-bit statistics' sums, M261: another
+        # order than the float32 kernels' before the one rounding, so
+        # within one unit in the last place)
+        g32, w32 = got.cpu().float(), want.cpu().float()
+        ulp = torch.finfo(dtype).eps * torch.maximum(w32.abs(), torch.tensor(torch.finfo(dtype).tiny))
+        assert ((g32 - w32).abs() <= ulp).all(), name
+        return
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
 
 
