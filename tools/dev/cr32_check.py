@@ -1,5 +1,5 @@
 """Checks torch.exp, log, exp2, log2, log10, expm1, log1p, sinh, cosh, tanh,
-erf and erfc on device "vk" (float32) against the correctly rounded result
+asinh, acosh, atanh, erf and erfc on device "vk" (float32) against the correctly rounded result
 for every float32 input (#54, shaders/_cr32.slang).
 
     python tools/dev/cr32_check.py exp [--chunks 0:256]
@@ -16,7 +16,8 @@ The reference is numpy's float64 function rounded to float32; where the
 float64 value lies within 2^-44 (relative) of a float32 rounding boundary, so
 that float64's own error could decide the rounding, mpmath decides it at 200
 bits. Prints the mismatches (input, vk, reference) and a count per chunk
-range.
+range. --ulps also reports the worst distance, in ulps, from the correctly
+rounded result (for measuring an approximation, not a pass/fail check).
 """
 
 import argparse
@@ -31,11 +32,13 @@ import numpy as np
 mpmath.mp.prec = 200
 NUMPY = {"exp": np.exp, "log": np.log, "exp2": np.exp2, "log2": np.log2, "log10": np.log10,
          "expm1": np.expm1, "log1p": np.log1p, "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
+         "asinh": np.arcsinh, "acosh": np.arccosh, "atanh": np.arctanh,
          "erf": lambda d: np.frompyfunc(math.erf, 1, 1)(d).astype(np.float64),  # (libm's, under an ulp)
          "erfc": lambda d: np.frompyfunc(math.erfc, 1, 1)(d).astype(np.float64)}
 MPMATH = {"exp": mpmath.exp, "log": mpmath.log, "exp2": lambda v: mpmath.power(2, v),
           "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10, "expm1": mpmath.expm1,
           "log1p": mpmath.log1p, "sinh": mpmath.sinh, "cosh": mpmath.cosh, "tanh": mpmath.tanh,
+          "asinh": mpmath.asinh, "acosh": mpmath.acosh, "atanh": mpmath.atanh,
           "erf": mpmath.erf, "erfc": mpmath.erfc}
 CHUNK = 1 << 24
 
@@ -82,26 +85,49 @@ def exact_bits(fn, x):
 def inputs(fn, c):
     u = np.arange(c * CHUNK, (c + 1) * CHUNK, dtype=np.uint64).astype(np.uint32)
     x = u.view(np.float32)
-    keep = np.isfinite(x) & (True if fn.startswith("exp") or fn in ("sinh", "cosh", "tanh", "erf", "erfc")
-                             else x > (-1 if fn == "log1p" else 0))
+    if fn == "acosh":
+        dom = x >= 1
+    elif fn == "atanh":
+        dom = np.abs(x) <= 1
+    elif fn.startswith("exp") or fn in ("sinh", "cosh", "tanh", "asinh", "erf", "erfc"):
+        dom = True
+    else:
+        dom = x > (-1 if fn == "log1p" else 0)
+    keep = np.isfinite(x) & dom
     return x[keep]
 
 
-def vk_bits(fn, x):
+def vk_bits(fn, x, split=CHUNK):
+    """vk's results for x, at most `split` inputs a dispatch (--split: keeps each
+    dispatch short on a slow GPU, or with a slow path forced)"""
     import torch  # (only here: --compare's workers never touch the GPU)
 
     import torch_vulkan  # noqa: F401
-    return getattr(torch, fn)(torch.from_numpy(x).to("vk")).cpu().numpy().view(np.uint32)
+    f = getattr(torch, fn)
+    return np.concatenate([f(torch.from_numpy(x[i:i + split]).to("vk")).cpu().numpy().view(np.uint32)
+                           for i in range(0, x.size, split)])
+
+
+def ordered(b):
+    """float32 bits as integers in the floats' order (adjacent floats differ by 1)"""
+    i = b.astype(np.int64)
+    return np.where(i >= 1 << 31, (1 << 31) - i, i)
 
 
 def compare(fn, x, got):
-    """(lines describing up to 5 mismatches, mismatches, inputs decided by mpmath)"""
+    """(lines describing up to 5 mismatches, mismatches, inputs decided by mpmath,
+    (worst ulps from the correctly rounded result, its input))"""
     want, r = reference(fn, x)
     diff = np.nonzero(got != want)[0]
+    worst = (0, None)
+    if diff.size:
+        u = np.abs(ordered(got[diff]) - ordered(want[diff]))
+        j = int(np.argmax(u))
+        worst = (int(u[j]), float(x[diff[j]]))
     lines = [f"  {fn}({x[i]!r} = 0x{x.view(np.uint32)[i]:08x}): vk 0x{got[i]:08x} "
              f"({got[i:i + 1].view(np.float32)[0]!r}), want 0x{want[i]:08x} ({want[i:i + 1].view(np.float32)[0]!r})"
              for i in diff[:5]]
-    return lines, int(diff.size), r
+    return lines, int(diff.size), r, worst
 
 
 def compare_file(job):
@@ -119,6 +145,8 @@ def main():
     ap.add_argument("--dump", metavar="DIR", help="only save vk's results, one .npy a chunk")
     ap.add_argument("--compare", metavar="DIR", help="check saved results (no GPU)")
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--ulps", action="store_true", help="also report the worst distance in ulps")
+    ap.add_argument("--split", type=int, default=24, metavar="N", help="at most 2^N inputs a dispatch (default 24)")
     a = ap.parse_args()
     c0, c1 = (int(v) for v in a.chunks.split(":"))
     if a.dump:
@@ -126,7 +154,7 @@ def main():
         for c in range(c0, c1):
             x = inputs(a.fn, c)
             if x.size:
-                np.save(os.path.join(a.dump, f"{a.fn}-{c:03d}.npy"), vk_bits(a.fn, x))
+                np.save(os.path.join(a.dump, f"{a.fn}-{c:03d}.npy"), vk_bits(a.fn, x, 1 << a.split))
         print(f"{a.fn} chunks {c0}:{c1}: saved")
         return
     if a.compare:
@@ -140,14 +168,17 @@ def main():
         for c in range(c0, c1):
             x = inputs(a.fn, c)
             if x.size:
-                results.append((c, compare(a.fn, x, vk_bits(a.fn, x))))
+                results.append((c, compare(a.fn, x, vk_bits(a.fn, x, 1 << a.split))))
         done = list(range(c0, c1))
     bad = sum(r[1][1] for r in results)
     risky = sum(r[1][2] for r in results)
-    for _, (lines, _, _) in results:
-        for line in lines:
+    for _, (lines, *_) in results:
+        for line in lines[: 0 if a.ulps else 5]:
             print(line)
     print(f"{a.fn} chunks {c0}:{c1}: {len(done)} checked, {bad} wrong, {risky} decided by mpmath")
+    if a.ulps and bad:
+        u, xi = max(r[1][3] for r in results)
+        print(f"{a.fn} chunks {c0}:{c1}: worst {u} ulps from the correctly rounded result, at x = {xi!r}")
     sys.exit(1 if bad else 0)
 
 
