@@ -10,9 +10,9 @@
 //               aux is scratch for the reflector (n per matrix)
 //   QR          up to `budget` shifted QR sweeps (single Wilkinson shift,
 //               Givens rotations chasing the bulge) on H, accumulated into Z,
-//               deflating from the bottom; state[2 z] is the last unconverged
+//               deflating from the bottom; state[4 z] is the last unconverged
 //               row (-1 when H is triangular: the complex Schur form), and
-//               state[2 z + 1] the sweeps since the last deflation
+//               state[4 z + 1] the sweeps since the last deflation
 //   VECTORS     eigenvectors of the triangular T (at a): column k of X (at
 //               aux, n x n) solves (T - t_kk) x = 0 with x_k = 1 by back
 //               substitution, one thread per k; small pivots are replaced by
@@ -32,6 +32,22 @@
 //   VECTOR_ROWS VECTORS for rows p.k .. p.budget - 1 of every column, a
 //               thread a column over workgroups, the blocks of rows taken
 //               from the bottom up: each sum in VECTORS' order (M223)
+//
+// The multishift QR for large matrices (M224), one matrix (zi 0) at a time,
+// its windows' updates of the rest of H and Z by matrix products on the host:
+//   SCAN        deflate: hi up past negligible subdiagonals (-1 when H is
+//               triangular), then l, the top of the bottom unreduced block
+//               [l, hi], at state[4 zi + 2]
+//   CHASE       a chain of p.m single-shift bulges (shifts at p.shifts),
+//               two rows apart, moved down rows p.t0 .. p.t0 + p.adv - 1 of
+//               the block [p.l, p.l + p.nact) (the leading bulge's row):
+//               the rotations applied within the window of rows and
+//               columns [p.l + p.w0, + p.wc), and accumulated into U (at
+//               aux, wc x wc), with which APPLY updates the rest
+//   APPLY       the window's U applied to the rest: H's rows w0 .. w0 + wc
+//               right of the window (U^H R), its columns above it (A U),
+//               and Z's columns (Z U); a workgroup a tile of TS columns or
+//               rows (p.k tiles of the first kind, p.budget of the second)
 
 #include "opcodes.slang"
 
@@ -53,6 +69,15 @@ struct Params
     uint budget;
     uint k;
     uint pad;
+    T* shifts;  // (CHASE)
+    uint l;
+    uint nact;
+    uint m;
+    uint t0;
+    uint adv;
+    uint w0;
+    uint wc;
+    uint pad2;
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -359,8 +384,8 @@ void qr(uint t, uint zi)
 #else
     const S eps = S(1.1102230246251565e-16);
 #endif
-    int hi = p.state[2 * zi];
-    int its = p.state[2 * zi + 1];
+    int hi = p.state[4 * zi];
+    int its = p.state[4 * zi + 1];
     for (uint sweep = 0; sweep < p.budget && hi >= 0; sweep++)
     {
         // Deflate: the lowest l with a negligible subdiagonal h[l, l-1].
@@ -443,8 +468,207 @@ void qr(uint t, uint zi)
     barrier();
     if (t == 0)
     {
-        p.state[2 * zi] = hi;
-        p.state[2 * zi + 1] = its;
+        p.state[4 * zi] = hi;
+        p.state[4 * zi + 1] = its;
+    }
+}
+
+// ---------------------------------------------------------------- multishift QR (M224)
+
+bool negligible(T* h, uint n, uint u)
+{
+#if defined(T_c64)
+    const S eps = S(5.9604644775390625e-8);
+#else
+    const S eps = S(1.1102230246251565e-16);
+#endif
+    T sub = h[u * n + u - 1];
+    S near = abs1(h[(u - 1) * n + u - 1]) + abs1(h[u * n + u]);
+    return abs1(sub) <= eps * near || abs1(sub) < S(1.17549435e-38);
+}
+
+// (the same test as qr's, from the bottom; one lane)
+void scan(uint t, uint zi)
+{
+    uint n = p.n;
+    T* h = p.a + zi * n * n;
+    if (t != 0)
+        return;
+    int hi = p.state[4 * zi];
+    int its = p.state[4 * zi + 1];
+    while (hi > 0 && negligible(h, n, uint(hi)))
+    {
+        h[uint(hi) * n + uint(hi) - 1] = czero();
+        hi--;
+        its = 0;
+    }
+    if (hi == 0)
+        hi = -1;
+    int l = 0;
+    for (int m = hi; m > 0; m--)
+    {
+        if (negligible(h, n, uint(m)))
+        {
+            h[uint(m) * n + uint(m) - 1] = czero();
+            l = m;
+            break;
+        }
+    }
+    p.state[4 * zi] = hi;
+    p.state[4 * zi + 1] = its;
+    p.state[4 * zi + 2] = l;
+}
+
+groupshared S gc[64];
+groupshared T gs[64];
+groupshared int gk[64];
+
+// Bulge j's step at time tt is row k = tt - 2 j of the block: a rotation of
+// rows k, k + 1 (zeroing column k - 1's bulge; at k = 0 bringing in shift
+// j), then of columns k, k + 1. Bulges two rows apart touch disjoint rows
+// and columns, and a rotation's left and right parts commute with the
+// others', so each time step's rotations run together: the same similarity
+// as the m sweeps one after another, in exact arithmetic (Braman, Byers and
+// Mathias's chains of small bulges, with 2 x 2 rotations).
+void chase(uint t, uint zi)
+{
+    uint n = p.n, l = p.l, N = p.nact, m = p.m, wc = p.wc, w0 = p.l + p.w0;
+    T* h = p.a + zi * n * n;
+    T* u = p.aux;
+    for (uint i = t; i < wc * wc; i += WG)
+        u[i] = i / wc == i % wc ? cone() : czero();
+    barrier();
+    for (uint tt = p.t0; tt < p.t0 + p.adv; tt++)
+    {
+        if (t < m)
+        {
+            int k = int(tt) - 2 * int(t);
+            bool live = k >= 0 && k <= int(N) - 2;
+            uint kk = uint(clamp(k, 0, int(N) - 2));
+            uint r = l + kk, col = kk == 0 ? l : r - 1;
+            T f = h[r * n + col] - (kk == 0 ? p.shifts[min(t, m - 1)] : czero());
+            T g = h[(r + 1) * n + col];
+            S c;
+            T s;
+            givens(f, g, c, s);
+            gk[t] = live ? k : -1;
+            gc[t] = c;
+            gs[t] = s;
+        }
+        barrier();
+        // rows k, k + 1 of the window's columns from k - 1
+        for (uint i = t; i < m * wc; i += WG)
+        {
+            uint j = i / wc;
+            int k = gk[j];
+            uint col = w0 + i % wc;
+            uint kk = uint(clamp(k, 0, int(N) - 2)), r = l + kk, col0 = kk == 0 ? l : r - 1;  // (in range also where unused)
+            if (k >= 0 && col >= col0)
+            {
+                S c = gc[j];
+                T s = gs[j];
+                T x = h[r * n + col], y = h[(r + 1) * n + col];
+                h[r * n + col] = c * x + cmul(s, y);
+                h[(r + 1) * n + col] = kk > 0 && col == col0 ? czero() : cmul(-cconj(s), x) + c * y;
+            }
+        }
+        barrier();
+        // columns k, k + 1 of the window's rows up to k + 2, and of U
+        for (uint i = t; i < m * 2 * wc; i += WG)
+        {
+            uint j = i / (2 * wc), q = i % (2 * wc);
+            int k = gk[j];
+            uint kk = uint(clamp(k, 0, int(N) - 2));
+            uint row1 = l + min(kk + 2, N - 1);
+            uint uc = uint(clamp(int(l + kk) - int(w0), 0, int(wc) - 2));  // (U's column k)
+            bool inh = q < wc;
+            uint row = inh ? w0 + q : 0;
+            if (k >= 0 && (!inh || row <= row1))
+            {
+                S c = gc[j];
+                T cs = cconj(gs[j]), s = gs[j];
+                T* rp = inh ? h + row * n + l + kk : u + (q - min(q, wc)) * wc + uc;
+                T x = rp[0], y = rp[1];
+                rp[0] = c * x + cmul(cs, y);
+                rp[1] = c * y - cmul(s, x);
+            }
+        }
+        barrier();
+    }
+}
+
+// (a lane ACC outputs, each entry of U loaded once for them: 8 in float32;
+// 2 in float64, where 8 took longer on the HD 530)
+#if defined(T_c64)
+#define TS 16
+#define ACC 8
+#else
+#define TS 8
+#define ACC 2
+#endif
+groupshared T tile[260 * TS];
+
+void apply(uint t, uint bx)
+{
+    uint n = p.n, wc = p.wc, w0 = p.l + p.w0;
+    T* h = p.a;
+    T* u = p.aux;
+    if (bx < p.k)
+    {
+        // H's rows w0 .. w0 + wc, columns j0 .. j0 + TS right of the window: U^H R
+        uint j0 = w0 + wc + bx * TS;
+        for (uint i = t; i < wc * TS; i += WG)
+        {
+            uint j = min(j0 + i % TS, n - 1);
+            tile[i] = h[(w0 + i / TS) * n + j];
+        }
+        barrier();
+        // (a lane ACC outputs of one row r)
+        for (uint i = t; i < wc * (TS / ACC); i += WG)
+        {
+            uint r = i / (TS / ACC), jb = (i % (TS / ACC)) * ACC;
+            T acc[ACC];
+            for (uint e = 0; e < ACC; e++)
+                acc[e] = czero();
+            for (uint q = 0; q < wc; q++)
+            {
+                T uq = cconj(u[q * wc + r]);
+                for (uint e = 0; e < ACC; e++)
+                    acc[e] += cmul(uq, tile[q * TS + jb + e]);
+            }
+            for (uint e = 0; e < ACC; e++)
+                if (j0 + jb + e < n)
+                    h[(w0 + r) * n + j0 + jb + e] = acc[e];
+        }
+        return;
+    }
+    // rows i0 .. i0 + TS of H above the window (A U), then of Z (Z U)
+    uint b = bx - p.k;
+    bool inz = b >= p.budget;
+    uint i0 = (inz ? b - p.budget : b) * TS, rows = inz ? n : w0;
+    T* base = inz ? p.z : h;
+    for (uint i = t; i < wc * TS; i += WG)
+    {
+        uint r = min(i0 + i / wc, max(rows, 1) - 1);
+        tile[i] = base[r * n + w0 + i % wc];
+    }
+    barrier();
+    // (a lane ACC rows of one column c)
+    for (uint i = t; i < wc * (TS / ACC); i += WG)
+    {
+        uint c = i % wc, ib = (i / wc) * ACC;
+        T acc[ACC];
+        for (uint e = 0; e < ACC; e++)
+            acc[e] = czero();
+        for (uint q = 0; q < wc; q++)
+        {
+            T uq = u[q * wc + c];
+            for (uint e = 0; e < ACC; e++)
+                acc[e] += cmul(tile[(ib + e) * wc + q], uq);
+        }
+        for (uint e = 0; e < ACC; e++)
+            if (i0 + ib + e < rows)
+                base[(i0 + ib + e) * n + w0 + c] = acc[e];
     }
 }
 
@@ -490,6 +714,9 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case EIG_RIGHT: right(lid.x, gid.y, gid.x); break;
     case EIG_NORMALISE: normalise(lid.x, gid.y, gid.x); break;
     case EIG_VECTOR_ROWS: vector_rows(lid.x, gid.y, gid.x); break;
+    case EIG_SCAN: scan(lid.x, gid.x); break;
+    case EIG_CHASE: chase(lid.x, gid.x); break;
+    case EIG_APPLY: apply(lid.x, gid.x); break;
     default: vectors(lid.x, gid.x); break;  // EIG_VECTORS
     }
 }
