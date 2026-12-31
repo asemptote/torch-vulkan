@@ -747,10 +747,9 @@ for case in sys.argv[2].split(","):
                "tri_right": torch.linalg.solve_triangular(L.mH, b.mT, upper=True, left=False),
                "triangular_solve": torch.triangular_solve(b, L, upper=False)[0],
                "cholesky_solve": torch.cholesky_solve(b, L)}
-        if case != "C":  # (ldl_factor takes one launch's matrices)
-            LD, lp = torch.linalg.ldl_factor(spd)
-            res["ldl_solve"] = torch.linalg.ldl_solve(LD, lp, b)
-            res["cholesky_solve_bcast"] = torch.cholesky_solve(b[:1].reshape(4, n, k // 4), L[:1])
+        LD, lp = torch.linalg.ldl_factor(spd)
+        res["ldl_solve"] = torch.linalg.ldl_solve(LD, lp, b)
+        res["cholesky_solve_bcast"] = torch.cholesky_solve(b[:1].reshape(4, n, k // 4), L[:1])
         for name, x in res.items():
             out[f"{case} {dt} {name}"] = x.cpu()
 torch.save(out, sys.argv[1])
@@ -777,5 +776,88 @@ def test_solves_in_pieces_match(tmp_path):
     for cases, env in (("A,B", {"TORCH_VK_DENSE_ELEMENTS": "32768"}), ("C", {"TORCH_VK_LU_WORK": "20000"}),
                        ("C", {"TORCH_VK_DENSE_ELEMENTS": "1024"})):
         split = run(cases, **env)
+        for k, x in split.items():
+            assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
+
+
+_FACTS = r"""
+import sys, torch, torch_vulkan
+wide = bool(torch_vulkan._native.capabilities() & 1)  # (float64 arithmetic)
+B = 70  # (pieces of 7 and 8 where they are 8 at most)
+out = {}
+for case in sys.argv[2].split(","):
+    for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
+        g = torch.Generator().manual_seed(len(case) + 7)
+        def rand(*s):
+            return torch.randn(B, *s, generator=g, dtype=torch.float64).to(dt).to("vk")
+        res = {}
+        if case == "eigh":
+            for n in (3, 40, 80):  # (Jacobi, QL, divide and conquer)
+                a = rand(n, n)
+                res[f"eigh{n}"] = torch.linalg.eigh(a)
+                res[f"eigvalsh{n}"] = torch.linalg.eigvalsh(a, UPLO="U")
+        elif case == "svd":
+            # (Jacobi in one kernel, by rounds, and the bidiagonal route)
+            for m, n in ((30, 20), (20, 30), (40, 2), (90, 70)):
+                a = rand(m, n)
+                res[f"svd{m}"] = torch.linalg.svd(a, full_matrices=False)
+                res[f"svd_full{m}"] = torch.linalg.svd(a)
+                res[f"svdvals{m}"] = torch.linalg.svdvals(a)
+        elif case == "qr":
+            for m, n in ((50, 30), (30, 50), (300, 40)):
+                a, c = rand(m, n), rand(m, 5)
+                res[f"qr{m}"] = torch.linalg.qr(a)
+                res[f"qr_complete{m}"] = torch.linalg.qr(a, mode="complete")
+                res[f"qr_r{m}"] = torch.linalg.qr(a, mode="r")[1]
+                qr, tau = torch.geqrf(a)
+                res[f"geqrf{m}"] = (qr, tau)
+                res[f"householder{m}"] = torch.linalg.householder_product(qr[..., :min(m, n)], tau)
+                res[f"ormqr{m}"] = torch.ormqr(qr, tau, c, transpose=True)
+                res[f"ormqr_right{m}"] = torch.ormqr(qr, tau, c.mT, left=False)
+        elif case == "ldl":
+            n = 24
+            a = rand(n, n)
+            sym = a + a.mT
+            res["ldl"] = torch.linalg.ldl_factor_ex(sym)
+            if dt.is_complex:
+                res["ldl_herm"] = torch.linalg.ldl_factor_ex(a + a.mH, hermitian=True)
+            LD, piv = torch.linalg.ldl_factor(sym)
+            res["ldl_solve"] = torch.linalg.ldl_solve(LD, piv, rand(n, 3))
+        elif case == "lstsq":
+            a, b = rand(30, 20), rand(30, 3)
+            res["lstsq"] = tuple(torch.linalg.lstsq(a, b, driver="gelsd"))
+        for name, x in res.items():
+            for i, t in enumerate(x if isinstance(x, tuple) else (x,)):
+                out[f"{case} {dt} {name} {i}"] = t.cpu()
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_factorisations_in_pieces_match(tmp_path):
+    # eigh, svd, the QR family, LDL and lstsq in pieces where a launch
+    # (TORCH_VK_DENSE_ELEMENTS lowered) or the work bound (TORCH_VK_LU_WORK)
+    # takes fewer matrices than the batch: every result the whole batch's,
+    # bit for bit (M206)
+    import os
+    import subprocess
+    import sys
+
+    def run(cases, **env):
+        path = tmp_path / f"out{len(list(tmp_path.iterdir()))}.pt"
+        r = subprocess.run([sys.executable, "-c", _FACTS, str(path), cases], capture_output=True, text=True,
+                           env=dict(os.environ, **env), timeout=600)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        return torch.load(path)
+
+    cases = "eigh,svd,qr,ldl,lstsq"
+    whole = run(cases)
+    # (pieces of 7 and 8 matrices; then of 11 and 12 by launch, as many
+    # elements as 12 of each case's largest matrices)
+    runs = [(cases, {"TORCH_VK_LU_WORK": "1"})]
+    runs += [(c, {"TORCH_VK_DENSE_ELEMENTS": str(12 * e)})
+             for c, e in (("eigh", 80 * 80), ("svd", 90 * 70), ("qr", 300 * 40), ("ldl", 24 * 24), ("lstsq", 30 * 20))]
+    for cs, env in runs:
+        split = run(cs, **env)
+        assert split.keys() <= whole.keys() and split, (env, sorted(split))
         for k, x in split.items():
             assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
