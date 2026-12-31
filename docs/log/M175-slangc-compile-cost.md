@@ -19,7 +19,10 @@ Peak working set of one slangc process, one compile at a time, with
 `-O2`. Main is `6f582f3`; the branch is this change on top of it. Times
 are wall time with nothing else compiling. Measured again after
 rebasing onto `466634f` (#276), every variant here peaks within 35 MB of
-these figures, on both sides:
+these figures, on both sides. After #275 (correctly rounded float64
+sinh, cosh and tanh), main `f628e45` peaks at 5100 MB for `unary_f32`,
+3465 MB for `unary_f64` and 3850 MB for `fused_f32`; the branch, merged
+with it, at 740, 1124 and 708 MB:
 
 | variant | main | | branch | |
 |---|--:|--:|--:|--:|
@@ -73,9 +76,12 @@ one another, and each call site was inlined.
 `[noinline]` on the functions that are inlined many times, so slangc
 emits each once as a SPIR-V function and calls it:
 - `_fmath.slang`: the `m_*_cr` wrappers, for float32 and float64 (exp,
-  log, exp2, log2, log10, expm1, log1p, sinh, cosh, tanh). `m_sigmoid`
-  now calls `m_exp_cr` instead of `exp_cr32` directly, so it shares the
-  one copy.
+  log, exp2, log2, log10, expm1, log1p, and float32 sinh, cosh, tanh).
+  `m_sigmoid` now calls `m_exp_cr` instead of `exp_cr32` directly, so it
+  shares the one copy. `m_hyp_cr` (#275's one call site for the sinh,
+  cosh and tanh ops) calls the float32 wrappers. In float64, `m_hyp_cr`
+  is the call, and `m_sinh_cr`, `m_cosh_cr` and `m_tanh_cr` call it, so
+  there is one copy of `hyp_cr64`.
 - `_special.slang`: `zeta`, `trigamma`, `calc_ndtri`, `calc_igamma`,
   `calc_igammac`, and the `_igam*`, `_igamc*` and `_calc_igamma*`
   helpers. `_special.slang` is generated: `tools/port_special.py` adds
@@ -101,17 +107,18 @@ sees a call instead of inlined code may contract or reorder differently:
   digamma, lgamma); sinh, cosh, tanh, gelu's tanh form and softsign; the
   LSTM and GRU cells; and for float16 and bfloat16, unary ops and casts
   over all 65536 values, three matrix-product shapes, softmax and
-  layer_norm. All 128 hashes are the same. On the Intel HD 530 (Mesa)
-  the two builds' hashes are the same too.
+  layer_norm. All 128 hashes are the same, before #275 and again after
+  it (main `f628e45` against this change merged with it). On the Intel
+  HD 530 (Mesa), checked before #275, they are the same too.
 - **Against mpmath**, float64 exp, exp2, expm1, log, log2, log10, log1p,
   sinh, cosh and tanh, and the activations built from them (softplus,
   elu, mish). Each reference is rounded once to double, subnormals
   included. Each function is checked on 50000 random bit patterns
   (those in its domain) and 50000 values. Main and the branch give the
-  same counts, function by function: no wrong results for the seven correctly rounded functions,
-  softplus or elu. Float64 sinh, cosh and tanh are not yet correctly
-  rounded on main, and neither is mish, which uses tanh; their counts
-  are the same in both builds.
+  same counts, function by function. Before #275 there were no wrong
+  results for the seven correctly rounded functions, softplus or elu,
+  in either build. After #275 (main `f628e45` and this change merged
+  with it) there are none for any of the thirteen functions.
 - **The SPIR-V's float64 arithmetic** in `unary_f64`: every float64
   add, subtract, divide and negate is `NoContraction` in both builds,
   and the same 32 float64 multiplies are undecorated in both.

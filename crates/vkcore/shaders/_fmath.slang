@@ -54,6 +54,14 @@ float m_log(float x) { return log32(x); }
 [noinline] float m_sinh_cr(float x) { return sinh_cr32(x); }
 [noinline] float m_cosh_cr(float x) { return cosh_cr32(x); }
 [noinline] float m_tanh_cr(float x) { return tanh_cr32(x); }
+// sinh (kind 0), cosh (1) or tanh (2): one call site for the three in
+// unary_op (M148), calling the wrappers above (M175)
+float m_hyp_cr(float x, int kind)
+{
+    if (kind == 0) return m_sinh_cr(x);
+    if (kind == 1) return m_cosh_cr(x);
+    return m_tanh_cr(x);
+}
 float m_log2(float x) { return log2(x); }
 float m_log10(float x) { return m_log(x) * M_INV_LN10; }
 float m_log1p(float x) { return log1p32(x); }
@@ -453,9 +461,11 @@ double m_log(double x) { return log64(x); }
 [noinline] double m_log10_cr(double x) { return log10_cr64(x); }
 [noinline] double m_expm1_cr(double x) { return expm1_cr64(x); }
 [noinline] double m_log1p_cr(double x) { return log1p_cr64(x); }
-[noinline] double m_sinh_cr(double x) { return sinh64(x); }  // (float64: not yet correctly rounded)
-[noinline] double m_cosh_cr(double x) { return cosh64(x); }
-[noinline] double m_tanh_cr(double x) { return tanh64(x); }
+// (one copy of hyp_cr64 for the three, as a call: M175)
+[noinline] double m_hyp_cr(double x, int kind) { return hyp_cr64(x, kind); }
+double m_sinh_cr(double x) { return m_hyp_cr(x, 0); }
+double m_cosh_cr(double x) { return m_hyp_cr(x, 1); }
+double m_tanh_cr(double x) { return m_hyp_cr(x, 2); }
 double m_log2(double x) { return log2_64(x); }
 double m_log10(double x) { return log10_64(x); }
 double m_log1p(double x) { return log1p64(x); }

@@ -44,6 +44,7 @@ UNARY, BINARY, COMPARE, WHERE, CONST = 0, 1, 2, 3, 4
 MAX_INPUTS, MAX_OUTPUTS, MAX_OPS, REGS = 8, 4, 32, 16
 _FLOATS = (torch.float32, torch.float16, torch.bfloat16)
 _ALIASES = (torch.ops.aten.detach.default, torch.ops.aten.alias.default)
+_EXPAND = torch.ops.aten.expand.default
 # (reductions over the innermost dims a run can end with:
 # shaders/fused_reduce.slang's kinds)
 _REDUCTIONS = {torch.ops.aten.sum.dim_IntList: 0, torch.ops.aten.mean.dim: 1, torch.ops.aten.amax.default: 2}
@@ -252,6 +253,9 @@ def _classify(node):
     shape = tuple(out.shape)
     if out.numel() == 0 or out.numel() >= (1 << 31):
         return None
+    # (an expand, as mean's backward makes, is read as the tensor it expands,
+    # broadcast: docs/log/M154)
+    operands = [_unexpanded(x, shape) for x in operands]
     # comparisons give bool: only inside a run (their users must be fused too)
     if out.dtype not in _FLOATS and not (kind == COMPARE and out.dtype == torch.bool):
         return None
@@ -269,6 +273,24 @@ def _classify(node):
         elif not isinstance(x, (int, float, bool)):
             return None
     return _Op(node, kind, code, operands, params)
+
+
+def _unexpanded(x, shape):
+    """Operand `x`, or the tensor it expands if the kernel reads that
+    broadcast to `shape`."""
+    if isinstance(x, torch.fx.Node) and x.op == "call_function" and x.target is _EXPAND:
+        src = x.args[0]
+        if isinstance(src, torch.fx.Node) and isinstance(_val(src), torch.Tensor) and \
+                tuple(_val(x).shape) == tuple(shape) and _input_mode(_val(src), shape) is not None:
+            return src
+    return x
+
+
+def _erase_dead_expands(graph):
+    """Erases the expands no node reads any more (their readers fused)."""
+    for node in reversed(list(graph.nodes)):
+        if node.op == "call_function" and node.target is _EXPAND and not node.users:
+            graph.erase_node(node)
 
 
 class _Run:
@@ -382,6 +404,12 @@ def fuse(gm):
             else:
                 current.ops[0].node.prepend(node)
                 continue
+        if current is not None and node.op == "call_function" and node.target is _EXPAND and \
+                not any(node.args[0] is op.node for op in current.ops) and node.args[0] not in current.after:
+            # (an expand of a value from before the run does not end it: it
+            # moves before it, and its readers read what it expands)
+            current.ops[0].node.prepend(node)
+            continue
         if current is not None and node.op == "call_function" and node.target in _REDUCTIONS:
             spec = _reduction(node, current)
             if spec is not None:
@@ -404,6 +432,7 @@ def fuse(gm):
     for run in runs:
         made += _replace(gm, run, renamed)
     if made:
+        _erase_dead_expands(gm.graph)
         gm.graph.lint()
         gm.recompile()
     return made

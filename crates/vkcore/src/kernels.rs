@@ -752,7 +752,7 @@ mod tests {
             }
             n
         };
-        for (name, least) in [("unary_f32", 10), ("unary_f16", 10), ("unary_bf16", 10), ("unary_f64", 10),
+        for (name, least) in [("unary_f32", 10), ("unary_f16", 10), ("unary_bf16", 10), ("unary_f64", 8),
                               ("special_f32_gam", 12), ("special_f64_gam", 12), ("gemmsg_f16", 2)] {
             let n = calls(name);
             assert!(n >= least, "{name}: {n} functions kept as calls, expected at least {least}");

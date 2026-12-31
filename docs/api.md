@@ -178,14 +178,14 @@ are about 1 ulp, like the CPU's own:
 - float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
   `cosh`, `tanh`, and division, `sqrt` and `rsqrt`. (float16 and bfloat16
   evaluate these in float32 and round that result once more.)
-- float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, and
-  division.
+- float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
+  `cosh`, `tanh`, and division.
 
 Functions built from these are the CPU's formulas over vk's own ops, so
 they give the same bits as composing the ops by hand: `silu`, `softplus`,
 `elu`, `mish`, `gelu(approximate="tanh")`, the LSTM and GRU cells and
 float32 `sigmoid` use the correctly rounded `exp`, `log1p`, `expm1` and
-`tanh` (docs/log/M69, M147).
+`tanh` (docs/log/M69, M147, M148).
 
 ## The CPU fallback
 
@@ -410,7 +410,7 @@ dtype (float32, float16, bfloat16) becomes one kernel that reads its inputs
 once and writes its outputs once, such as GPT-2's tanh GELU written as seven
 ops, or a bias, activation and residual add. Tensors of the run's shape,
 scalars, and tensors broadcast along the other dimensions (a bias, a
-per-channel scale, a per-row value) can be its inputs. The kernel interprets a small program, so a long
+per-channel scale, a per-row value, and expands of them, as in `mean`'s backward) can be its inputs. The kernel interprets a small program, so a long
 chain costs more than its memory traffic alone, but far less than the ops'
 separate kernels: GPT-2's GELU forward and backward run about three times as
 fast as eagerly. Each op computes its own kernel's formula, in float32
