@@ -965,13 +965,27 @@ bool pointwise_on() {
   return on;
 }
 
-// A 1 x 1 convolution with stride 1, no padding and 8 to 16 output channels
-// (MobileNet's narrow projections, and the input gradients of its
-// expansions, which conv_forward runs as such convolutions):
+// Whether conv_pointwise takes a convolution of this shape: 1 x 1, stride 1,
+// no padding, one group, and 8 to 16 output channels (MobileNet's narrow
+// projections, and the input gradients of its expansions, M93), or more
+// where bmm runs a broadcast weight's batch in place over the L positions
+// (broadcast_bmm_in_place, M244). Fewer than 8: the few-outputs kernel.
+bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
+                     const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
+  int64_t s = x.dim() - 2, Co = w.size(0), L = 1;
+  if (!pointwise_on() || groups != 1 || Co < 8 || s < 1) return false;
+  for (int64_t d = 0; d < s; ++d) {
+    if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return false;
+    L *= x.size(2 + d);
+  }
+  return Co <= 16 || broadcast_bmm_in_place(L);
+}
+
+// A 1 x 1 convolution of pointwise_shape:
 // y[n] = W [Co, C] @ x[n] [C, L], one batched product reading x in place,
 // the bias as its beta, in place of the few-outputs kernel, which sums all C
-// channels in each thread (M93). With more output channels the positions
-// layout's single product is faster; with fewer, the few-outputs kernel.
+// channels in each thread (M93), or of the positions layout's single
+// product, which transposes x into its columns and the result back (M244).
 // Undefined where it does not apply.
 at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
@@ -980,13 +994,10 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   at::ScalarType t = x.scalar_type();
   bool half = t == at::kHalf || t == at::kBFloat16;
   int64_t Co = w.size(0);
-  if (!pointwise_on() || groups != 1 || Co < 8 || Co > 16 || s < 1 || !at::isFloatingType(t) ||
-      w.scalar_type() != t || (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
+  if (!pointwise_shape(x, w, stride, pad, groups) || !at::isFloatingType(t) || w.scalar_type() != t ||
+      (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
       (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
     return {};
-  }
-  for (int64_t d = 0; d < s; ++d) {
-    if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return {};
   }
   int64_t N = x.size(0), C = x.size(1), L = 1;
   for (int64_t d = 0; d < s; ++d) L *= x.size(2 + d);
@@ -998,6 +1009,67 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   std::vector<int64_t> shape = x.sizes().vec();
   shape[1] = Co;
   return y.view(shape);
+}
+
+// shaders/dw2dw.slang's Params.
+struct Dw2dwParams {
+  uint64_t x, gy, part;
+  uint32_t C, H, W, Ho, Wo;
+  int32_t ph, pw;
+  uint32_t blocks, per, total, kc, db, dow, pad_;
+};
+static_assert(sizeof(Dw2dwParams) == 80, "must match shaders/dw2dw.slang");
+
+// The weight's gradient of a depthwise convolution that dw2d_forward takes
+// (x [N, C, H, W], g [N, C, Ho, Wo], weight [C, 1, K, K]) by
+// shaders/dw2dw.slang: a workgroup per (piece of the strips, channel) sums
+// every tap in one pass over x and g, in float32; the pieces are summed
+// here and rounded once (M235). Enough pieces for about 1024 workgroups.
+// Where dw2d_wanted(). Undefined where it does not apply.
+at::Tensor dw2d_weight_grad(const at::Tensor& x_in, const at::Tensor& g_in, at::IntArrayRef wsize,
+                            at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                            at::IntArrayRef dilation, int64_t groups) {
+  at::ScalarType t = x_in.scalar_type();
+  if (x_in.dim() != 4 || (t != at::kFloat && t != at::kHalf && t != at::kBFloat16) || g_in.scalar_type() != t ||
+      dwconv_label(t) == nullptr || !dw2d_wanted()) {
+    return {};
+  }
+  int64_t N = x_in.size(0), C = x_in.size(1), K = wsize[2], Ho = g_in.size(2), Wo = g_in.size(3);
+  if (wsize[0] != C || wsize[1] != 1 || groups != C || wsize[3] != K || (K != 3 && K != 5 && K != 7) ||
+      dilation[0] != 1 || dilation[1] != 1 || stride[0] != stride[1] || (stride[0] != 1 && stride[0] != 2) ||
+      g_in.size(1) != C || Ho < 1 || Wo < 1 || C > 65535) {
+    return {};
+  }
+  int64_t blocks = ceil_div(Ho, kDw2dStrip), per = blocks * Wo, total = N * per;
+  if (total >= (int64_t(1) << 31) || x_in.numel() >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31)) {
+    return {};
+  }
+  int64_t pieces = std::clamp<int64_t>(ceil_div(int64_t{1024}, C), 1, std::min<int64_t>(ceil_div(total, int64_t{64}), 65535));
+  int64_t kc = ceil_div(total, pieces);
+  pieces = ceil_div(total, kc);
+  at::Tensor x = x_in.contiguous(), g = g_in.contiguous();
+  at::Tensor parts = at::empty({pieces, C, 1, K, K}, x.options().dtype(at::kFloat));
+  Dw2dwParams p{};
+  p.x = gpu_address(x);
+  p.gy = gpu_address(g);
+  p.part = gpu_address_out(parts);
+  p.C = static_cast<uint32_t>(C);
+  p.H = static_cast<uint32_t>(x.size(2));
+  p.W = static_cast<uint32_t>(x.size(3));
+  p.Ho = static_cast<uint32_t>(Ho);
+  p.Wo = static_cast<uint32_t>(Wo);
+  p.ph = static_cast<int32_t>(pad[0].first);
+  p.pw = static_cast<int32_t>(pad[1].first);
+  p.blocks = static_cast<uint32_t>(blocks);
+  p.per = static_cast<uint32_t>(per);
+  p.total = static_cast<uint32_t>(total);
+  p.kc = static_cast<uint32_t>(kc);
+  p.db = static_cast<uint32_t>(64 / Wo);
+  p.dow = static_cast<uint32_t>(64 % Wo);
+  dispatch(std::string("dw2dw_") + dwconv_label(t) + "_k" + std::to_string(K) + "s" + std::to_string(stride[0]), {},
+           p, static_cast<uint32_t>(pieces), static_cast<uint32_t>(C));
+  at::Tensor gw = pieces > 1 ? parts.sum(0) : parts.select(0, 0);
+  return gw.to(t);
 }
 
 // Input channels per group (and output channels per group) up to which a
@@ -1155,15 +1227,11 @@ bool conv16_columns(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef st
   if (!conv16_gemmsg(t) || w.scalar_type() != t) {
     return false;
   }
-  int64_t kw = w.size(-1), Co = w.size(0), s = x.dim() - 2;
+  int64_t kw = w.size(-1);
   if (use_conv4s(at::kFloat, kw, false) && !use_conv4s(t, kw, t == at::kHalf && fp16_arithmetic())) {
     return false;
   }
-  bool one = true;
-  for (int64_t d = 0; d < s; ++d) {
-    one = one && w.size(2 + d) == 1 && stride[d] == 1 && pad[d].first == 0 && pad[d].second == 0;
-  }
-  return !(one && pointwise_on() && groups == 1 && Co >= 8 && Co <= 16);
+  return !pointwise_shape(x, w, stride, pad, groups);
 }
 
 // Plain convolution: x [N, C, *S], w [Co, C/G, *K], symmetric or asymmetric
@@ -1872,6 +1940,9 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
     return gw;
   }
   if (at::Tensor gw = conv_grouped_weight_grad_tiles(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
+    return gw;
+  }
+  if (at::Tensor gw = dw2d_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
   if (at::Tensor gw = conv_grouped_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {

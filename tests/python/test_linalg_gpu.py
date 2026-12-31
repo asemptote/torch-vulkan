@@ -790,6 +790,35 @@ def test_solves_in_pieces_match(tmp_path):
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
 @pytest.mark.parametrize("hermitian", [False, True])
+def test_ldl_factor_blocked(dtype, hermitian):
+    # From 256 rows ldl_factor is sytrf's blocked factorisation (M221):
+    # LAPACK's pivots (random matrices have no near ties), its factors and
+    # info, across panels of 32 columns, with a 2 x 2 pivot over a panel's
+    # edge (left for the next panel) and a zero column (info, kstep 0)
+    if hermitian and not dtype.is_complex:
+        pytest.skip("hermitian is the symmetric case for real dtypes")
+    g = torch.Generator().manual_seed(5)
+    B, n = 8, 300
+    a = torch.randn(B, n, n, generator=g, dtype=torch.float64)
+    if dtype.is_complex:
+        a = a + 1j * torch.randn(B, n, n, generator=g, dtype=torch.float64)
+    a = ((a + a.mH) if hermitian else (a + a.mT)).to(dtype)
+    a[1, 40, :] = 0
+    a[1, :, 40] = 0
+    LD, piv, info = torch.linalg.ldl_factor_ex(a.to("vk"), hermitian=hermitian)
+    wLD, wpiv, winfo = torch.linalg.ldl_factor_ex(a, hermitian=hermitian)
+    piv = piv.cpu()
+    assert torch.equal(piv, wpiv)
+    assert torch.equal(info.cpu(), winfo) and winfo[1].item() > 0
+    edges = torch.arange(31, n - 1, 32)
+    assert ((piv[:, edges] < 0) & (piv[:, edges] == piv[:, edges + 1])).any()  # (over an edge)
+    tol = 1e-3 if dtype in (torch.float32, torch.complex64) else 1e-10
+    # (D's last entries carry the most rounding: tolerance by the factors' scale)
+    torch.testing.assert_close(LD.cpu(), wLD, rtol=tol, atol=tol * wLD.abs().amax().item())
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("hermitian", [False, True])
 def test_ldl_solve_blocked(dtype, hermitian):
     # From 256 rows ldl_solve is sytrs2's blocked solve (M220): symmetric
     # indefinite matrices (2 x 2 blocks), batched and broadcast
@@ -855,6 +884,11 @@ for case in sys.argv[2].split(","):
                 res["ldl_herm"] = torch.linalg.ldl_factor_ex(a + a.mH, hermitian=True)
             LD, piv = torch.linalg.ldl_factor(sym)
             res["ldl_solve"] = torch.linalg.ldl_solve(LD, piv, rand(n, 3))
+        elif case == "eig":
+            for n in (24, 130):  # (the Hessenberg reduction in one kernel, by columns: M222)
+                a = rand(n, n)
+                res[f"eig{n}"] = torch.linalg.eig(a)
+                res[f"eigvals{n}"] = torch.linalg.eigvals(a)
         elif case == "lstsq":
             a, b = rand(30, 20), rand(30, 3)
             res["lstsq"] = tuple(torch.linalg.lstsq(a, b, driver="gelsd"))
@@ -865,11 +899,96 @@ torch.save(out, sys.argv[1])
 """
 
 
+_EIG_ROUTE = r"""
+import sys, torch, torch_vulkan
+wide = bool(torch_vulkan._native.capabilities() & 1)
+out = {}
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
+    for B, n in ((3, 40), (2, 130)):
+        g = torch.Generator().manual_seed(n)
+        a = torch.randn(B, n, n, generator=g, dtype=torch.float64).to(dt).to("vk")
+        w, v = torch.linalg.eig(a)
+        out[f"{dt} {n} w"], out[f"{dt} {n} v"] = w.cpu(), v.cpu()
+        out[f"{dt} {n} vals"] = torch.linalg.eigvals(a).cpu()
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_eig_by_columns_matches_one_kernel(tmp_path):
+    # The Hessenberg reduction by columns over workgroups (M222) does one
+    # kernel's arithmetic: eig's and eigvals' results the same bits by
+    # either route (each forced; one kernel only up to 130 rows here)
+    import os
+    import subprocess
+    import sys
+
+    outs = []
+    for route in ("0", "1"):
+        path = tmp_path / f"eig{route}.pt"
+        r = subprocess.run([sys.executable, "-c", _EIG_ROUTE, str(path)], capture_output=True, text=True,
+                           env=dict(os.environ, TORCH_VK_EIG_COLUMNS=route), timeout=600)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        outs.append(torch.load(path))
+    assert outs[0].keys() == outs[1].keys() and outs[0]
+    for k, x in outs[0].items():
+        assert x.numpy().tobytes() == outs[1][k].numpy().tobytes(), k
+
+
+def _eig_cases(n, dtype):
+    # Random; near-repeated eigenvalues (a cluster 1e-7 apart and an exact
+    # repeat, similar by a well-conditioned X); defective-ish (a 4 x 4
+    # Jordan block, eigenvalue 3, in a random matrix's spectrum)
+    g = torch.Generator().manual_seed(n)
+    cplx = dtype.is_complex
+
+    def rand(*s):
+        x = torch.randn(*s, generator=g, dtype=torch.float64)
+        return x + 1j * torch.randn(*s, generator=g, dtype=torch.float64) if cplx else x
+
+    yield "random", rand(n, n), 1
+    x = torch.eye(n, dtype=torch.float64) + 0.1 * rand(n, n) / n ** 0.5
+    d = torch.linspace(-2, 2, n, dtype=torch.float64)
+    d[:5] = 1 + 1e-7 * torch.arange(5, dtype=torch.float64)
+    d[5:8] = 0.5
+    yield "near-repeated", x @ torch.diag(d).to(x.dtype) @ torch.linalg.inv(x), 1
+    j = torch.diag(torch.linspace(-2, 2, n, dtype=torch.float64)).to(x.dtype)
+    j[:4, :4] = 3 * torch.eye(4, dtype=torch.float64) + torch.diag(torch.ones(3, dtype=torch.float64), 1)
+    yield "defective", x @ j @ torch.linalg.inv(x), 4
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+def test_eig_by_columns(dtype):
+    # eig and eigvals with the Hessenberg reduction by columns (from 256
+    # rows, M222) against the CPU: sorted eigenvalues (a defective
+    # eigenvalue to eps^(1/4), as its perturbation allows) and A V = V W
+    # with unit columns, the largest component of each real
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    eps = torch.finfo(real).eps
+    n = 260
+    for name, a64, order in _eig_cases(n, dtype):
+        a = a64.to(dtype)
+        with on_gpu():
+            w, v = torch.linalg.eig(a.to("vk"))
+            wv = torch.linalg.eigvals(a.to("vk"))
+        ww = torch.linalg.eigvals(a)
+        key = lambda x: torch.sort(x.real * 1000 + x.imag, -1).values  # noqa: E731
+        t = 1e3 * n * eps if order == 1 else 20 * eps ** (1 / order)
+        for got in (w.cpu(), wv.cpu()):
+            torch.testing.assert_close(key(got), key(ww), rtol=t, atol=t, msg=name)
+        w, v = w.cpu(), v.cpu()
+        ac = a.to(w.dtype)
+        res = (ac @ v - v * w.unsqueeze(-2)).abs().amax() / ac.abs().amax()
+        assert res < (1e3 * n * eps if order == 1 else 20 * eps ** (1 / order)), (name, res)
+        torch.testing.assert_close(torch.linalg.vector_norm(v, dim=-2), torch.ones(n, dtype=real), msg=name)
+        big = torch.gather(v, 0, v.abs().argmax(0, keepdim=True))
+        assert (big.imag.abs() <= 10 * eps * big.abs()).all(), name
+
+
 def test_factorisations_in_pieces_match(tmp_path):
-    # eigh, svd, the QR family, LDL and lstsq in pieces where a launch
+    # eigh, svd, the QR family, LDL, lstsq and eig in pieces where a launch
     # (TORCH_VK_DENSE_ELEMENTS lowered) or the work bound (TORCH_VK_LU_WORK)
     # takes fewer matrices than the batch: every result the whole batch's,
-    # bit for bit (M206)
+    # bit for bit (M206, M222)
     import os
     import subprocess
     import sys
@@ -879,17 +998,30 @@ def test_factorisations_in_pieces_match(tmp_path):
         r = subprocess.run([sys.executable, "-c", _FACTS, str(path), cases], capture_output=True, text=True,
                            env=dict(os.environ, **env), timeout=600)
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
-        return torch.load(path)
+        out = torch.load(path)
+        path.unlink()  # (hundreds of MB a run)
+        return out
 
-    cases = "eigh,svd,qr,ldl,lstsq"
+    cases = "eigh,svd,qr,ldl,lstsq,eig"
     whole = run(cases)
     # (pieces of 7 and 8 matrices; then of 11 and 12 by launch, as many
     # elements as 12 of each case's largest matrices)
     runs = [(cases, {"TORCH_VK_LU_WORK": "1"})]
+    # (eig by columns at 130 rows too: the same bits as one kernel's, M222)
+    runs += [("eig", {"TORCH_VK_LU_WORK": "1", "TORCH_VK_EIG_COLUMNS": "1"})]
     runs += [(c, {"TORCH_VK_DENSE_ELEMENTS": str(12 * e)})
-             for c, e in (("eigh", 80 * 80), ("svd", 90 * 70), ("qr", 300 * 40), ("ldl", 24 * 24), ("lstsq", 30 * 20))]
+             for c, e in (("eigh", 80 * 80), ("svd", 90 * 70), ("qr", 300 * 40), ("ldl", 24 * 24), ("lstsq", 30 * 20),
+                                     ("eig", 130 * 130))]
     for cs, env in runs:
         split = run(cs, **env)
         assert split.keys() <= whole.keys() and split, (env, sorted(split))
+        for k, x in split.items():
+            assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
+    # (and LDL's blocked factorisation and solve, M221)
+    blocked = {"TORCH_VK_LDL_BLOCKED": "1"}
+    whole = run("ldl", **blocked)
+    for env in ({"TORCH_VK_LU_WORK": "1"}, {"TORCH_VK_DENSE_ELEMENTS": str(12 * 24 * 24)}):
+        split = run("ldl", **blocked, **env)
+        assert split.keys() == whole.keys() and split, (env, sorted(split))
         for k, x in split.items():
             assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
