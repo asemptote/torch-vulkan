@@ -2528,6 +2528,60 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
   return {LD, pivots, info};
 }
 
+// The blocked LDL solve (LAPACK's sytrs2) from this many rows up
+// (TORCH_VK_LDL_BLOCKED: 0 never, 1 always), else LDL_SOLVE (M220).
+bool ldl_blocked(int64_t n) {
+  static const int64_t from = [] {
+    const char* e = std::getenv("TORCH_VK_LDL_BLOCKED");
+    if (e == nullptr || *e == '\0') return int64_t(256);
+    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
+  }();
+  return n >= from;
+}
+
+// Solves A X = B in place in x [B, n, k] (contiguous) from LDL's factors a3
+// [B, n, n] and pivots piv [B, n] (int) as sytrs2 / hetrs2 do (M220): L
+// unit lower with the interchanges moved to the right-hand sides (LDL_CONV,
+// as syconv), then P^T B, L's triangular solve, D's blocks (LDL_DIAG), the
+// solve with L^T (L^H for hermitian) and P. The triangular solves are
+// tri_solve's (blocks, in pieces), so no dispatch walks all of L for a
+// column, as LDL_SOLVE's thread does.
+void ldl_solve_blocked(const at::Tensor& a3, const at::Tensor& piv, at::Tensor& x, bool hermitian) {
+  int64_t B = a3.size(0), n = a3.size(1), k = x.size(2);
+  bool herm = hermitian && a3.is_complex();
+  at::Tensor L = at::empty({B, n, n}, a3.options());
+  at::Tensor ints = at::empty({B, 2 * n}, a3.options().dtype(at::kInt));
+  uint32_t groups = static_cast<uint32_t>(std::min<int64_t>((n + 255) / 256, kMaxBatch));
+  in_pieces(B, chunk_matrices(n * n), [&](int64_t i, int64_t len) {
+    at::Tensor ap = a3.narrow(0, i, len);
+    FactorParams p = params_for(ap);
+    p.piv = gpu_address(piv.narrow(0, i, len));
+    p.spiv = static_cast<uint32_t>(n);
+    p.aux = gpu_address(L.narrow(0, i, len));
+    p.saux = static_cast<uint32_t>(n * n);
+    p.info = gpu_address(ints.narrow(0, i, len));
+    p.b = groups;
+    factor(op::FACTOR_LDL_CONV, p, len, ap.scalar_type(), herm, false, groups);
+  });
+  at::Tensor order = ints.narrow(1, 0, n).to(at::kLong).unsqueeze(2).expand({B, n, k});
+  at::Tensor y = tri_solve(L, x.gather(1, order), /*upper=*/false, /*left=*/true, /*unit=*/true);
+  solve_in_pieces(y, n, y.scalar_type(), [&](int64_t i, const at::Tensor& yp) {
+    int64_t len = yp.size(0), kc = yp.size(2);
+    at::Tensor ap = a3.narrow(0, i, len);
+    FactorParams p = params_for(ap);
+    p.cols = static_cast<uint32_t>(kc);
+    p.aux = gpu_address(yp);
+    p.saux = static_cast<uint32_t>(n * kc);
+    p.info = gpu_address(ints.narrow(0, i, len));
+    uint32_t g = static_cast<uint32_t>(std::min<int64_t>((kc + 255) / 256, kMaxBatch));
+    p.b = g;
+    factor(op::FACTOR_LDL_DIAG, p, len, ap.scalar_type(), herm, false, g);
+  });
+  at::Tensor lt = (herm ? adj(L) : L.transpose(1, 2)).contiguous();
+  y = tri_solve(lt, y, /*upper=*/true, /*left=*/true, /*unit=*/true);
+  x.scatter_(1, order, y);
+}
+
 at::Tensor& ldl_solve_out(const at::Tensor& LD, const at::Tensor& pivots, const at::Tensor& b, bool hermitian,
                           at::Tensor& out) {
   if (!gpu_matrices_any(LD) || !is_square(LD) || !is_vk(b) || !is_vk(pivots) ||
@@ -2540,7 +2594,9 @@ at::Tensor& ldl_solve_out(const at::Tensor& LD, const at::Tensor& pivots, const 
   at::Tensor a3 = flat3(LD.expand(with_tail(bs, {n, n}))).contiguous();
   at::Tensor piv = flat2(pivots.expand(with_tail(bs, {n}))).to(at::kInt).contiguous();
   at::Tensor x = flat3(b.expand(with_tail(bs, {n, k}))).clone(at::MemoryFormat::Contiguous);
-  if (n > 0) {
+  if (n > 0 && k > 0 && ldl_blocked(n)) {
+    ldl_solve_blocked(a3, piv, x, hermitian);
+  } else if (n > 0) {
     // (in pieces, any number of matrices and right-hand sides; a column a
     // thread, on as many workgroups per matrix as its columns need, at most
     // 65535: each column's arithmetic that of one workgroup per matrix, M202)

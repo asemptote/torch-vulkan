@@ -60,6 +60,9 @@
 //               the rows x cols right-hand sides at aux (row stride cols),
 //               one thread per column, b workgroups (grid x) sharing the
 //               columns of a matrix (grid y)
+//   LDL_CONV    L (unit lower) from LDL's factors, the rows' order and the
+//               blocks' kinds, for the blocked solve (sytrs2): see ldl_conv
+//   LDL_DIAG    B times D^-1 from LDL's factors: see ldl_diag
 //
 // Complex matrices (c64, c128) follow LAPACK's z* routines: LU pivots on
 // |re| + |im| (izamax), Cholesky reads the real part of the diagonal and
@@ -1110,6 +1113,98 @@ void ldl_solve(uint t, uint z, uint g)
 }
 
 [shader("compute")]
+// LDL_CONV: L at aux (rows x rows, row-major, unit lower) from LDL's factors
+// at a and piv, as LAPACK's syconv ('L', 'C'): the 2 x 2 blocks' off-diagonal
+// D entries zeroed, and each later interchange applied to the earlier
+// columns. A thread per column (grid x: columns / WG; grid y: matrices).
+// Thread 0 of group 0 also writes, at info, the rows' order (P^T b =
+// b[order], sytrs2's interchanges) and then each row's kind (0: a 1 x 1
+// block; 1 and 2: the first and second rows of a 2 x 2 block).
+void ldl_conv(uint t, uint z, uint g)
+{
+    T* a = p.a + z * p.sa;
+    T* l = p.aux + z * p.saux;
+    int* piv = p.piv + z * p.spiv;
+    int* ord = p.info + z * 2 * p.rows;
+    uint n = p.rows, ld = p.ld;
+    uint j = g * WG + t;
+    if (j < n)
+    {
+        for (uint i = 0; i < n; i++)
+            l[i * n + j] = i > j ? a[i * ld + j] : (i == j ? ONE : ZERO);
+        uint s = 0;
+        while (s < n)
+        {
+            int ps = piv[s];
+            uint kp = min(uint(abs(ps) - 1), n - 1);
+            uint r = ps > 0 ? s : min(s + 1, n - 1);  // (the row a step swaps)
+            if (ps < 0 && s == j)
+                l[r * n + j] = ZERO;  // (D's off-diagonal entry)
+            if (s > j && kp != r)
+            {
+                T tmp = l[r * n + j];
+                l[r * n + j] = l[kp * n + j];
+                l[kp * n + j] = tmp;
+            }
+            s += ps > 0 ? 1 : 2;
+        }
+    }
+    if (g == 0 && t == 0)
+    {
+        for (uint i = 0; i < n; i++)
+            ord[i] = int(i);
+        uint s = 0;
+        while (s < n)
+        {
+            int ps = piv[s];
+            uint kp = min(uint(abs(ps) - 1), n - 1);
+            uint r = ps > 0 ? s : min(s + 1, n - 1);
+            int tmp = ord[r];
+            ord[r] = ord[kp];
+            ord[kp] = tmp;
+            ord[n + s] = ps > 0 ? 0 : 1;
+            if (ps < 0)
+                ord[n + r] = 2;
+            s += ps > 0 ? 1 : 2;
+        }
+    }
+}
+
+// LDL_DIAG: B at aux (rows x cols, row stride cols) times D^-1, D the block
+// diagonal of LDL's factors at a, with the row kinds LDL_CONV wrote at info;
+// each block as LDL_SOLVE divides it. Columns as LDL_SOLVE's.
+void ldl_diag(uint t, uint z, uint g)
+{
+    T* a = p.a + z * p.sa;
+    T* b = p.aux + z * p.saux;
+    int* kind = p.info + z * 2 * p.rows + p.rows;
+    uint n = p.rows, ld = p.ld, nr = p.cols;
+    for (uint c = g * WG + t; c < nr; c += p.b * WG)
+    {
+        for (uint i = 0; i < n; i++)
+        {
+            int kd = kind[i];
+            if (kd == 0)
+            {
+                T inv = UPPER != 0 ? fromr(R(1) / re(a[i * ld + i])) : dv(ONE, a[i * ld + i]);
+                b[i * nr + c] = mul(inv, b[i * nr + c]);
+            }
+            else if (kd == 1)
+            {
+                uint i1 = min(i + 1, n - 1);
+                T akm1k = a[i1 * ld + i];
+                T akm1 = dv(a[i * ld + i], hc(akm1k));
+                T ak = dv(a[i1 * ld + i1], akm1k);
+                T denom = mul(akm1, ak) - ONE;
+                T bkm1 = dv(b[i * nr + c], hc(akm1k));
+                T bkk = dv(b[i1 * nr + c], akm1k);
+                b[i * nr + c] = dv(mul(ak, bkm1) - bkk, denom);
+                b[i1 * nr + c] = dv(mul(akm1, bkk) - bkm1, denom);
+            }
+        }
+    }
+}
+
 [numthreads(WG, 1, 1)]
 void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
 {
@@ -1129,6 +1224,8 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_LDL: ldl(t, gid.x); break;
     case FACTOR_LU_SOLVE: lu_solve_small(t, gid.x, gid.y); break;
     case FACTOR_LDL_SOLVE: ldl_solve(t, gid.y, gid.x); break;
+    case FACTOR_LDL_CONV: ldl_conv(t, gid.y, gid.x); break;
+    case FACTOR_LDL_DIAG: ldl_diag(t, gid.y, gid.x); break;
     default: eig_rows(t, gid.x, gid.y); break;  // FACTOR_EIG_ROWS
     }
 }
