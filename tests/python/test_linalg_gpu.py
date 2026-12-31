@@ -672,3 +672,58 @@ def test_lu_family_split_by_work():
     for k, x in enumerate(whole):
         y = torch.cat([p[k].cpu() for p in parts])
         assert x.cpu().numpy().tobytes() == y.numpy().tobytes(), k
+
+
+_SOLVES = r"""
+import sys, torch, torch_vulkan
+wide = bool(torch_vulkan._native.capabilities() & 1)  # (float64 arithmetic)
+shapes = {"A": (4, 40, 1200), "B": (2, 100, 700), "C": (120, 8, 4)}
+out = {}
+for case in sys.argv[2].split(","):
+    B, n, k = shapes[case]
+    for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
+        g = torch.Generator().manual_seed(n + k)
+        a = (torch.randn(B, n, n, generator=g, dtype=torch.float64) + 2 * n ** 0.5 * torch.eye(n)).to(dt)
+        spd = a @ a.mH + n * torch.eye(n, dtype=dt)
+        b = torch.randn(B, n, k, generator=g, dtype=torch.float64).to(dt)
+        a, spd, b = a.to("vk"), spd.to("vk"), b.to("vk")
+        lu, piv = torch.linalg.lu_factor(a)
+        L = torch.linalg.cholesky(spd)
+        res = {"solve": torch.linalg.solve(a, b), "lu_solve": torch.linalg.lu_solve(lu, piv, b),
+               "lu_solve_adj": torch.linalg.lu_solve(lu, piv, b, adjoint=True),
+               "tri_left": torch.linalg.solve_triangular(L, b, upper=False),
+               "tri_right": torch.linalg.solve_triangular(L.mH, b.mT, upper=True, left=False),
+               "triangular_solve": torch.triangular_solve(b, L, upper=False)[0],
+               "cholesky_solve": torch.cholesky_solve(b, L)}
+        if case != "C":  # (ldl_factor takes one launch's matrices)
+            LD, lp = torch.linalg.ldl_factor(spd)
+            res["ldl_solve"] = torch.linalg.ldl_solve(LD, lp, b)
+            res["cholesky_solve_bcast"] = torch.cholesky_solve(b[:1].reshape(4, n, k // 4), L[:1])
+        for name, x in res.items():
+            out[f"{case} {dt} {name}"] = x.cpu()
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_solves_in_pieces_match(tmp_path):
+    # Right-hand sides in slabs of columns, and matrices in pieces, where a
+    # launch (TORCH_VK_DENSE_ELEMENTS lowered) or the work bound
+    # (TORCH_VK_LU_WORK) takes fewer: every solution the whole's, bit for bit
+    # (M202)
+    import os
+    import subprocess
+    import sys
+
+    def run(cases, **env):
+        path = tmp_path / f"out{len(list(tmp_path.iterdir()))}.pt"
+        r = subprocess.run([sys.executable, "-c", _SOLVES, str(path), cases], capture_output=True, text=True,
+                           env=dict(os.environ, **env), timeout=600)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        return torch.load(path)
+
+    whole = run("A,B,C")
+    for cases, env in (("A,B", {"TORCH_VK_DENSE_ELEMENTS": "32768"}), ("C", {"TORCH_VK_LU_WORK": "20000"}),
+                       ("C", {"TORCH_VK_DENSE_ELEMENTS": "1024"})):
+        split = run(cases, **env)
+        for k, x in split.items():
+            assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)

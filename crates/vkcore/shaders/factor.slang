@@ -51,7 +51,8 @@
 //               scratch (2 rows per matrix)
 //   LDL_SOLVE   solve A X = B from LDL's factors (sytrs / hetrs, lower) for
 //               the rows x cols right-hand sides at aux (row stride cols),
-//               one thread per column
+//               one thread per column, b workgroups (grid x) sharing the
+//               columns of a matrix (grid y)
 //
 // Complex matrices (c64, c128) follow LAPACK's z* routines: LU pivots on
 // |re| + |im| (izamax), Cholesky reads the real part of the diagonal and
@@ -941,7 +942,7 @@ void ldl(uint t, uint z)
     }
 }
 
-void ldl_solve(uint t, uint z)
+void ldl_solve(uint t, uint z, uint g)
 {
     T* a = p.a + z * p.sa;
     T* b = p.aux + z * p.saux;
@@ -950,7 +951,7 @@ void ldl_solve(uint t, uint z)
     // Indices stay in range on every path, also those a lane does not take
     // (lavapipe's code performs loads there too: see eig.slang's qr): the
     // pivot is decoded before the branch, and k / k + 1 / k - 1 are clamped.
-    for (uint c = t; c < nr; c += WG)
+    for (uint c = g * WG + t; c < nr; c += p.b * WG)
     {
         // L D y = P b
         uint k = 0;
@@ -1059,7 +1060,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_EIG_SMALL: eig_small(t, gid.x); break;
     case FACTOR_LDL: ldl(t, gid.x); break;
     case FACTOR_LU_SOLVE: lu_solve_small(t, gid.x, gid.y); break;
-    case FACTOR_LDL_SOLVE: ldl_solve(t, gid.x); break;
+    case FACTOR_LDL_SOLVE: ldl_solve(t, gid.y, gid.x); break;
     default: eig_rows(t, gid.x, gid.y); break;  // FACTOR_EIG_ROWS
     }
 }
