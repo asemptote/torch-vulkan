@@ -635,3 +635,82 @@ double hyp_cr64(double x, int kind)
 double sinh_cr64(double x) { return hyp_cr64(x, 0); }
 double cosh_cr64(double x) { return hyp_cr64(x, 1); }
 double tanh_cr64(double x) { return hyp_cr64(x, 2); }
+
+// ---------------------------------------------------------------- erf
+
+// erf x (M210), as erf_cr32 (M149) in double-double and triple-double. For
+// a = |x|:
+// - a > 5.9215872 (0x4017afb48dc96626, the largest a with erf a below
+//   1 - 2^-54): 1;
+// - a < 2^-27: (2/sqrt(pi)) a (1 - a^2/3), and a^4/10 on the slow path,
+//   with a = m 2^e so that subnormal results round as the rest;
+// - otherwise erf's Taylor series at the nearest c = i/8 (|t| = |a - c| <=
+//   1/16, t exact), term k under about 2^(-5.5 k) of the result: fast path
+//   f_16..f_8 in double, f_7..f_0 double-double (about 2^-80); slow path
+//   f_26..f_18 in double, f_17..f_8 double-double, f_7..f_0 triple-double
+//   (about 2^-135). CR64_ERF holds each i's 53 doubles: triples for k <= 7
+//   (at 3k), pairs for 8..17 (at 24 + 2(k - 8)), doubles for 18..26 (at 44 +
+//   k - 18).
+double erf_cr64(double x)
+{
+    if (isnan(x)) return x + x;
+    double a = abs(x);
+    double r;
+    bool ok;
+    if (a > 5.9215871957945065l)  // (0x4017afb48dc96626)
+        r = 1.0l;
+    else if (a < 7.450580596923828125e-9l)  // a < 2^-27: the next term, a^4/10, under 2^-108
+    {
+        if (a == 0.0l) return x;
+        // a = m 2^e, m in [1, 2) (subnormal a scaled by 2^53 first, exactly)
+        bool sub = a < 2.2250738585072014e-308l;
+        uint64_t ab = bit_cast<uint64_t>(sub ? a * 9007199254740992.0l : a);
+        int e = int(ab >> 52) - 1023 - (sub ? 53 : 0);
+        double m = bit_cast<double>((ab & 0x000fffffffffffffull) | 0x3ff0000000000000ull);
+        double a2 = a * a;  // (under 2^-54; 0 for the smallest a, where it no longer matters)
+        double2 y = dd_mul(dd_mul(cr64_d2(CR64_ERF[3], CR64_ERF[4]), double2(m, 0.0l)),
+                           cr64_two_sum(1.0l, -a2 * 0.33333333333333331l));
+        r = cr64_round(double3(y.x, y.y, 0.0l), e, 5.29395592033937977e-23l, ok);  // 2^-74
+        if (!ok)
+        {
+            double3 q = td_mul(td_of(cr64_two_prod(a, a)), cr64_inv_k(3));  // a^2 / 3
+            double3 w = td_add(td_add(double3(1.0l, 0.0l, 0.0l), -q), double3((a2 * a2) * 0.10000000000000001l, 0.0l, 0.0l));
+            double3 yt = td_mul(td_mul(cr64_d3(CR64_ERF[3], CR64_ERF[4], CR64_ERF[5]), double3(m, 0.0l, 0.0l)), w);
+            r = cr64_round(yt, e, 0.0l, ok);
+        }
+    }
+    else
+    {
+        // the nearest i/8, from a 16 (exact), as in erf_cr32
+        int i = (int(a * 16.0l) + 1) >> 1;
+        double t = a - double(i) * 0.125l;
+        int b = 53 * i;
+        double p = cr64_d(CR64_ERF[b + 40]);  // f_16's hi
+        [ForceUnroll]
+        for (int k = 15; k >= 8; k--)
+            p = cr64_d(CR64_ERF[b + 24 + 2 * (k - 8)]) + t * p;
+        double2 y = double2(p, 0.0l);
+        [ForceUnroll]
+        for (int k = 7; k >= 0; k--)
+            y = dd_add(cr64_d2(CR64_ERF[b + 3 * k], CR64_ERF[b + 3 * k + 1]), dd_mul(y, double2(t, 0.0l)));
+        r = cr64_round_any(y, 5.29395592033937977e-23l, ok);  // 2^-74
+        if (!ok)
+        {
+            double pt = cr64_d(CR64_ERF[b + 52]);
+            [ForceUnroll]
+            for (int k = 25; k >= 18; k--)
+                pt = cr64_d(CR64_ERF[b + 44 + k - 18]) + t * pt;
+            double2 d = double2(pt, 0.0l);
+            [ForceUnroll]
+            for (int k = 17; k >= 8; k--)
+                d = dd_add(cr64_d2(CR64_ERF[b + 24 + 2 * (k - 8)], CR64_ERF[b + 25 + 2 * (k - 8)]), dd_mul(d, double2(t, 0.0l)));
+            double3 yt = td_of(d);
+            [ForceUnroll]
+            for (int k = 7; k >= 0; k--)
+                yt = td_add(cr64_d3(CR64_ERF[b + 3 * k], CR64_ERF[b + 3 * k + 1], CR64_ERF[b + 3 * k + 2]),
+                            td_mul(yt, double3(t, 0.0l, 0.0l)));
+            r = cr64_round3(yt.x, yt.y, yt.z);
+        }
+    }
+    return x < 0.0l ? -r : r;
+}

@@ -487,7 +487,8 @@ double m_asinh(double x) { return asinh64(x); }
 double m_acosh(double x) { return acosh64(x); }
 double m_atanh(double x) { return atanh64(x); }
 double m_erf(double x) { return erf64(x); }
-double m_erf_cr(double x) { return erf64(x); }  // (float64: not yet correctly rounded)
+// (correctly rounded, M210; m_erf stays for the backward kernels)
+[noinline] double m_erf_cr(double x) { return erf_cr64(x); }
 double m_erfc_cr(double x) { return erfc64(x); }
 double m_erfc(double x) { return erfc64(x); }
 double m_erfinv(double x) { return erfinv64(x); }
