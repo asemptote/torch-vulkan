@@ -47,7 +47,20 @@ incomplete gamma functions' asymptotic series), keep the old float erfc
 
 ## Checks
 
-CHECKS
+On the AMD Radeon (Windows), unless stated:
+
+- every float32 input (`tools/dev/cr32_check.py erfc`, all 256 chunks):
+  0 wrong. The reference is the CPU's float64 `math.erfc` rounded to
+  float32, with mpmath deciding the 692 inputs near a rounding boundary.
+  erf, now sharing the body, was checked again the same way: 0 wrong;
+- the slow paths alone (both rounding-test bounds set to 1): `test_cr32.py
+  -k erf` passes, and every input from 0x30000000 to 0x4fffffff and from
+  0xb0000000 to 0xcfffffff is correct for erfc (all of both series, both
+  saturations and the subnormal results), and the former for erf;
+- HD530
+- `test_cr32.py` samples erfc on either side of 1/2, where it reaches 2
+  and 0, and around its smallest normal result (x = 9.1945), with the
+  ends of the ranges as edge cases.
 
 ## Speed and first use
 
