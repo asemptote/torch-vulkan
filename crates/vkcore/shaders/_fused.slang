@@ -252,7 +252,7 @@ float compare(uint code, float a, float b)
 
 
 #if defined(PROG_spec)
-// The program's structure as specialisation constants (docs/log/M200): the
+// The program's structure as specialisation constants (docs/log/M208): the
 // pipeline is specialised to one program, its op loop unrolled, so the
 // driver folds each op's dispatch and register numbers into straight-line
 // code. The words in memory still give the ops' scalars (ALPHA, BETA,
@@ -324,10 +324,13 @@ void fused_element(uint i, inout float r[REGS])
             r[k] = load_input(k, e);
         }
     }
-    [ForceUnroll]
-    for (uint o = 0; o < MAX_OPS; ++o)
+    // (a loop over the program's ops, unrolled by the driver (the hint): its
+    // bounds are specialisation constants, so it folds each op's dispatch;
+    // unrolled here instead, every one of MAX_OPS slots costs compile time
+    // in the driver, dead or not)
+    [unroll]
+    for (uint o = nconst; o < nops; ++o)
     {
-        if (o >= nconst && o < nops)
         {
             uint w = spec_op(o);
             uint kind = w & 7u, code = (w >> 3) & 127u;

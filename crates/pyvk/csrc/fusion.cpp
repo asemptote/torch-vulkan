@@ -69,7 +69,7 @@ std::vector<uint32_t> op_set(at::IntArrayRef program) {
 }
 
 // Whether fused kernels run specialised to their whole program (PROG=spec,
-// docs/log/M200) rather than interpreting it (PROG=interp):
+// docs/log/M208) rather than interpreting it (PROG=interp):
 // TORCH_VK_FUSED_SPEC=0 interprets.
 bool specialise() {
   static const bool on = [] {
