@@ -62,16 +62,16 @@ Residuals |A X - B| / (|A| |X| n eps) (max norms) through `ldl_solve` on
 the CPU from the factors, worst of each dtype over those 48 cases, LDL →
 blocked:
 
-| dtype | HD 530 | AMD iGPU (blocked) |
+| dtype | HD 530 | AMD iGPU |
 |---|--:|--:|
-| float32 | 0.21 → 0.23 | 0.29 |
-| float64 | 0.34 → 0.22 | 0.36 |
-| complex64 | 0.73 → 0.90 | 0.97 |
-| complex128 | 0.87 → 0.73 | 0.95 |
+| float32 | 0.21 → 0.23 | 0.28 → 0.35 |
+| float64 | 0.34 → 0.22 | 0.28 → 0.30 |
+| complex64 | 0.73 → 0.90 | 0.84 → 1.02 |
+| complex128 | 0.87 → 0.73 | 0.89 → 1.09 |
 
-The same size of error either way, under one n eps. (The AMD iGPU's
-column is from the blocked route before the strips below; its LDL column
-and a rerun with the strips are pending, below.)
+The same size of error either way, about one n eps. (The right-hand sides
+are not seeded, so the worst case moves a little from run to run. The AMD
+iGPU's column is of this branch's last commit, with the strips.)
 
 ## The trailing update
 
@@ -151,8 +151,11 @@ estimate: four 1024 x 1024 matrices in one dispatch took 676 ms in float32,
 and the device was lost (it recovered); later series took 751 to 1171 ms.
 Since then each tree builds in its own target directory, each build is
 checked to be the tree's own before any run, and every result records its
-build's commit and time. The AMD iGPU's tests, residuals and timings with
-the strips wait for that GPU to be cleared for use.
+build's commit and time. With the GPU cleared, the AMD iGPU's tests,
+residuals (above) and full suite ran on this branch's last commit, its
+route checked first (100 rows on LDL's kernel, 300 on the panels). Its
+timings with the strips are still to come: the machine's CPU was busy
+with a virus scanner, which made timings there unreliable.
 
 ## Left for later
 
