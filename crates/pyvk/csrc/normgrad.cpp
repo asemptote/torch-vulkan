@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 
 namespace vk {
@@ -84,6 +85,24 @@ int64_t batch_parts(int64_t K, int64_t O, int64_t L) {
 int64_t cols_parts(int64_t K, int64_t O) {
   int64_t blocks = (O + 63) / 64;
   return std::clamp<int64_t>((512 + blocks - 1) / blocks, 1, std::max<int64_t>(1, K / 64));
+}
+
+// Workgroups for the element-wise launches (NORMGRAD_AFFINE, _APPLY_BN,
+// _APPLY_GN): each thread takes about `per` elements, a grid apart,
+// finding its first element's channel with divisions and the rest's by
+// steps, so that the divisions are not made for every element (M231).
+// TORCH_VK_NORM_PER=n forces n.
+int64_t elementwise_groups(int64_t total) {
+  static const int64_t forced = [] {
+    const char* e = std::getenv("TORCH_VK_NORM_PER");
+    int64_t n = e ? std::atoll(e) : 0;
+    return n >= 1 && n <= 64 ? n : 0;
+  }();
+  // (Intel: 8, measured on the HD 530, where one a thread left the launches
+  // at two thirds of the bandwidth; AMD was as fast or faster with 1)
+  VK_PER_DEVICE(int64_t, measured, vkt_vendor_id() == 0x8086 ? 8 : 1);
+  int64_t per = forced != 0 ? forced : measured;
+  return std::clamp<int64_t>((total + 256 * per - 1) / (256 * per), 1, kMaxGroups);
 }
 
 // NORMGRAD_STATS_PART over P parts of the batch into scratch, then
@@ -204,7 +223,7 @@ at::Tensor apply(uint32_t op, const at::Tensor& x, const at::Tensor& g, const at
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
-  int64_t groups = std::clamp<int64_t>((K * O * L + 255) / 256, 1, kMaxGroups);
+  int64_t groups = elementwise_groups(K * O * L);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x), {op, center.defined() ? 1u : 0u, train ? 1u : 0u, 0u}, p,
            static_cast<uint32_t>(groups));
@@ -469,7 +488,7 @@ at::Tensor slice_affine(const at::Tensor& x3, const at::Tensor& a, const at::Ten
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
-  int64_t groups = std::clamp<int64_t>((K * O * L + 255) / 256, 1, kMaxGroups);
+  int64_t groups = elementwise_groups(K * O * L);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x3), {op::NORMGRAD_AFFINE, 0u, 1u}, p, static_cast<uint32_t>(groups));
   return out;
