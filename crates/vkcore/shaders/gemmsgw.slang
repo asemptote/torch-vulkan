@@ -41,13 +41,13 @@ groupshared float Bs[BS_MAX];
 
 // Thread t's values of B's block at k0 (zeros past k and n) into pre:
 // row k0 + r, columns c, c + WG / S, ...
-void stage_load<let S : int, let NR : int>(uint r, uint c, uint k0, uint col0, inout float pre[PS])
+// (bn, bl): row k0 + r's sample and position, advanced by the caller.
+void stage_load<let S : int, let NR : int>(uint r, uint c, uint k0, uint col0, uint bn, uint bl, inout float pre[PS])
 {
     const uint CN = S * NR, E = S * CN / WG;
     uint k = k0 + r;
     bool kin = k < p.k;
-    uint n = kin ? k / p.L : 0u;
-    uint base = n * p.n * p.L + (k - n * p.L);
+    uint base = bn * p.n * p.L + bl;
     [ForceUnroll]
     for (uint i = 0; i < E; i++)
     {
@@ -84,20 +84,31 @@ void run<let S : int, let NR : int, let MR : int>(uint t, uint lane, uint2 grp, 
             acc[i][j] = 0;
     uint sr = t % uint(S), sc = t / uint(S);
     float pre[PS];
+    // k's sample and position for B's row (bn, bl) and this lane's A (na,
+    // oh, ow): divided once here, then advanced by S per block (no
+    // divisions in the loop)
+    uint kb = klo + sr, bn = kb / p.L, bl = kb - bn * p.L;
+    uint ka0 = klo + lane, na = ka0 / p.L, la = ka0 - na * p.L;
+    uint oh = la / p.OW, ow = la - oh * p.OW;
     if (PREFETCH != 0 && klo < khi)
-        stage_load<S, NR>(sr, sc, klo, col0, pre);
-    uint HW = p.H * p.W;
+        stage_load<S, NR>(sr, sc, klo, col0, bn, bl, pre);
+    uint HW = p.H * p.W, OH = p.L / p.OW;
     for (uint k0 = klo; k0 < khi; k0 += S)
     {
         if (PREFETCH == 0)
-            stage_load<S, NR>(sr, sc, k0, col0, pre);
+        {
+            stage_load<S, NR>(sr, sc, k0, col0, bn, bl, pre);
+            bl += S;
+            while (bl >= p.L)
+            {
+                bl -= p.L;
+                bn++;
+            }
+        }
         stage_store<S, NR>(sr, sc, pre);
-        // A: this lane's k = (n, oh, ow) once, then its MR rows (c, kh, kw)
+        // A: this lane's k = (n, oh, ow), then its MR rows (c, kh, kw)
         uint ka = k0 + lane;
         bool kin = ka < khi;
-        uint na = kin ? ka / p.L : 0u;
-        uint la = ka - na * p.L;
-        uint oh = la / p.OW, ow = la - oh * p.OW;
         int ih0 = int(oh) * p.sh - p.ph, iw0 = int(ow) * p.sw - p.pw;
         uint xbase = na * p.C * HW;
         float av[MR];
@@ -112,9 +123,28 @@ void run<let S : int, let NR : int, let MR : int>(uint t, uint lane, uint2 grp, 
             if (kin && row < p.m && ih >= 0 && ih < int(p.H) && iw >= 0 && iw < int(p.W))
                 av[i] = p.x[xbase + ci * HW + uint(ih) * p.W + uint(iw)];
         }
+        ow += S;
+        while (ow >= p.OW)
+        {
+            ow -= p.OW;
+            oh++;
+            if (oh == OH)
+            {
+                oh = 0;
+                na++;
+            }
+        }
         GroupMemoryBarrierWithGroupSync();
         if (PREFETCH != 0 && k0 + S < khi)
-            stage_load<S, NR>(sr, sc, k0 + S, col0, pre);
+        {
+            bl += S;
+            while (bl >= p.L)
+            {
+                bl -= p.L;
+                bn++;
+            }
+            stage_load<S, NR>(sr, sc, k0 + S, col0, bn, bl, pre);
+        }
         [ForceUnroll]
         for (int kk = 0; kk < S; kk++)
         {
