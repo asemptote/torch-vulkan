@@ -1,9 +1,11 @@
 // Element-wise ops fused into one kernel launch as the custom ops
 // torch_vulkan::fused_elementwise (shaders/fused.slang) and
 // torch_vulkan::fused_reduce (shaders/fused_reduce.slang: with a reduction
-// over the innermost elements), which torch.compile's backend "vk" puts in
-// place of runs of element-wise ops (python/torch_vulkan/_fusion.py;
-// docs/log/M151, M152).
+// over the innermost elements) and torch_vulkan::fused_row
+// (shaders/fused_row.slang: a reduction with element-wise ops on both
+// sides), which torch.compile's backend "vk" puts in place of runs of
+// element-wise ops (python/torch_vulkan/_fusion.py; docs/log/M151, M152,
+// M251).
 
 #include "vk.h"
 
@@ -111,15 +113,16 @@ std::vector<uint32_t> program_spec(at::IntArrayRef program, int64_t red_reg) {
   return spec;
 }
 
-// The parts of a launch both ops share: checks, outputs (nout tensors of
-// `sizes`, dtype, plus `reduced` if defined), the inputs as the kernel reads
-// them, and the push constants; then `launch(kernel name, specialisation
-// constants, params)`.
+// The parts of a launch the ops share: checks, outputs (nout tensors of
+// `sizes`, dtype, plus one of `reduced_sizes` if `reduce`; for fused_row,
+// output k has `reduced_sizes` where `where[k]` is 2), the inputs as the
+// kernel reads them, and the push constants; then `launch(kernel name,
+// specialisation constants, params)`. (fused_row has only the slots kernel.)
 template <typename F>
 std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::TensorList inputs, at::IntArrayRef program,
                                   at::IntArrayRef sizes, int64_t nout, at::ScalarType dtype,
                                   at::IntArrayRef reduced_sizes, bool reduce, int64_t red_reg, int64_t kernel_choice,
-                                  F&& launch) {
+                                  F&& launch, at::IntArrayRef where = {}) {
   int64_t ninputs = static_cast<int64_t>(inputs.size());
   TORCH_CHECK(static_cast<int64_t>(program.size()) >= kOpWords && program[0] == ninputs && program[2] == nout &&
                   program[1] >= 0 && program[1] <= kMaxOps &&
@@ -132,7 +135,10 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
   TORCH_CHECK(is_vk(inputs[0]), op, ": the inputs are vk tensors");
   auto options = inputs[0].options().dtype(dtype);
   std::vector<at::Tensor> outs;
-  for (int64_t k = 0; k < nout; ++k) outs.push_back(at::empty(sizes, options));
+  for (int64_t k = 0; k < nout; ++k) {
+    bool row = k < static_cast<int64_t>(where.size()) && where[k] == 2;
+    outs.push_back(at::empty(row ? reduced_sizes : sizes, options));
+  }
   if (reduce) outs.push_back(at::empty(reduced_sizes, options));
   int64_t n = c10::multiply_integers(sizes);
   TORCH_CHECK(n < kKernelOffsets, op, ": ", n, " elements are more than a kernel addresses");
@@ -165,7 +171,7 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
   const at::Tensor& words = uploaded(program, inputs[0].device());
   p.prog = gpu_address(words);
   p.n = static_cast<uint32_t>(n);
-  switch (fused_kernel(kernel_choice)) {
+  switch (where.empty() ? fused_kernel(kernel_choice) : 3) {
     case 1: launch(std::string(kernel) + label + "_interp", op_set(program), p); break;
     case 2: launch(std::string(kernel) + label + "_spec", program_spec(program, red_reg), p); break;
     default: launch(std::string(kernel) + label + "_slots", program_spec(program, red_reg), p); break;
@@ -209,6 +215,56 @@ std::vector<at::Tensor> fused_reduce(at::TensorList inputs, at::IntArrayRef prog
                    });
 }
 
+// A row program (shaders/fused_row.slang): `row` is (red_reg, kind,
+// red_dst, p_end, s_end, in_p, in_s, in_e, round_mask, len): register red_reg
+// of the prologue (ops nconst .. p_end) reduced over rows of `len`
+// innermost elements (kind 0 sum, 1 mean, 2 maximum) into register
+// red_dst; ops p_end .. s_end once per row, then the registers in
+// round_mask rounded to the dtype; the epilogue (ops s_end ..) per element.
+// in_p, in_s and in_e: the inputs each phase reads (bit k: input k; the
+// scalar phase reads element `row` of each of its inputs, one per row).
+// Output k is made where `where[k]` says: 0 the epilogue, 1 the prologue
+// (both of `sizes`), 2 the row (of `row_sizes`).
+std::vector<at::Tensor> fused_row(at::TensorList inputs, at::IntArrayRef program, at::IntArrayRef sizes, int64_t nout,
+                                  at::ScalarType dtype, at::IntArrayRef row, at::IntArrayRef where,
+                                  at::IntArrayRef row_sizes) {
+  TORCH_CHECK(row.size() == 10,
+              "fused_row: row is (red_reg, kind, red_dst, p_end, s_end, in_p, in_s, in_e, round, len)");
+  int64_t red_reg = row[0], kind = row[1], red_dst = row[2], p_end = row[3], s_end = row[4], in_p = row[5],
+          in_s = row[6], in_e = row[7], round = row[8], len = row[9];
+  int64_t n = c10::multiply_integers(sizes);
+  TORCH_CHECK(len >= 1 && n % len == 0 && c10::multiply_integers(row_sizes) == n / len, "fused_row: rows of ", len,
+              " do not divide ", sizes, " into ", row_sizes);
+  TORCH_CHECK(red_reg >= 0 && red_reg < kRegs && red_dst >= 0 && red_dst < kRegs && kind >= 0 && kind <= 2,
+              "fused_row: register ", red_reg, " into ", red_dst, ", kind ", kind);
+  TORCH_CHECK(static_cast<int64_t>(program.size()) >= kOpWords && program[31] <= p_end && p_end <= s_end &&
+                  s_end <= program[1],
+              "fused_row: phases ", p_end, ", ", s_end, " do not fit the program");
+  TORCH_CHECK(in_p >= 0 && in_p < 256 && in_s >= 0 && in_s < 256 && in_e >= 0 && in_e < 256 && round >= 0 &&
+                  round < (1 << kRegs),
+              "fused_row: input or register masks out of range");
+  TORCH_CHECK(static_cast<int64_t>(where.size()) == nout, "fused_row: ", nout, " outputs, ", where.size(),
+              " places");
+  uint32_t places = 0;
+  for (int64_t k = 0; k < nout; ++k) {
+    TORCH_CHECK(where[k] >= 0 && where[k] <= 2, "fused_row: output ", k, " made in phase ", where[k]);
+    places |= static_cast<uint32_t>(where[k]) << (2 * k);
+  }
+  return run_fused(
+      "fused_row", "fused_row_", inputs, program, sizes, nout, dtype, row_sizes, false, red_reg, 3,
+      [&](const std::string& kernel, const std::vector<uint32_t>& base, FusedParams& p) {
+        std::vector<uint32_t> spec = base;
+        spec[10] = static_cast<uint32_t>(p_end | (s_end << 6) | (red_dst << 12) | (kind << 16) | (in_s << 20));
+        spec[11] = static_cast<uint32_t>(in_p | (in_e << 8)) | places << 16;
+        spec[12] = static_cast<uint32_t>(round);
+        uint32_t groups = static_cast<uint32_t>(std::clamp<int64_t>(n / len, 1, kMaxGroups));
+        p.stride = groups;
+        p.len = static_cast<uint32_t>(len);
+        dispatch(kernel, spec, p, groups);
+      },
+      where);
+}
+
 }  // namespace
 }  // namespace vk
 
@@ -219,10 +275,13 @@ TORCH_LIBRARY_FRAGMENT(torch_vulkan, m) {
         "-> Tensor[]");
   m.def("fused_reduce(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int reg, int kind, "
         "int[] reduced_sizes, int len, int kernel=0) -> Tensor[]");
+  m.def("fused_row(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int[] row, int[] where, "
+        "int[] row_sizes) -> Tensor[]");
 }
 
 TORCH_LIBRARY_IMPL(torch_vulkan, PrivateUse1, lib) {
   vk::DeviceLibrary m(lib);  // (each kernel with its tensors' device current)
   m.impl("fused_elementwise", &vk::fused_elementwise);
   m.impl("fused_reduce", &vk::fused_reduce);
+  m.impl("fused_row", &vk::fused_row);
 }

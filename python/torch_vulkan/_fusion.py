@@ -18,6 +18,7 @@ bfloat16, values are no longer rounded to 16 bits between the ops of a run,
 as with inductor's fusion on CUDA.
 """
 
+import copy
 import operator
 import os
 import struct
@@ -437,7 +438,23 @@ def fuse(gm):
         current.ops.append(op)
     renamed = {}  # (values of fused ops: the node that now gives each)
     made = 0
-    for run in runs:
+    rows = _row_triples(runs) if _row_fusion() else {}
+    done = set()  # (runs in a row program)
+    for i, run in enumerate(runs):
+        if id(run) in done:
+            continue
+        if i in rows:
+            a, s, e = rows[i]
+            # (E up to its first op whose value of another dtype is read
+            # outside it, as _replace would split it; the rest after)
+            head = _split_escaping(e, e.ops)[0]
+            if head and head[0] is e.ops[0]:
+                e_head, e_rest = copy.copy(e), copy.copy(e)
+                e_head.ops, e_rest.ops, e_rest.after = head, e.ops[len(head):], []
+                if _replace_row(gm, a, s, e_head, renamed):
+                    made += 1 + _replace(gm, e_rest, renamed)
+                    done.update(id(r) for r in rows[i] if r is not None)
+                    continue
         made += _replace(gm, run, renamed)
     if made:
         _erase_dead_expands(gm.graph)
@@ -472,15 +489,29 @@ def _reduction(node, run):
     return node, _REDUCTIONS[node.target], length
 
 
+def _split_escaping(run, ops):
+    """`ops` in pieces around the ops whose value, of another dtype than
+    the run's, is read outside the run (a comparison's mask saved for the
+    backward): those stay aten ops, and the pieces either side fuse."""
+    nodes = {op.node for op in run.ops}
+    pieces = [[]]
+    for op in ops:
+        if _val(op.node).dtype != run.dtype and any(u not in nodes for u in op.node.users):
+            pieces.append([])
+        else:
+            pieces[-1].append(op)
+    return [p for p in pieces if p] or [[]]
+
+
 def _replace(gm, run, renamed):
     made = 0
     if run.reduce is not None:
         if _emit(gm, run, run.ops, renamed, run.reduce):
             made, pieces = 1, []
         else:
-            pieces = [run.ops]  # (the reduction stays its own kernel)
+            pieces = _split_escaping(run, run.ops)  # (the reduction stays its own kernel)
     else:
-        pieces = [run.ops]
+        pieces = _split_escaping(run, run.ops)
     # (split in halves until each piece fits the kernel's limits)
     while pieces:
         ops = pieces.pop(0)
@@ -554,6 +585,261 @@ def _emit(gm, run, ops, renamed, reduce=None):
     return True
 
 
+
+
+# Row programs (shaders/fused_row.slang, docs/log/M251): a run ending in a
+# reduction over its rows ("A"), the run on the reduced value's shape that
+# follows it, if any ("S": RMSNorm's `+ eps` and rsqrt), and the run over
+# A's shape that reads them broadcast ("E": `x * r * w`), in one launch of
+# one program in three phases. Each phase's ops are the separate runs' own,
+# and the values the separate kernels stored are rounded where they stored
+# them, so the row kernel gives their bits. Opt-in until timed on both
+# GPUs: TORCH_VK_FUSED_ROW=1 (read when a graph is fused).
+
+def _row_fusion():
+    return os.environ.get("TORCH_VK_FUSED_ROW", "") == "1"
+
+
+def _row_triples(runs):
+    """{index of A: (A, S or None, E)} for each candidate row program."""
+    out = {}
+    for i, a in enumerate(runs):
+        if a.reduce is None or i + 1 >= len(runs):
+            continue
+        red_node = a.reduce[0]
+        rshape = tuple(_val(red_node).shape)
+        s, j = None, i + 1
+        if runs[j].key() == (rshape, a.dtype, a.device) and runs[j].reduce is None:
+            s, j = runs[j], j + 1
+        if j < len(runs) and runs[j].key() == a.key() and runs[j].reduce is None:
+            out[i] = (a, s, runs[j])
+    return out
+
+
+def _closure(ops, wanted, resolve):
+    """The ops of `ops` (in order) that values `wanted` need."""
+    by_node = {op.node: op for op in ops}
+    need, stack = set(), [x for x in wanted if x in by_node]
+    while stack:
+        x = stack.pop()
+        if x in need:
+            continue
+        need.add(x)
+        for y in by_node[x].operands:
+            y = resolve(y)
+            if isinstance(y, torch.fx.Node) and y in by_node:
+                stack.append(y)
+    return [op for op in ops if op.node in need]
+
+
+ROUND = 5  # (fused_row's epilogue: a value rounded to the dtype, shaders/_fused.slang)
+
+
+class _Rounded:
+    """The epilogue's copy of a prologue value, rounded to the dtype as the
+    separate kernels' store of it rounded it."""
+
+    def __init__(self, node):
+        self.node = node
+
+
+def _is_value(x):
+    return not isinstance(x, (bool, int, float))
+
+
+def _row_program(phases, inputs, red_node, reduced, outputs, carried):
+    """The op words (shaders/fused_row.slang) of `phases`, (prologue,
+    scalar, epilogue) lists of (key, kind, code, operands, params), reading
+    `inputs`: (words, output registers, constants, register reduced,
+    register of the reduced value, registers the epilogue reads from the
+    scalar phase), or None if they need more registers or ops than the
+    kernel has. `carried`: the scalar phase's values (and the reduced
+    value) the epilogue reads, whose registers it may not take."""
+    codes = _opcodes()
+    reg = {x: k for k, x in enumerate(inputs)}
+    consts, words = {}, []
+    for ops in phases:
+        for op in ops:
+            for x in op[3]:
+                if not _is_value(x):
+                    bits = _bits(x)
+                    if bits not in consts:
+                        consts[bits] = len(inputs) + len(consts)
+                        words.append([CONST, 0, consts[bits], 0, 0, 0, bits, 0, 0])
+    base = len(inputs) + len(consts)
+    if base > REGS:
+        return None
+    taken = set()  # (registers held from the scalar phase through the epilogue)
+    keep = set(outputs) | {reduced} | set(carried)
+    out_regs = {}
+
+    def phase(ops, first=None):
+        free = [r for r in range(REGS - 1, base - 1, -1) if r not in taken]
+        inside = {op[0] for op in ops} | ({first} if first is not None else set())
+        last = {}
+        for i, op in enumerate(ops):
+            for x in op[3]:
+                if _is_value(x) and x in inside:
+                    last[x] = i
+        if first is not None:
+            if not free:
+                raise _TooBig()
+            reg[first] = free.pop()
+        for i, (key, kind, code, operands, params) in enumerate(ops):
+            srcs = [reg[x] if _is_value(x) else consts[_bits(x)] for x in operands] + [0, 0, 0]
+            for x in {x for x in operands if _is_value(x)}:
+                if x in inside and last.get(x) == i and x not in keep:
+                    free.append(reg[x])
+            if not free:
+                raise _TooBig()
+            dst = free.pop()
+            reg[key] = dst
+            params = [float(q) for q in params] + [0.0, 0.0, 0.0]
+            words.append([kind, 0 if code is None else codes[code], dst, srcs[0], srcs[1], srcs[2],
+                          _bits(params[0]), _bits(params[1]), _bits(params[2])])
+        for o in outputs:
+            if o in inside and o not in out_regs:  # (the epilogue's copy of a prologue output is not it)
+                out_regs[o] = reg[o]
+
+    p_ops, s_ops, e_ops = phases
+    try:
+        phase(p_ops)
+        red_reg = reg[reduced]
+        phase(s_ops, first=red_node)
+        held = [reg[x] for x in carried]
+        taken.update(held)
+        red_dst = reg[red_node]
+        phase(e_ops)
+    except _TooBig:
+        return None
+    if len(words) > MAX_OPS:
+        return None
+    return words, [out_regs[o] for o in outputs], len(consts), red_reg, red_dst, held
+
+
+def _replace_row(gm, a, s, e, renamed):
+    """A, S and E as one fused_row call, if they fit; True if replaced."""
+    def resolve(x):
+        return renamed.get(x, x) if isinstance(x, torch.fx.Node) else x
+
+    def plain(op, operands=None):
+        return (op.node, op.kind, op.code, [resolve(x) for x in (op.operands if operands is None else operands)],
+                op.params)
+
+    if a.dtype != torch.float32 and not _native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[a.dtype]:
+        return False  # (no 16-bit storage: its kernels run on float32 copies, unrounded between them)
+    red_node, kind, length = a.reduce
+    reduced = resolve(red_node.args[0])
+    s_ops = s.ops if s is not None else []
+    a_nodes = {op.node for op in a.ops}
+    s_nodes = {op.node for op in s_ops}
+    e_nodes = {op.node for op in e.ops}
+    scalars = {red_node} | s_nodes
+    rows = _val(red_node).numel()
+    users_inside = a_nodes | scalars | e_nodes
+
+    def inside(u):  # (a reader of the row's, or an expand only they read)
+        return u in users_inside or (u.target is _EXPAND and all(v in users_inside for v in u.users))
+
+    def read_outside(x):
+        return [u for u in x.users if not inside(u)]
+    e_reads = {resolve(x) for op in e.ops for x in op.operands}
+    carried = [x for x in [red_node] + [op.node for op in s_ops] if x in e_reads]
+    from_a = [op.node for op in a.ops if op.node in e_reads]
+    if not carried and not from_a:
+        return False  # (nothing of the row's in the epilogue: nothing gained)
+    # the prologue: what the reduction and the outputs read; the epilogue
+    # recomputes the prologue values it reads, rounded as their store was
+    p_out = [op.node for op in a.ops if read_outside(op.node)]
+    p_ops = [plain(op) for op in _closure(a.ops, [reduced] + p_out, resolve)]
+    rounded = {x: _Rounded(x) for x in from_a}
+    e_ops = [plain(op) for op in _closure(a.ops, from_a, resolve)]
+    e_ops += [(rounded[x], ROUND, None, [x], ()) for x in from_a]
+    e_ops += [plain(op, [rounded.get(resolve(x), x) for x in op.operands]) for op in e.ops]
+    s_list = [plain(op) for op in s_ops]
+    s_out = [x for x in [red_node] + [op.node for op in s_ops] if read_outside(x)]
+    e_out = [op.node for op in e.ops if read_outside(op.node)]
+    outputs = e_out + p_out + s_out
+    where = [0] * len(e_out) + [1] * len(p_out) + [2] * len(s_out)
+    if not outputs or len(outputs) > MAX_OUTPUTS:
+        return False
+    inputs, used = [], {0: set(), 1: set(), 2: set()}
+    insides = {0: a_nodes, 1: scalars, 2: a_nodes | e_nodes | scalars | set(rounded.values())}
+    for ph, ops in ((0, p_ops), (1, s_list), (2, e_ops)):
+        for op in ops:
+            for x in op[3]:
+                if not _is_value(x) or x in insides[ph]:
+                    continue
+                if x in users_inside:
+                    return False  # (a value of the row read where it is not made)
+                if x not in inputs:
+                    inputs.append(x)
+                used[ph].add(inputs.index(x))
+    if not inputs or len(inputs) > MAX_INPUTS:
+        return False
+    if any(_val(x).dtype != a.dtype for x in inputs + outputs):
+        return False
+    modes = [_input_mode(_val(x), a.shape) for x in inputs]
+    if any(m is None for m in modes):
+        return False
+    for k in used[1]:
+        # (one element per row, broadcast along it, or one in all)
+        if not (modes[k][0] == 1 or (modes[k][0] == 2 and modes[k][1] == length and modes[k][2] == rows)):
+            return False
+    program = _row_program((p_ops, s_list, e_ops), inputs, red_node, reduced, outputs, carried)
+    if program is None:
+        return False
+    op_words, out_regs, nconst, red_reg, red_dst, held = program
+    pad = [0] * (MAX_INPUTS - len(inputs))
+    words = [len(inputs), len(op_words), len(outputs)] + out_regs + [0] * (MAX_OUTPUTS - len(out_regs))
+    words += [m[0] for m in modes] + pad + [m[1] for m in modes] + pad + [m[2] for m in modes] + pad + [nconst]
+    for w in op_words:
+        words += w
+    p_end = nconst + len(p_ops)
+    s_end = p_end + len(s_list)
+    mask = [sum(1 << k for k in used[ph]) for ph in (0, 1, 2)]
+    round_mask = sum(1 << r for r in set(held))
+    row = [red_reg, kind, red_dst, p_end, s_end, mask[0], mask[1], mask[2], round_mask, length]
+    # (after the epilogue's last op: every input is made before it, and
+    # every reader of an output after it)
+    graph = gm.graph
+    order = {n: i for i, n in enumerate(graph.nodes)}
+    last = e.ops[-1].node
+    for o in outputs:
+        if any(order[u] <= order[last] for u in read_outside(o)):
+            return False
+    with graph.inserting_after(last):
+        call = graph.call_function(torch.ops.torch_vulkan.fused_row.default,
+                                   (inputs, words, list(a.shape), len(outputs), a.dtype, row, where,
+                                    list(_val(red_node).shape)))
+    after = call
+    for k, o in enumerate(outputs):
+        with graph.inserting_after(after):
+            g = graph.call_function(operator.getitem, (call, k))
+        g.meta["val"] = _val(o)
+        o.replace_all_uses_with(g, delete_user_cb=lambda u: not inside(u))
+        renamed[o] = g
+        after = g
+    def erase(node):  # (and the expands of it only the row read)
+        for u in list(node.users):
+            if u.target is _EXPAND and not u.users:
+                graph.erase_node(u)
+        graph.erase_node(node)
+
+    for op in reversed(e.ops):
+        erase(op.node)
+    for op in reversed(s_ops):
+        erase(op.node)
+    erase(red_node)
+    for op in reversed(a.ops):
+        erase(op.node)
+    for run in (a, s, e):
+        if run is not None:
+            for node in run.after:
+                node.args[0].append(node)
+    return True
+
+
 def _compiler(gm, example_inputs):
     fuse(gm)
     return make_boxed_func(gm.forward)
@@ -614,3 +900,8 @@ def _fused_elementwise_fake(inputs, program, sizes, nout, dtype, kernel=0):
 def _fused_reduce_fake(inputs, program, sizes, nout, dtype, reg, kind, reduced_sizes, length, kernel=0):
     return [inputs[0].new_empty(sizes, dtype=dtype) for _ in range(nout)] + [inputs[0].new_empty(reduced_sizes,
                                                                                                  dtype=dtype)]
+
+
+@torch.library.register_fake("torch_vulkan::fused_row")
+def _fused_row_fake(inputs, program, sizes, nout, dtype, row, where, row_sizes):
+    return [inputs[0].new_empty(row_sizes if w == 2 else sizes, dtype=dtype) for w in where]
