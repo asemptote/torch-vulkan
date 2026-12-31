@@ -1148,6 +1148,49 @@ def test_16bit_reductions_to_float32(dtype):
         assert torch.equal(got.cpu(), r.cpu())
 
 
+ELEMENTWISE_SCRIPT = """
+import sys, torch, torch.nn.functional as F, torch_vulkan
+out = []
+for dtype in (torch.float32, torch.bfloat16):
+    for shape in [(2, 3, 1, 1), (3, 5, 7, 1), (5, 3, 17, 19), (4, 64, 14, 14), (2, 37, 9, 9), (1, 1, 513, 1)]:
+        g = torch.Generator().manual_seed(len(out))
+        x = torch.randn(shape, generator=g).to(dtype).to("vk")
+        gy = torch.randn(shape, generator=g).to(dtype).to("vk")
+        c = shape[1]
+        w, b = torch.randn(c, generator=g).to("vk"), torch.randn(c, generator=g).to("vk")
+        rm, rv = torch.randn(c, generator=g).to("vk"), torch.rand(c, generator=g).to("vk") + 0.5
+        y, m, i = torch.ops.aten.native_batch_norm(x, w, b, rm, rv, True, 0.1, 1e-5)
+        out += [y, torch.ops.aten.native_batch_norm(x, w, b, rm, rv, False, 0.1, 1e-5)[0]]
+        for train in (True, False):
+            out += [t for t in torch.ops.aten.native_batch_norm_backward(gy, x, w, rm, rv, m, i, train, 1e-5,
+                                                                         [True, True, True]) if t is not None]
+        if x.numel() // shape[0] >= 4:
+            xg = x.float().requires_grad_()
+            F.group_norm(xg, 1, w, b).backward(gy.float())
+            out.append(xg.grad)
+torch.save([t.cpu() for t in out], sys.argv[1])
+"""
+
+
+@pytest.mark.parametrize("per", [3, 8, 16])
+def test_norm_elementwise_per_thread(per, tmp_path):
+    # batch norm's and group norm's element-wise launches (NORMGRAD_AFFINE,
+    # _APPLY_BN, _APPLY_GN) with several elements a thread
+    # (TORCH_VK_NORM_PER, M231) give the bits that one a thread gives: the
+    # same arithmetic per element, in subprocesses
+    files = []
+    for n in (1, per):
+        path = str(tmp_path / f"per{n}.pt")
+        out = subprocess.run([sys.executable, "-c", ELEMENTWISE_SCRIPT, path],
+                             env=dict(os.environ, TORCH_VK_NORM_PER=str(n)), capture_output=True, text=True,
+                             timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        files.append(torch.load(path))
+    assert len(files[0]) == len(files[1])
+    for a, b in zip(*files):
+        assert torch.equal(a, b) or (a.isnan().any() and torch.equal(a.nan_to_num(), b.nan_to_num()))
+
+
 @pytest.mark.parametrize("shape", [(2, 3, 1, 1), (3, 5, 7, 1), (2, 4, 16, 16), (5, 3, 17, 19), (2, 2, 300, 3),
                                    (300, 2, 1, 1), (1, 1, 513, 1)], ids=str)
 def test_norm_kernels_walk_every_element(shape):
