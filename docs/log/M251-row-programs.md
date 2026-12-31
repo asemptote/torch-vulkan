@@ -34,13 +34,20 @@ stored and the next loaded:
 - the reduced value, before the scalar phase reads it;
 - each scalar-phase value the epilogue reads (the `S_ROUND` register
   mask);
-- each prologue value the epilogue reads (RMSNorm's backward reads
-  `g * w * x` from the reducing run): the epilogue recomputes it from
-  the inputs with the prologue's own ops, then rounds it.
+- each prologue value the epilogue reads. If the prologue stores it
+  anyway (softmax's `exp`, saved for the backward), the epilogue reads
+  it back from that output: the same thread stored that element in the
+  prologue, so program order makes the store visible without a barrier,
+  and the load rounds it as the separate kernels' did. Otherwise
+  (RMSNorm's backward reads `g * w * x` from the reducing run, which
+  nothing else keeps) the epilogue recomputes it from the inputs with
+  the prologue's own ops, then rounds it: the same ops on the same
+  loaded inputs give the value the prologue had, and a few ops an
+  element cost less than storing and loading a full-shape tensor.
 
-Recomputing is the same ops on the same loaded inputs, so it gives the
-value the prologue had; it costs the epilogue a few ops a element and
-saves storing and reloading a full-shape tensor.
+The first version recomputed in both cases, and softmax was 18 to 25%
+slower with row programs than without on the HD 530: a correctly
+rounded `exp` an element costs more than the load it saves.
 
 The ops themselves are the separate kernels' ops (the same slots, the
 same functions), in the same order.
