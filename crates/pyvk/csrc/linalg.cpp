@@ -328,15 +328,15 @@ std::string gemv_choice() {
 }  // namespace
 
 bool broadcast_bmm_in_place(int64_t n) {
-  // (mode 2: by n; on the HD 530 a batch of products of n = 196 columns ran
-  // as fast as the side-by-side product's three launches, and from 784
-  // 1.3-2.2 times as fast, M244)
+  // (mode 2: by n; on the HD 530 1 x 1 convolutions over 7 x 7 positions
+  // (n = 49) ran as fast or faster so, and over 56 x 56 1.3-2.2 times as
+  // fast; much fewer columns than a tile's 64 waste most of it, M244)
   VK_PER_DEVICE(int, mode, [] {
     const char* env = std::getenv("TORCH_VK_BCAST_BMM");
     if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) return env[0] - '0';
     return vkt_vendor_id() == 0x8086 ? 2 : 0;
   }());
-  return mode == 1 || (mode == 2 && n >= 256);
+  return mode == 1 || (mode == 2 && n >= 48);
 }
 
 bool coop_matmul16(at::ScalarType t) {
