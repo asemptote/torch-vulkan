@@ -88,9 +88,9 @@ in float64.
 ## Timings
 
 `ldl_factor_ex` on random symmetric matrices, ms, best of 5 after a
-warm-up (3 from 1024 rows), best of 2 rounds, LDL → blocked. The HD 530's
-run is of this branch's last commit; the AMD iGPU's, of an earlier one
-with the same kernels but the trailing update as one square (below). LDL was not
+warm-up (3 from 1024 rows), best of 2 rounds, LDL → blocked, both of this
+branch's last commit (the AMD iGPU's with the machine otherwise idle: no
+builds running and its CPU 1 to 8% busy at the start of each run). LDL was not
 run from 1024 rows: on the HD 530 it takes 580 ms and more there (above),
 and on the AMD iGPU an estimate from 512 rows (56 ms, times 8) gives about
 450 ms, near the 500 ms limit for one dispatch.
@@ -112,29 +112,30 @@ HD 530:
 | 4 | 1024 | - → 134 | - → 228 |
 | 1 | 2048 | - → 259 | - → 440 |
 
-AMD iGPU (before the strips; the rerun with them is pending, below):
+AMD iGPU:
 
 | B | n | float32 | float64 |
 |--:|--:|---|---|
-| 256 | 64 | 3.82 → 6.14 | 7.44 → 8.73 |
-| 1 | 128 | 2.21 → 1.12 | 2.65 → 1.47 |
-| 16 | 128 | 3.17 → 2.05 | 5.07 → 3.21 |
-| 256 | 128 | 38.3 → 32.6 | 62.5 → 76.6 |
-| 1 | 256 | 8.63 → 2.92 | 10.4 → 3.48 |
-| 16 | 256 | 19.4 → 10.8 | 24.9 → 17.3 |
-| 64 | 256 | 90.4 → 71.3 | 105 → 98.9 |
-| 1 | 512 | 56.1 → 8.16 | 63.4 → 11.4 |
-| 8 | 512 | 88.6 → 25.4 | 111 → 45.2 |
-| 1 | 1024 | - → 29.6 | - → 46.6 |
-| 4 | 1024 | - → 63.2 | - → 144 |
-| 1 | 2048 | - → 132 | - → 318 |
+| 256 | 64 | 2.63 → 9.89 | 6.00 → 11.9 |
+| 1 | 128 | 2.15 → 1.97 | 2.50 → 2.22 |
+| 16 | 128 | 7.18 → 2.87 | 7.93 → 4.11 |
+| 256 | 128 | 37.2 → 31.6 | 61.6 → 76.8 |
+| 1 | 256 | 8.63 → 2.69 | 10.5 → 3.54 |
+| 16 | 256 | 19.2 → 10.3 | 24.9 → 17.2 |
+| 64 | 256 | 90.4 → 71.1 | 105 → 98.9 |
+| 1 | 512 | 55.6 → 8.28 | 63.2 → 11.4 |
+| 8 | 512 | 88.5 → 24.7 | 111 → 43.1 |
+| 1 | 1024 | - → 30.3 | - → 46.5 |
+| 4 | 1024 | - → 61.2 | - → 130 |
+| 1 | 2048 | - → 132 | - → 289 |
 
-At 64 rows LDL is faster on both GPUs (up to 1.6 times): a panel's
+At 64 rows LDL is faster on both GPUs (up to 3.8 times, 256 matrices in
+float32 on the AMD iGPU): a panel's
 dispatches and products are fixed costs against LDL's one kernel. At 128
 rows the blocked route is ahead in most cases but behind for 256 matrices
-in float64 on the AMD iGPU (76.6 against 62.5 ms). From 256 rows it is
-faster for every batch on both GPUs: 1.06 to 3.0 times at 256 rows and 2.3
-to 6.9 times at 512. Hence the threshold of 256 rows, M220's, with no rule
+in float64 on the AMD iGPU (76.8 against 61.6 ms). From 256 rows it is
+faster for every batch on both GPUs: 1.06 to 3.2 times at 256 rows and 2.3
+to 6.7 times at 512. Hence the threshold of 256 rows, M220's, with no rule
 for the batch size: the one switch serves both.
 
 No dispatch in the runs above took more than 500 ms (no runtime warning).
@@ -154,8 +155,8 @@ checked to be the tree's own before any run, and every result records its
 build's commit and time. With the GPU cleared, the AMD iGPU's tests,
 residuals (above) and full suite ran on this branch's last commit, its
 route checked first (100 rows on LDL's kernel, 300 on the panels). Its
-timings with the strips are still to come: the machine's CPU was busy
-with a virus scanner, which made timings there unreliable.
+timings (above) waited for a quiet machine: its CPU had been busy with a
+virus scanner, which made timings there unreliable.
 
 ## Left for later
 
