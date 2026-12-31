@@ -802,9 +802,80 @@ at::Tensor dwconv_forward(const at::Tensor& x_in, const at::Tensor& w, const std
   return y;
 }
 
+// shaders/dw2d.slang's Params.
+struct Dw2dParams {
+  uint64_t x, w, y, bias;
+  uint32_t planes, C, H, W, Ho, Wo;
+  int32_t ph, pw;
+  uint32_t strips, gstride, total, pad_;
+};
+static_assert(sizeof(Dw2dParams) == 80, "must match shaders/dw2d.slang");
+
+// Whether 2-D depthwise convolutions take shaders/dw2d.slang (strips of
+// outputs, MODE 0's sums bit for bit) rather than dwconv.slang's MODE 0:
+// on Intel GPUs, where it was measured (docs/log/M235); TORCH_VK_DW2D=0 or
+// 1 turns it off or on everywhere.
+bool dw2d_wanted() {
+  static const int forced = [] {
+    const char* env = std::getenv("TORCH_VK_DW2D");
+    return env == nullptr || *env == '\0' ? -1 : std::strcmp(env, "0") == 0 ? 0 : 1;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return intel;
+}
+
+// Outputs per strip in shaders/dw2d.slang.
+constexpr uint32_t kDw2dStrip = 4;
+
+// A depthwise convolution x [N, C, H, W] by w [C, 1, K, K] (K = 3, 5 or 7),
+// stride 1 or 2 in both dims, dilation 1, 32-bit offsets, by
+// shaders/dw2d.slang (the same sums as dwconv_forward, bit for bit);
+// undefined where it does not apply.
+at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+                        at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                        at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
+  at::ScalarType t = x_in.scalar_type();
+  if (x_in.dim() != 4 || (t != at::kFloat && t != at::kHalf && t != at::kBFloat16) || !dw2d_wanted()) return {};
+  int64_t C = x_in.size(1), K = w.size(2);
+  if (w.size(0) != C || groups != C || w.size(3) != K || (K != 3 && K != 5 && K != 7) || dilation[0] != 1 ||
+      dilation[1] != 1 || stride[0] != stride[1] || (stride[0] != 1 && stride[0] != 2) || out[0] < 1 || out[1] < 1) {
+    return {};
+  }
+  int64_t N = x_in.size(0), Ho = out[0], Wo = out[1];
+  int64_t strips = ceil_div(Wo, int64_t{kDw2dStrip}), total = N * C * Ho * strips;
+  if (total >= (int64_t(1) << 31) || N * C * Ho * Wo >= (int64_t(1) << 31)) return {};
+  bool use_bias = bias.has_value() && bias->defined();
+  at::Tensor x = x_in.contiguous(), wc = w.contiguous();
+  at::Tensor y = at::empty({N, C, Ho, Wo}, x.options());
+  at::Tensor b = use_bias ? bias->contiguous() : at::Tensor();
+  Dw2dParams p{};
+  p.x = gpu_address(x);
+  p.w = gpu_address(wc);
+  p.y = gpu_address_out(y);
+  p.bias = use_bias ? gpu_address(b) : 0;
+  p.planes = static_cast<uint32_t>(N * C);
+  p.C = static_cast<uint32_t>(C);
+  p.H = static_cast<uint32_t>(x.size(2));
+  p.W = static_cast<uint32_t>(x.size(3));
+  p.Ho = static_cast<uint32_t>(Ho);
+  p.Wo = static_cast<uint32_t>(Wo);
+  p.ph = static_cast<int32_t>(pad[0].first);
+  p.pw = static_cast<int32_t>(pad[1].first);
+  p.strips = static_cast<uint32_t>(strips);
+  p.total = static_cast<uint32_t>(total);
+  uint32_t ngroups = 0;
+  check(vkt_grid_1d(static_cast<uint64_t>(total), &ngroups, &p.gstride));
+  dispatch(std::string("dw2d_") + dwconv_label(t),
+           {use_bias ? 1u : 0u, static_cast<uint32_t>(K), static_cast<uint32_t>(stride[0]), kDw2dStrip}, p,
+           ngroups);
+  return y;
+}
+
 // A depthwise convolution (one input channel per group: x [N, G, *S], w
-// [G M, 1, *K]) by shaders/dwconv.slang (dwconv_forward). Returns an
-// undefined tensor where it does not apply.
+// [G M, 1, *K]) by shaders/dw2d.slang where it applies (dw2d_forward), else
+// shaders/dwconv.slang (dwconv_forward). Returns an undefined tensor where
+// neither applies.
 at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
                           at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
@@ -813,6 +884,7 @@ at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std
   if (w.scalar_type() != t || (use_bias && bias->scalar_type() != t) || !dwconv_ok(x_in, w.sizes(), groups, out)) {
     return {};
   }
+  if (at::Tensor y = dw2d_forward(x_in, w, bias, stride, pad, dilation, groups, out); y.defined()) return y;
   return dwconv_forward(x_in, w, bias, stride, pad, dilation, groups, out);
 }
 
