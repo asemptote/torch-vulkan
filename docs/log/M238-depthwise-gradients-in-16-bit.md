@@ -35,4 +35,21 @@ checks from the trace that the dw2d kernels' 16-bit variants ran.
 
 ## Measured
 
-MEASURED
+HD 530 (Mesa 26.0.8), `TORCH_VK_DW2D=1` both ways: M237's branch built
+31 Dec 12:04 (widened) against this one built 12:53 (16-bit), alternating,
+two rounds each (13:01–13:17). MobileNetV2's depthwise layers (batch 8,
+224²; M235's method, totals over the layers times their counts) and its
+training step (best of 5 × 3):
+
+| | widened | 16-bit | float32 (M237) |
+|---|--:|--:|--:|
+| bfloat16 input gradients | 60.8, 60.1 ms | 24.3, 24.1 | 22.0 |
+| bfloat16 weight gradients | 46.4, 45.3 | 27.7, 27.9 | 23.9 |
+| bfloat16 step | 667.1, 670.9 | 642.4, 642.8 | 566 |
+| float16 input gradients | 64.1, 63.7 | 27.4, 27.6 | |
+| float16 weight gradients | 49.3, 49.4 | 27.2, 27.2 | |
+| float16 step | 696.9, 697.0 | 669.3, 669.6 | |
+
+So the 16-bit gradients now take about float32's time, as the 16-bit
+forward did (M235); being 16-bit storage does not yet make them faster.
+The 16-bit steps stay slower than float32's: the other layers still widen.
