@@ -45,9 +45,9 @@ code):
 - `tools/dev/cr64_check.py erf` (mpmath at 200 bits): 2 x 10^6 samples, two
   seeds (by value over (-6.5, 6.5), by magnitude from 2^-1074, around 2^-27
   and the first intervals, and where erf reaches 1), 0 wrong on the AMD
-  Radeon (Windows) and 0 wrong on the Intel HD 530 (Linux, Mesa; LABBUILD,
-  run under the lab's shared lock). A dispatch of 2 x 10^6
-  takes milliseconds on either GPU, far under the 0.5 s limit.
+  Radeon (Windows) and 0 wrong on the Intel HD 530 (Linux, Mesa; a43c013,
+  built 31 Dec 05:41, run under the lab's shared lock). A dispatch of
+  2 x 10^6 takes milliseconds on either GPU, far under the 0.5 s limit.
 - Every input forced down the slow path (both rounding-test bounds set to 1
   in a local build): 4 x 10^5 samples, 0 wrong, and `test_cr64.py -k erf`
   passes.
@@ -57,6 +57,8 @@ code):
   1e-300 and the largest double, either sign. It passes on both GPUs, with
   `test_math.py` and `test_cpu_rounding.py`'s erf and gelu tests (the exact
   gelu is the CPU's formula over vk's erf, so it follows bit for bit).
+  After merging main, `test_cr64`, `cr32`, `cpu_rounding`, `math`,
+  `elementwise`, `fusion` and `nn` give 1075 passed, 184 skipped on AMD.
 
 ## Speed and first use
 
