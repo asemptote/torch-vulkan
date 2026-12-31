@@ -58,8 +58,25 @@ lab's shared lock):
 dispatch (default 24, one chunk), to keep each dispatch short on a slow GPU
 or with a slow path forced.
 
-AMD_CHECKS
+On the AMD Radeon: to do (its GPU was blocked while this was written).
 
 ## Speed
 
-SPEED
+Intel HD 530 (Linux, Mesa), float32, 2^22 elements, ms, the median of 15
+rounds of 10, three alternating runs. tanh's medians agreed to 0.03 ms;
+tanh(x) * w is from the first two runs, since the third's memory-bound ops
+(a multiply alone: 2.16 ms, then 2.86) were slowed by something else on
+the shared machine:
+
+| | tanh, x ~ N(0, 1) | tanh(x) * w |
+|---|--:|--:|
+| before M147 (Cephes, about 1 ulp) | 4.32 | 6.45 |
+| main (correctly rounded) | 7.45 | 9.58 |
+| this note's fast path | 6.76 | 8.88 |
+
+exp takes 5.31 and expm1 6.32. The new fast path
+gives back 0.69 ms of the 3.13 ms that correct rounding cost (22 %): what
+remains is u itself, expm1's reduction and table step, which tanh cannot
+do without. Taking more back would need tanh's own polynomial (a Taylor
+table, as erf's); on the HD 530 float32 erf, which is one, costs three
+times exp (15.2 ms), so that is not done here.
