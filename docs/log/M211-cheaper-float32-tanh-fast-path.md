@@ -1,0 +1,65 @@
+# A cheaper fast path for float32 tanh (M211)
+
+Issue #54, after M147 (correctly rounded float32 sinh, cosh and tanh). Once
+correctly rounded tanh became the default, an eager `tanh(x) * w` on the
+AMD Radeon went from 4.57 to 5.98 ms and its fused form from 3.78 to
+4.19 ms. tanh x = u / (u + 2), u = e^2|x| - 1, and its fast path computed
+u to about 2^-47 (expm1's fast path) and the quotient to about 2^-45
+against a rounding test at 2^-42: more than the test needed.
+
+## Method (`shaders/_cr32.slang`)
+
+The fast path now aims at what its rounding test needs, and the test is
+looser; the slow path (triple-float, M147) is unchanged, so every input is
+still correctly rounded.
+
+- u by `cr32_tanh_u`: expm1's fast path (`cr32_expm1_ff`) with exp's q
+  (`cr32_exp_q`, r/6 rounded to a float) in place of expm1's (r/6 as a
+  double-float). q = e^r - 1 is then about 2^-41.5 relative to itself for
+  |r| near ln2/128, which matters where u is q itself (|2x| < ln2/128) and
+  is smaller elsewhere.
+- The quotient by `ff_div1`: the reciprocal of the divisor's leading float,
+  one correction from the exact residual, the correction kept as the low
+  part (ff_div's second correction dropped): about 2^-42.4 relative with a
+  reciprocal 2.5 ulps off, as Vulkan allows.
+- A float32 emulation of the new path (round-to-nearest float32 operations,
+  Dekker products from float64, the reciprocal exact or perturbed by
+  +-2.5 ulps) over 200,000 inputs across the range and 150,000 more where
+  the error peaks (x from 0.0015 to 0.02: |r| near ln2/128), against
+  mpmath, gives at most 2^-40.3. The rounding test is 2^-39.
+
+## How often the fast path fails
+
+Every float32 input, counted with the slow path replaced by a NaN:
+
+| | rounding test | inputs to the slow path |
+|---|--:|--:|
+| before | 2^-42 | 984 |
+| after | 2^-39 | 7,806 |
+
+out of the 253,965,108 that reach the fast path (2^-12 <= |x| < 9.1): 31
+in a million, against 3.9 before. The slow path costs about 1.7 times the
+fast one (one 2^20 dispatch on the HD 530: 8.2 ms forced, 4.9 ms not), so
+the extra failures cost nothing measurable.
+
+## Checks
+
+On the Intel HD 530 (Linux, Mesa; a17dbe9, built 31 Dec 06:57, under the
+lab's shared lock):
+
+- every float32 input (`tools/dev/cr32_check.py tanh`, all 256 chunks of
+  2^24, at most 2^22 inputs a dispatch, about 20 ms): 0 wrong;
+- every input again with the fast path's test set to 1, so that all of
+  them take the slow path (at most 2^20 a dispatch, 8 ms): 0 wrong;
+- `test_cr32.py`'s sinh, cosh and tanh tests pass, and its tanh tests pass
+  with the slow path forced.
+
+`cr32_check.py` has a `--split N` option for this: at most 2^N inputs a
+dispatch (default 24, one chunk), to keep each dispatch short on a slow GPU
+or with a slow path forced.
+
+AMD_CHECKS
+
+## Speed
+
+SPEED
