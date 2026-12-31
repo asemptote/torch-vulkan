@@ -52,7 +52,9 @@ AMD (Windows), batch 16:
 | 32, 112² | 21.5 | 29.4 | 13.2 |
 
 bfloat16 follows float32 on both GPUs (on the HD 530 64 at 56²: 50.6
-against 27.2 ms). Each AMD result was within 5 % across the three rounds.
+against 27.2 ms). The AMD results were within 5 % across three rounds,
+except bfloat16's third, where everything (the forward too) swung up to
+2.7 times; that round is left out.
 
 ## Change
 
@@ -63,6 +65,16 @@ against 27.2 ms). Each AMD result was within 5 % across the three rounds.
 - elsewhere never, as M91 set for the L40S (not re-measured).
 
 `TORCH_VK_GW_ROWS_S1=0` or `1` forces it either way.
+
+The AMD rule rests on two shapes, each faster by rows in the five paired
+rounds that were not noise (three float32, two bfloat16): 128 at 28²
+(8.9 against 7.0–7.6 ms, 15–21 %) and 256 at 14² (7.8–7.9 against
+7.3–7.4 ms, 5–7 %). The thresholds leave out every shape where rows lost
+(64 at 56², 512 at 7², 32 at 112²). The second shape's margin is small,
+so a wrong call there costs about as little as the gain: the two routes
+are within 7 % of each other. These were measured on a GPU whose timings
+are noisy at the step level; they are to be re-timed once runs on it
+resume.
 
 The routes sum each element over N L in different orders, so where the
 route changes the bits change. `test_conv_weight_grad_stride1_against_float64`
