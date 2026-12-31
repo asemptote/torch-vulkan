@@ -68,5 +68,5 @@ method), this branch built 12:04, two alternating rounds (12:41–12:44):
 | bfloat16 | 777.7, 779.9 | 671.0, 670.6 |
 
 With M235 and M236 alone (same session, 12:38–12:41) the steps were 586–588
-and 690–693 ms, so this takes another 20 ms off each: 15–16% of the step
+and 690–693 ms, so this takes another 20 ms off each: 14–16% of the step
 in all with the three kernels.
