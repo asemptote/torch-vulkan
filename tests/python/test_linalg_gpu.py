@@ -788,6 +788,35 @@ def test_solves_in_pieces_match(tmp_path):
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
 @pytest.mark.parametrize("hermitian", [False, True])
+def test_ldl_factor_blocked(dtype, hermitian):
+    # From 256 rows ldl_factor is sytrf's blocked factorisation (M221):
+    # LAPACK's pivots (random matrices have no near ties), its factors and
+    # info, across panels of 32 columns, with a 2 x 2 pivot over a panel's
+    # edge (left for the next panel) and a zero column (info, kstep 0)
+    if hermitian and not dtype.is_complex:
+        pytest.skip("hermitian is the symmetric case for real dtypes")
+    g = torch.Generator().manual_seed(5)
+    B, n = 8, 300
+    a = torch.randn(B, n, n, generator=g, dtype=torch.float64)
+    if dtype.is_complex:
+        a = a + 1j * torch.randn(B, n, n, generator=g, dtype=torch.float64)
+    a = ((a + a.mH) if hermitian else (a + a.mT)).to(dtype)
+    a[1, 40, :] = 0
+    a[1, :, 40] = 0
+    LD, piv, info = torch.linalg.ldl_factor_ex(a.to("vk"), hermitian=hermitian)
+    wLD, wpiv, winfo = torch.linalg.ldl_factor_ex(a, hermitian=hermitian)
+    piv = piv.cpu()
+    assert torch.equal(piv, wpiv)
+    assert torch.equal(info.cpu(), winfo) and winfo[1].item() > 0
+    edges = torch.arange(31, n - 1, 32)
+    assert ((piv[:, edges] < 0) & (piv[:, edges] == piv[:, edges + 1])).any()  # (over an edge)
+    tol = 1e-3 if dtype in (torch.float32, torch.complex64) else 1e-10
+    # (D's last entries carry the most rounding: tolerance by the factors' scale)
+    torch.testing.assert_close(LD.cpu(), wLD, rtol=tol, atol=tol * wLD.abs().amax().item())
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("hermitian", [False, True])
 def test_ldl_solve_blocked(dtype, hermitian):
     # From 256 rows ldl_solve is sytrs2's blocked solve (M220): symmetric
     # indefinite matrices (2 x 2 blocks), batched and broadcast
@@ -889,5 +918,13 @@ def test_factorisations_in_pieces_match(tmp_path):
     for cs, env in runs:
         split = run(cs, **env)
         assert split.keys() <= whole.keys() and split, (env, sorted(split))
+        for k, x in split.items():
+            assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
+    # (and LDL's blocked factorisation and solve, M221)
+    blocked = {"TORCH_VK_LDL_BLOCKED": "1"}
+    whole = run("ldl", **blocked)
+    for env in ({"TORCH_VK_LU_WORK": "1"}, {"TORCH_VK_DENSE_ELEMENTS": str(12 * 24 * 24)}):
+        split = run("ldl", **blocked, **env)
+        assert split.keys() == whole.keys() and split, (env, sorted(split))
         for k, x in split.items():
             assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
