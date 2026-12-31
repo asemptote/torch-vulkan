@@ -1171,6 +1171,77 @@ def test_norm_kernels_walk_every_element(shape):
 
 
 
+@pytest.mark.parametrize("shape", [(4, 37, 7, 7), (3, 9, 2, 2), (2, 5, 3, 3), (8, 20, 7, 7), (1, 300, 1, 1),
+                                   (4, 64, 14, 14), (2, 33, 1, 17), (3, 70, 1, 1), (8, 4, 120, 100)], ids=str)
+@pytest.mark.parametrize("offset", [5, 1000])
+def test_norm_statistics_against_float64(shape, offset):
+    # batch norm's training statistics (NORMGRAD_MOMENTS), outputs and
+    # backward (NORMGRAD_STATS with FINISH, and the separate sums for a
+    # missing weight), and group norm's, against float64 on the CPU: within
+    # a few times the CPU's own float32 error (plus a small floor). Short
+    # slices, fewer values than threads per slice, channel counts that leave
+    # a workgroup's last slices empty, few long slices (in parts of the
+    # batch), a mean far from 0 (1000, with a spread of 0.01); also run with
+    # every number of threads per slice and in one pass
+    # (test_norm_slices_per_workgroup, M230)
+    x = (make(shape, torch.float64, 11) * (2 if offset == 5 else 0.01) + offset).float().double()
+    gy = make(shape, torch.float64, 12).float().double()
+    c = shape[1]
+    w, b = make((c,), torch.float64, 13).float().double(), make((c,), torch.float64, 14).float().double()
+
+    def no_worse(got, want, cpu32, floor):
+        err = (got.detach().cpu().double() - want).abs().max().item()
+        ref = (cpu32.detach().double() - want).abs().max().item()
+        assert err <= 4 * ref + floor, (err, ref)
+
+    def run(f, device, dtype, *args):
+        xs = x.to(dtype).to(device).detach().clone().requires_grad_()
+        ps = [t.to(dtype).to(device).detach().clone().requires_grad_() if t is not None else None for t in args]
+        outs = f(xs, *ps)
+        outs[0].backward(gy.to(dtype).to(device))
+        return list(outs) + [xs.grad] + [t.grad for t in ps if t is not None]
+
+    for weight in (True, False):
+        wb = (w, b) if weight else (None, None)
+        f = lambda xs, ws, bs: torch.ops.aten.native_batch_norm(xs, ws, bs, None, None, True, 0.1, 1e-5)
+        want = run(f, "cpu", torch.float64, *wb)
+        cpu32 = run(f, "cpu", torch.float32, *wb)
+        with on_gpu():
+            got = run(f, "vk", torch.float32, *wb)
+        n = x.numel() // c
+        for g, r, q, floor in zip(got[1:], want[1:], cpu32[1:], [1e-6, 1e-6, 1e-4, 1e-5 * n ** 0.5, 1e-5 * n ** 0.5]):
+            no_worse(g, r, q, floor * max(1.0, r.abs().max().item()))
+        # (and the output, x scale + shift as the CPU computes it, to within
+        # the rounding of x scale, large where the spread is small)
+        scale = want[2] * (w.abs() if weight else 1)
+        big = (x.abs().amax((0, 2, 3)) * scale).max().item()
+        assert (got[0].detach().cpu().double() - want[0]).abs().max().item() <= 8 * torch.finfo(torch.float32).eps * big
+    if shape[1] % 2 == 0 and shape[1] * shape[2] * shape[3] >= 32:
+        f = lambda xs, ws, bs: (F.group_norm(xs, 2, ws, bs),)
+        want = run(f, "cpu", torch.float64, w, b)
+        cpu32 = run(f, "cpu", torch.float32, w, b)
+        with on_gpu():
+            got = run(f, "vk", torch.float32, w, b)
+        for g, r, q, floor in zip(got, want, cpu32, [1e-5, 1e-4, 1e-4, 1e-4]):
+            no_worse(g, r, q, floor * max(1.0, r.abs().max().item()))
+
+
+@pytest.mark.parametrize("lanes,onepass", [(16, 0), (32, 0), (64, 0), (128, 0), (256, 0), (16, 1), (64, 1),
+                                           (256, 1)])
+def test_norm_slices_per_workgroup(lanes, onepass):
+    # the test above and those around it with every number of threads per
+    # slice in NORMGRAD_MOMENTS and NORMGRAD_STATS (TORCH_VK_NORM_LANES; a
+    # workgroup takes 256 / lanes slices), and the moments in one pass and in
+    # two (TORCH_VK_NORM_ONEPASS; also in parts of the batch), M230, in a
+    # subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_norm_statistics_against_float64 or test_norm_kernels_walk_every_element or "
+                          "test_batch_norm_statistics_in_parts"],
+                         env=dict(os.environ, TORCH_VK_NORM_LANES=str(lanes), TORCH_VK_NORM_ONEPASS=str(onepass)),
+                         capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 @pytest.mark.parametrize("shape", [(32, 16, 48, 48), (7, 3, 100, 100), (10, 100, 70, 100), (2, 2, 300, 300)], ids=str)
 @pytest.mark.parametrize("dtype,wdtype", [(torch.float32, torch.float32), (torch.bfloat16, torch.bfloat16),
                                           (torch.bfloat16, torch.float32)], ids=str)
