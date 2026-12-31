@@ -889,13 +889,27 @@ bool pointwise_on() {
   return on;
 }
 
-// A 1 x 1 convolution with stride 1, no padding and 8 to 16 output channels
-// (MobileNet's narrow projections, and the input gradients of its
-// expansions, which conv_forward runs as such convolutions):
+// Whether conv_pointwise takes a convolution of this shape: 1 x 1, stride 1,
+// no padding, one group, and 8 to 16 output channels (MobileNet's narrow
+// projections, and the input gradients of its expansions, M93), or more
+// where bmm runs a broadcast weight's batch in place over the L positions
+// (broadcast_bmm_in_place, M244). Fewer than 8: the few-outputs kernel.
+bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
+                     const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
+  int64_t s = x.dim() - 2, Co = w.size(0), L = 1;
+  if (!pointwise_on() || groups != 1 || Co < 8 || s < 1) return false;
+  for (int64_t d = 0; d < s; ++d) {
+    if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return false;
+    L *= x.size(2 + d);
+  }
+  return Co <= 16 || broadcast_bmm_in_place(L);
+}
+
+// A 1 x 1 convolution of pointwise_shape:
 // y[n] = W [Co, C] @ x[n] [C, L], one batched product reading x in place,
 // the bias as its beta, in place of the few-outputs kernel, which sums all C
-// channels in each thread (M93). With more output channels the positions
-// layout's single product is faster; with fewer, the few-outputs kernel.
+// channels in each thread (M93), or of the positions layout's single
+// product, which transposes x into its columns and the result back (M244).
 // Undefined where it does not apply.
 at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
@@ -904,13 +918,10 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   at::ScalarType t = x.scalar_type();
   bool half = t == at::kHalf || t == at::kBFloat16;
   int64_t Co = w.size(0);
-  if (!pointwise_on() || groups != 1 || Co < 8 || Co > 16 || s < 1 || !at::isFloatingType(t) ||
-      w.scalar_type() != t || (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
+  if (!pointwise_shape(x, w, stride, pad, groups) || !at::isFloatingType(t) || w.scalar_type() != t ||
+      (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
       (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
     return {};
-  }
-  for (int64_t d = 0; d < s; ++d) {
-    if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return {};
   }
   int64_t N = x.size(0), C = x.size(1), L = 1;
   for (int64_t d = 0; d < s; ++d) L *= x.size(2 + d);
@@ -1079,15 +1090,11 @@ bool conv16_columns(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef st
   if (!conv16_gemmsg(t) || w.scalar_type() != t) {
     return false;
   }
-  int64_t kw = w.size(-1), Co = w.size(0), s = x.dim() - 2;
+  int64_t kw = w.size(-1);
   if (use_conv4s(at::kFloat, kw, false) && !use_conv4s(t, kw, t == at::kHalf && fp16_arithmetic())) {
     return false;
   }
-  bool one = true;
-  for (int64_t d = 0; d < s; ++d) {
-    one = one && w.size(2 + d) == 1 && stride[d] == 1 && pad[d].first == 0 && pad[d].second == 0;
-  }
-  return !(one && pointwise_on() && groups == 1 && Co >= 8 && Co <= 16);
+  return !pointwise_shape(x, w, stride, pad, groups);
 }
 
 // Plain convolution: x [N, C, *S], w [Co, C/G, *K], symmetric or asymmetric

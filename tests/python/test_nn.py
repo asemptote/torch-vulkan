@@ -426,6 +426,52 @@ def test_conv_pointwise(dims, cin, cout, n, size, bias):
     compare_with_cpu(lambda x, w: conv(x, w), xt, w)
 
 
+BROADCAST_BMM_SCRIPT = """
+import sys; sys.path.insert(0, %r)
+import torch, torch.nn.functional as F
+import test_nn as t
+from _util import make
+# 1 x 1 convolutions with more than 16 outputs (the weight as a broadcast
+# batch, the positions in place), forward and backward
+for (n, cin, cout, size, bias) in [(3, 16, 40, 17, True), (2, 24, 33, 9, False), (1, 48, 20, 16, True)]:
+    x = make((n, cin, size, size), torch.float32)
+    w = make((cout, cin, 1, 1), torch.float32, 1)
+    b = make((cout,), torch.float32, 2)
+    if bias:
+        t.compare_with_cpu(lambda x, w, b: F.conv2d(x, w, b), x, w, b)
+    else:
+        t.compare_with_cpu(lambda x, w: F.conv2d(x, w), x, w)
+# bmm of a broadcast matrix, and the same products side by side
+a = make((7, 300), torch.float32)
+bb = make((5, 300, 290), torch.float32, 1)
+t.compare_with_cpu(lambda a, b: torch.bmm(a.expand(5, 7, 300), b), a, bb)
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("mode", ["1", "0"])
+def test_broadcast_bmm_in_place(mode):
+    # TORCH_VK_BCAST_BMM=1: a broadcast A's batch as one batched product
+    # reading B and writing the result in place (M244), on every GPU; =0: the
+    # batches side by side (before M244). A trace of the forward with 1 must
+    # show no copies.
+    env = dict(os.environ, TORCH_VK_BCAST_BMM=mode)
+    out = subprocess.run([sys.executable, "-c", BROADCAST_BMM_SCRIPT % os.path.dirname(__file__)], env=env,
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert last_line(out.stdout) == "ok"
+    if mode == "1":
+        script = ("import torch, torch.nn.functional as F, torch_vulkan as tv\n"
+                  "x = torch.randn(2, 16, 20, 20).to('vk'); w = torch.randn(40, 16, 1, 1).to('vk')\n"
+                  "tv.synchronize(); print('--', flush=True); import sys; print('--', file=sys.stderr, flush=True)\n"
+                  "F.conv2d(x, w); tv.synchronize()\n")
+        out = subprocess.run([sys.executable, "-c", script], env=dict(env, TORCH_VK_TRACE="1"),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        launches = [s for s in out.stderr.split("--\n", 1)[-1].splitlines() if s.startswith("[torch_vulkan] ")]
+        assert launches and not any("im2col" in s or " move_" in s for s in launches), launches
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16,
                                    pytest.param(torch.float64, marks=pytest.mark.float64)], ids=str)
 def test_conv_pointwise_dtypes(dtype):
