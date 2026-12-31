@@ -378,14 +378,19 @@ static_assert(sizeof(ConvcmParams) == 120, "must match shaders/convcm.slang");
 
 // Whether 2-D convolutions of 16-bit type t run as shaders/convcm.slang:
 // where the device multiplies that type on cooperative matrices (gemmcm.slang)
-// and runs the kernel in subgroups of 32. TORCH_VK_CONV=im2col turns it off.
+// and runs the kernel in subgroups of 32, with the 38 KiB of shared memory
+// its tiles need (with less, 16-bit convolutions keep their columns and
+// multiply them on gemmcm.slang's medium and small tiles: M207).
+// TORCH_VK_CONV=im2col turns it off.
 bool use_convcm(at::ScalarType t) {
   static const bool off = [] {
     const char* env = std::getenv("TORCH_VK_CONV");
     return env != nullptr && std::string(env) == "im2col";
   }();
-  static const bool f16 = !off && coop_matmul16(at::kHalf) && vkt_kernel_subgroup_size("convcm_f16_l") == 32;
-  static const bool bf16 = !off && coop_matmul16(at::kBFloat16) && vkt_kernel_subgroup_size("convcm_bf16_l") == 32;
+  static const bool shared = has_feature(kFeatureShared38K);
+  static const bool f16 = !off && shared && coop_matmul16(at::kHalf) && vkt_kernel_subgroup_size("convcm_f16_l") == 32;
+  static const bool bf16 =
+      !off && shared && coop_matmul16(at::kBFloat16) && vkt_kernel_subgroup_size("convcm_bf16_l") == 32;
   return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
 }
 

@@ -61,7 +61,8 @@ pub struct Capabilities {
     /// VK_KHR_cooperative_matrix with 16 x 16 x 16 float16 products into
     /// float32 at subgroup scope, in subgroups of 32 (gemmcm.slang), with
     /// what that kernel also needs: float16 arithmetic and storage, the
-    /// Vulkan memory model with device scope, 38 KiB of shared memory.
+    /// Vulkan memory model with device scope, 24 KiB of shared memory (its
+    /// medium and small tiles; the large tile and convcm need 38 KiB, M207).
     pub cooperative_matrix_f16: bool,
     /// The same for bfloat16 A and B (VK_KHR_shader_bfloat16's
     /// shaderBFloat16Type and shaderBFloat16CooperativeMatrix).
@@ -813,7 +814,7 @@ unsafe fn query_capabilities(
     // what gemmcm.slang needs besides its fragment types
     let coop_base = subgroup_size_control
         && (min_size..=max_size).contains(&32)
-        && props.limits.max_compute_shared_memory_size >= 38912
+        && props.limits.max_compute_shared_memory_size >= 24576
         && b(s16.storage_buffer16_bit_access)
         && b(vmm.vulkan_memory_model)
         && b(vmm.vulkan_memory_model_device_scope)

@@ -371,4 +371,28 @@ mod tests {
         }
         assert!(members > 200 && casts > 50, "{members} members, {casts} casts");
     }
+
+    /// No kernel casts an 8- or 16-bit pointer after offsetting it, as
+    /// `(uint4*)(p.a + off)`: rewritten, that is an OpConvertPtrToU of an
+    /// OpPtrAccessChain, whose offset AMD's Windows driver (26.1.1, RDNA2)
+    /// drops, so that every such load read the base's address (M207). Cast
+    /// first, then offset in the wider type: `(uint4*)p.a + off / 8`.
+    #[test]
+    fn no_cast_after_an_offset() {
+        let mut offenders = Vec::new();
+        for (name, spirv) in crate::kernels::SPIRV {
+            let mut words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap();
+            integer_pointers(&mut words);
+            let insts = instructions(&words);
+            let chains: HashSet<u32> = insts
+                .iter()
+                .filter(|w| matches!(w[0] & 0xffff, 65..=67 | 70) && w.len() >= 3)
+                .map(|w| w[2])
+                .collect();
+            if insts.iter().any(|w| w[0] & 0xffff == OP_CONVERT_PTR_TO_U && w.len() == 4 && chains.contains(&w[3])) {
+                offenders.push(*name);
+            }
+        }
+        assert!(offenders.is_empty(), "offset, then cast: {offenders:?}");
+    }
 }

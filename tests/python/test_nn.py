@@ -478,6 +478,15 @@ def test_conv_pointwise_weight_grad_float64():
     check(got, want, rtol=1e-12, atol=1e-12)
 
 
+def _conv_coop(dtype):
+    # whether 16-bit convolutions of dtype run as convcm.slang and
+    # convcmw.slang: the dtype's cooperative matrices (16 float16, 32
+    # bfloat16) and the 38 KiB of shared memory their tiles need (2048; with
+    # less, their columns' products run on gemmcm.slang: M207)
+    caps = tv._native.capabilities()
+    return bool(caps & (16 if dtype == torch.float16 else 32)) and bool(caps & 2048)
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
 @pytest.mark.parametrize("groups, n, bias", [(1, 3, True), (1, 2, False), (4, 1, True), (4, 3, True), (8, 2, False)])
 def test_conv_16bit_cooperative_matrices(dtype, groups, n, bias):
@@ -538,8 +547,8 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
     # with C a multiple of 8 read their windows in place (convcm.slang, M110):
     # no im2col columns, the output written as [N, Co, OH, OW]; float32 sums
     # rounded once, within half an ulp of the format at the sum's magnitude.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     g = torch.Generator().manual_seed(11)
     x = torch.randn(n, c, *hw, generator=g).to(dtype)
     w = (torch.randn(co, c, *k, generator=g) / (c * k[0] * k[1]) ** 0.5).to(dtype)
@@ -588,8 +597,8 @@ def test_conv_implicit_16bit(dtype, n, c, co, hw, k, stride, pad, dil, bias, lay
 def test_conv_implicit_grouped_16bit(dtype, n, c, co, groups, hw, stride, bias, layout):
     # Grouped 3 x 3 convolutions on cooperative matrices (M113): each group's
     # product in its own workgroups, reading its channels of x in place.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     g = torch.Generator().manual_seed(13)
     x = torch.randn(n, c, *hw, generator=g).to(dtype)
     w = (torch.randn(co, c // groups, 3, 3, generator=g) / (c // groups * 9) ** 0.5).to(dtype)
@@ -655,8 +664,8 @@ def test_conv_implicit_weight_grad_16bit(dtype, n, c, co, hw, k, stride, pad, di
     # with stride 1 and C a multiple of 8 read g and the input's windows in
     # place (convcmw.slang, M110), summed in float32 in pieces and rounded once:
     # within half an ulp of the format at the sum's magnitude.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     gen = torch.Generator().manual_seed(12)
     x = torch.randn(n, c, *hw, generator=gen).to(dtype)
     w = torch.randn(co, c, *k, generator=gen).to(dtype)
@@ -681,8 +690,8 @@ def test_conv_weight_grad_g_last():
     # TORCH_VK_CONVCMW=glast (off by default until measured on the L40S,
     # M113): the weight gradient reads a channels-last g in place; the
     # all_last cases above with the switch on, in a subprocess
-    if not tv._native.capabilities() & (16 | 32):
-        pytest.skip("no cooperative matrices")
+    if not (_conv_coop(torch.float16) or _conv_coop(torch.bfloat16)):
+        pytest.skip("no cooperative-matrix convolutions")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           "test_conv_implicit_weight_grad_16bit and all_last"],
                          env=dict(os.environ, TORCH_VK_CONVCMW="glast"), capture_output=True, text=True, timeout=600)
@@ -704,8 +713,8 @@ def test_conv_implicit_grouped_weight_grad_16bit(dtype, n, c, co, groups, hw, st
     # Grouped 3 x 3 weight gradients on cooperative matrices (M113), for
     # groups of more than 8 channels (fewer: conv_grouped_weight_grad, M92):
     # each group's g against its channels of x, in place.
-    if not tv._native.capabilities() & (16 if dtype == torch.float16 else 32):
-        pytest.skip("no cooperative matrices of this dtype")
+    if not _conv_coop(dtype):
+        pytest.skip("no cooperative-matrix convolutions of this dtype")
     gen = torch.Generator().manual_seed(14)
     x = torch.randn(n, c, *hw, generator=gen).to(dtype)
     w = torch.randn(co, c // groups, 3, 3, generator=gen).to(dtype)
