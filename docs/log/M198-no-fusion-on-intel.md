@@ -8,11 +8,13 @@ they replace:
 |--|--:|--:|--:|
 | GPT-2's GELU, 2048 x 3072 float32, forward | 31.8 | 117 | 11.2 |
 | the same, forward and backward | 65.0 | 279 | 18.2 |
-| RMSNorm, 4096 x 4096 float32, forward | 36.6 | 133 | |
-| the same, forward and backward | 122 | 530 | |
+| RMSNorm, 4096 x 4096 float32, forward | 36.6 | 124 | |
+| the same, forward and backward | 131 | 500 | |
 
 (RMSNorm with M152's fused reduction; `bench_gelu`-style timings, best of
-5 after 3 warm-ups.)
+5 after 3 warm-ups, timed with no other work on the GPU. The RMSNorm
+rows first read 133 and 530 ms fused and 122 ms eager forward and
+backward, from runs that may have shared the GPU.)
 
 So `backend="vk"` now returns the graph Dynamo gives it unchanged on Intel
 GPUs (PCI vendor 0x8086), as `backend="eager"` does: no AOTAutograd, no

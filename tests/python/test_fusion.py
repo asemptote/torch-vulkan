@@ -331,3 +331,19 @@ def test_reduce_op_directly():
     prod, total = torch.ops.torch_vulkan.fused_reduce([x, v], program, [40, 5], 1, torch.float32, 2, 0, [40], 5)
     torch.testing.assert_close(prod, x * v)
     torch.testing.assert_close(total, (x * v).sum(-1))
+
+
+def test_mean_backward_reads_the_rows(made):
+    # (mean's backward expands the gradient's rows and divides: the expand is
+    # read as the rows, broadcast, and the division joins the run after it:
+    # docs/log/M154)
+    def f(x):
+        return torch.tanh(x).mean(-1, keepdim=True)
+
+    x = torch.randn(64, 300, device="vk")
+    g = torch.randn(64, 1, device="vk")
+    xc, xe = x.clone().requires_grad_(True), x.clone().requires_grad_(True)
+    torch.compile(f, backend="vk")(xc).backward(g)
+    f(xe).backward(g)
+    torch.testing.assert_close(xc.grad, xe.grad)
+    assert made == [1, 1]

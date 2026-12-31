@@ -94,7 +94,10 @@ than 8 and up to 32 channels a group (input and output) take `gwgrp`: a product
 per group with the columns built in shared memory, pieces of the positions
 summed in float32 and rounded once (M194; `TORCH_VK_GWG=0` off, `=1` on
 wherever it runs,
-`TORCH_VK_GWG_PER` the positions a piece, 256). Convolution products stay
+`TORCH_VK_GWG_PER` the positions a piece, 256). Groups of 8 input and 8
+output channels take `gwgrp8`, the same with 8 × 72 tiles, before
+`dwconv`'s mode (M204; `TORCH_VK_GWG_SMALL=0` off, `=1` on wherever `gwgrp`
+runs). Convolution products stay
 in float32 at every `float32_matmul_precision`.
 
 ## FFT
