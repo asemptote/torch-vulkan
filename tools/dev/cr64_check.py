@@ -1,5 +1,5 @@
-"""Checks torch.exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh and tanh
-on device "vk" (float64) against the correctly rounded result, on random
+"""Checks torch.exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh, tanh
+and erf on device "vk" (float64) against the correctly rounded result, on random
 samples (#54, shaders/_cr64.slang).
 
     python tools/dev/cr64_check.py exp --n 1000000 --dump DIR
@@ -25,7 +25,7 @@ import numpy as np
 mpmath.mp.prec = 200
 MPMATH = {"exp": mpmath.exp, "exp2": lambda v: mpmath.mpf(2) ** v, "expm1": mpmath.expm1, "log": mpmath.log,
           "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10, "log1p": mpmath.log1p,
-          "sinh": mpmath.sinh, "cosh": mpmath.cosh, "tanh": mpmath.tanh}
+          "sinh": mpmath.sinh, "cosh": mpmath.cosh, "tanh": mpmath.tanh, "erf": mpmath.erf}
 TWO_1074 = mpmath.mpf(2) ** 1074
 
 
@@ -52,6 +52,10 @@ def samples(fn, n, seed=0):
     elif fn == "tanh":
         parts = [rng.uniform(-20, 20, k), sgn * 2.0 ** rng.uniform(-60, 4.3, k),
                  rng.uniform(-0.02, 0.02, k), sgn[: n - 3 * k] * 2.0 ** rng.uniform(-60, -10, n - 3 * k)]
+    elif fn == "erf":
+        parts = [rng.uniform(-6.5, 6.5, k), sgn * 2.0 ** rng.uniform(-1074, 2.6, k),  # by value, by magnitude
+                 sgn * 2.0 ** rng.uniform(-30, -3, k),                                # around 2^-27 and the first intervals
+                 sgn[: n - 3 * k] * rng.uniform(5.8, 6.0, n - 3 * k)]                 # where erf reaches 1
     elif fn == "log1p":
         bits = rng.integers(1, 0x7FF0000000000000, k, dtype=np.uint64)
         parts = [bits.view(np.float64),                                          # every exponent alike

@@ -804,9 +804,84 @@ at::Tensor dwconv_forward(const at::Tensor& x_in, const at::Tensor& w, const std
   return y;
 }
 
+// shaders/dw2d.slang's Params.
+struct Dw2dParams {
+  uint64_t x, w, y, bias;
+  uint32_t planes, C, H, W, Ho, Wo;
+  int32_t ph, pw;
+  uint32_t strips, per;
+  float rwo;
+  uint32_t pad_;
+};
+static_assert(sizeof(Dw2dParams) == 80, "must match shaders/dw2d.slang");
+
+// Whether 2-D depthwise convolutions take shaders/dw2d.slang (strips of
+// outputs, MODE 0's sums bit for bit) rather than dwconv.slang's MODE 0:
+// on Intel GPUs, where it was measured (docs/log/M235); TORCH_VK_DW2D=0 or
+// 1 turns it off or on everywhere.
+bool dw2d_wanted() {
+  static const int forced = [] {
+    const char* env = std::getenv("TORCH_VK_DW2D");
+    return env == nullptr || *env == '\0' ? -1 : std::strcmp(env, "0") == 0 ? 0 : 1;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return intel;
+}
+
+// Outputs per strip (a column) in shaders/dw2d.slang (its R).
+constexpr int64_t kDw2dStrip = 4;
+
+// A depthwise convolution x [N, C, H, W] by w [C, 1, K, K] (K = 3, 5 or 7),
+// stride 1 or 2 in both dims, dilation 1, 32-bit offsets, by
+// shaders/dw2d.slang (the same sums as dwconv_forward, bit for bit);
+// undefined where it does not apply.
+at::Tensor dw2d_forward(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+                        at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                        at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
+  at::ScalarType t = x_in.scalar_type();
+  if (x_in.dim() != 4 || (t != at::kFloat && t != at::kHalf && t != at::kBFloat16) || !dw2d_wanted()) return {};
+  int64_t C = x_in.size(1), K = w.size(2);
+  if (w.size(0) != C || groups != C || w.size(3) != K || (K != 3 && K != 5 && K != 7) || dilation[0] != 1 ||
+      dilation[1] != 1 || stride[0] != stride[1] || (stride[0] != 1 && stride[0] != 2) || out[0] < 1 || out[1] < 1) {
+    return {};
+  }
+  int64_t N = x_in.size(0), Ho = out[0], Wo = out[1];
+  int64_t strips = ceil_div(Ho, kDw2dStrip), per = strips * Wo, groups_x = ceil_div(per, int64_t{64});
+  if (per >= (int64_t(1) << 22) || groups_x > 65535 || C > 65535 || N > 65535 ||
+      N * C * Ho * Wo >= (int64_t(1) << 31)) {
+    return {};
+  }
+  bool use_bias = bias.has_value() && bias->defined();
+  at::Tensor x = x_in.contiguous(), wc = w.contiguous();
+  at::Tensor y = at::empty({N, C, Ho, Wo}, x.options());
+  at::Tensor b = use_bias ? bias->contiguous() : at::Tensor();
+  Dw2dParams p{};
+  p.x = gpu_address(x);
+  p.w = gpu_address(wc);
+  p.y = gpu_address_out(y);
+  p.bias = use_bias ? gpu_address(b) : 0;
+  p.planes = static_cast<uint32_t>(N * C);
+  p.C = static_cast<uint32_t>(C);
+  p.H = static_cast<uint32_t>(x.size(2));
+  p.W = static_cast<uint32_t>(x.size(3));
+  p.Ho = static_cast<uint32_t>(Ho);
+  p.Wo = static_cast<uint32_t>(Wo);
+  p.ph = static_cast<int32_t>(pad[0].first);
+  p.pw = static_cast<int32_t>(pad[1].first);
+  p.strips = static_cast<uint32_t>(strips);
+  p.per = static_cast<uint32_t>(per);
+  p.rwo = 1.0f / static_cast<float>(Wo);
+  dispatch(std::string("dw2d_") + dwconv_label(t) + "_k" + std::to_string(K) + "s" + std::to_string(stride[0]),
+           {use_bias ? 1u : 0u}, p, static_cast<uint32_t>(groups_x), static_cast<uint32_t>(C),
+           static_cast<uint32_t>(N));
+  return y;
+}
+
 // A depthwise convolution (one input channel per group: x [N, G, *S], w
-// [G M, 1, *K]) by shaders/dwconv.slang (dwconv_forward). Returns an
-// undefined tensor where it does not apply.
+// [G M, 1, *K]) by shaders/dw2d.slang where it applies (dw2d_forward), else
+// shaders/dwconv.slang (dwconv_forward). Returns an undefined tensor where
+// neither applies.
 at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
                           at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
@@ -815,6 +890,7 @@ at::Tensor conv_depthwise(const at::Tensor& x_in, const at::Tensor& w, const std
   if (w.scalar_type() != t || (use_bias && bias->scalar_type() != t) || !dwconv_ok(x_in, w.sizes(), groups, out)) {
     return {};
   }
+  if (at::Tensor y = dw2d_forward(x_in, w, bias, stride, pad, dilation, groups, out); y.defined()) return y;
   return dwconv_forward(x_in, w, bias, stride, pad, dilation, groups, out);
 }
 
@@ -891,13 +967,27 @@ bool pointwise_on() {
   return on;
 }
 
-// A 1 x 1 convolution with stride 1, no padding and 8 to 16 output channels
-// (MobileNet's narrow projections, and the input gradients of its
-// expansions, which conv_forward runs as such convolutions):
+// Whether conv_pointwise takes a convolution of this shape: 1 x 1, stride 1,
+// no padding, one group, and 8 to 16 output channels (MobileNet's narrow
+// projections, and the input gradients of its expansions, M93), or more
+// where bmm runs a broadcast weight's batch in place over the L positions
+// (broadcast_bmm_in_place, M244). Fewer than 8: the few-outputs kernel.
+bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
+                     const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
+  int64_t s = x.dim() - 2, Co = w.size(0), L = 1;
+  if (!pointwise_on() || groups != 1 || Co < 8 || s < 1) return false;
+  for (int64_t d = 0; d < s; ++d) {
+    if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return false;
+    L *= x.size(2 + d);
+  }
+  return Co <= 16 || broadcast_bmm_in_place(L);
+}
+
+// A 1 x 1 convolution of pointwise_shape:
 // y[n] = W [Co, C] @ x[n] [C, L], one batched product reading x in place,
 // the bias as its beta, in place of the few-outputs kernel, which sums all C
-// channels in each thread (M93). With more output channels the positions
-// layout's single product is faster; with fewer, the few-outputs kernel.
+// channels in each thread (M93), or of the positions layout's single
+// product, which transposes x into its columns and the result back (M244).
 // Undefined where it does not apply.
 at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
@@ -906,13 +996,10 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   at::ScalarType t = x.scalar_type();
   bool half = t == at::kHalf || t == at::kBFloat16;
   int64_t Co = w.size(0);
-  if (!pointwise_on() || groups != 1 || Co < 8 || Co > 16 || s < 1 || !at::isFloatingType(t) ||
-      w.scalar_type() != t || (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
+  if (!pointwise_shape(x, w, stride, pad, groups) || !at::isFloatingType(t) || w.scalar_type() != t ||
+      (half && !coop_matmul16(t) && !(conv16_gemmsg(t) && conv16_pointwise())) ||
       (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
     return {};
-  }
-  for (int64_t d = 0; d < s; ++d) {
-    if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return {};
   }
   int64_t N = x.size(0), C = x.size(1), L = 1;
   for (int64_t d = 0; d < s; ++d) L *= x.size(2 + d);
@@ -1081,15 +1168,11 @@ bool conv16_columns(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef st
   if (!conv16_gemmsg(t) || w.scalar_type() != t) {
     return false;
   }
-  int64_t kw = w.size(-1), Co = w.size(0), s = x.dim() - 2;
+  int64_t kw = w.size(-1);
   if (use_conv4s(at::kFloat, kw, false) && !use_conv4s(t, kw, t == at::kHalf && fp16_arithmetic())) {
     return false;
   }
-  bool one = true;
-  for (int64_t d = 0; d < s; ++d) {
-    one = one && w.size(2 + d) == 1 && stride[d] == 1 && pad[d].first == 0 && pad[d].second == 0;
-  }
-  return !(one && pointwise_on() && groups == 1 && Co >= 8 && Co <= 16);
+  return !pointwise_shape(x, w, stride, pad, groups);
 }
 
 // Plain convolution: x [N, C, *S], w [Co, C/G, *K], symmetric or asymmetric
@@ -1352,6 +1435,121 @@ at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, cons
                                   at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef output_padding,
                                   at::IntArrayRef dilation, int64_t groups);
 
+int64_t floor_div(int64_t a, int64_t b) { return a >= 0 ? a / b : -((-a + b - 1) / b); }
+
+// Whether a strided transposed convolution takes conv_transpose_exact_phases,
+// given the taps conv_transpose_phases would run (padded) against the real
+// ones (exact) and the multiply-adds: on Intel where that saves a third of
+// the taps or more (3 x 3 at stride 2: 16 for 9) and there are at least 2^25
+// multiply-adds, as measured there (M234: 1.2 to 2.1 times faster from 38
+// million; 5 x 5 at stride 2, 36 for 25, and 9 million or fewer were
+// slower). Other GPUs keep
+// conv_transpose_phases until measured. TORCH_VK_CONVT_EXACT=0 or 1 forces it.
+bool exact_phases_wanted(int64_t padded, int64_t exact, int64_t macs) {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_CONVT_EXACT");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return intel && 2 * padded >= 3 * exact && macs >= (int64_t{1} << 25);
+}
+
+// Transposed convolution by phases, each phase with its own taps (M234).
+// conv_transpose_phases gives every phase T = floor((K - 1) / s) + 1 taps
+// along a strided dim, zeros where the phase has fewer: for a 3 x 3 kernel
+// at stride 2, 16 taps' work per output pixel group for 9 real ones. Here
+// phase r (0 <= r < s, dilation 1) convolves x with its own
+// T_r = floor((K - 1 - r) / s) + 1 taps, k = r + t s reversed, and writes
+// its outputs o = q s + r - p (q's covering [0, outlen)) into a strided
+// slice of the output: the taps add up to K per dim, so no zeros, and the
+// output is written once rather than interleaved and then cropped. It costs
+// one convolution per phase. Undefined where it does not apply: a strided
+// dim with dilation, K < s (phases without taps) or K a multiple of s (the
+// phases' taps are already exact), an empty input or output.
+at::Tensor conv_transpose_exact_phases(const at::Tensor& x, const at::Tensor& w,
+                                       const std::optional<at::Tensor>& bias, at::IntArrayRef stride,
+                                       at::IntArrayRef padding, at::IntArrayRef output_padding,
+                                       at::IntArrayRef dilation, int64_t groups) {
+  int64_t s = x.dim() - 2, N = x.size(0), Ci = x.size(1), Cog = w.size(1), Co = Cog * groups, Cig = Ci / groups;
+  std::vector<int64_t> outlen(s), strided;
+  bool saves = false;
+  int64_t padded = 1, exact = 1, P = 1, positions = 1;
+  for (int64_t d = 0; d < s; ++d) {
+    int64_t K = w.size(2 + d), S = x.size(2 + d);
+    outlen[d] = (S - 1) * stride[d] - 2 * padding[d] + dilation[d] * (K - 1) + output_padding[d] + 1;
+    if (S == 0 || outlen[d] <= 0) return {};
+    if (stride[d] == 1) continue;
+    if (dilation[d] != 1 || K < stride[d]) return {};
+    saves = saves || K % stride[d] != 0;
+    padded *= ((K - 1) / stride[d] + 1) * stride[d];
+    exact *= K;
+    P *= stride[d];
+    strided.push_back(d);
+  }
+  if (!saves || N == 0 || Co == 0) return {};
+  int64_t taps = 1;
+  for (int64_t d = 0; d < s; ++d) {
+    positions *= outlen[d];
+    taps *= w.size(2 + d);
+  }
+  int64_t macs = N * Co * positions * Cig * taps / P;
+  if (!exact_phases_wanted(padded, exact, macs)) return {};
+
+  // The convolution's weight [Co, Cig, *K]; stride-1 dims' kernels reversed.
+  std::vector<int64_t> gshape = {groups, Cig, Cog};
+  gshape.insert(gshape.end(), w.sizes().begin() + 2, w.sizes().end());
+  std::vector<int64_t> wshape = {Co, Cig};
+  wshape.insert(wshape.end(), w.sizes().begin() + 2, w.sizes().end());
+  at::Tensor wc = w.reshape(gshape).transpose(1, 2).reshape(wshape);
+  std::vector<int64_t> flip_dims;
+  for (int64_t d = 0; d < s; ++d) {
+    if (stride[d] == 1) flip_dims.push_back(2 + d);
+  }
+  if (!flip_dims.empty()) wc = wc.flip(flip_dims);
+
+  std::vector<int64_t> oshape = {N, Co};
+  oshape.insert(oshape.end(), outlen.begin(), outlen.end());
+  at::Tensor out = at::empty(oshape, x.options());
+  std::vector<int64_t> ones(s, 1), dil(s, 1);
+  for (int64_t d = 0; d < s; ++d) {
+    if (stride[d] == 1) dil[d] = dilation[d];
+  }
+  std::vector<int64_t> r(strided.size(), 0);
+  while (true) {
+    at::Tensor wk = wc;
+    at::Tensor view = out;
+    std::vector<std::pair<int64_t, int64_t>> pad;
+    bool empty = false;
+    for (int64_t d = 0, j = 0; d < s; ++d) {
+      int64_t K = w.size(2 + d), S = x.size(2 + d);
+      if (stride[d] == 1) {
+        int64_t full = dilation[d] * (K - 1);
+        pad.push_back({full - padding[d], full - padding[d] + output_padding[d]});
+        continue;
+      }
+      // Taps k = rd + t s, t < T; output q reads x[q - t]. Outputs o = q s +
+      // rd - p in [0, outlen): q in [qa, qb].
+      int64_t rd = r[j++], st = stride[d], T = (K - 1 - rd) / st + 1;
+      int64_t qa = floor_div(padding[d] - rd + st - 1, st), qb = floor_div(outlen[d] - 1 + padding[d] - rd, st);
+      if (qb < qa) {
+        empty = true;
+        break;
+      }
+      wk = wk.slice(2 + d, rd, K, st).flip({2 + d});
+      pad.push_back({T - 1 - qa, qb - (S - 1)});
+      int64_t o0 = qa * st + rd - padding[d];
+      view = view.slice(2 + d, o0, o0 + (qb - qa) * st + 1, st);
+    }
+    if (!empty) view.copy_(conv_forward(x, wk.contiguous(), bias, ones, pad, dil, groups));
+    // Next phase.
+    int64_t j = static_cast<int64_t>(r.size()) - 1;
+    while (j >= 0 && ++r[j] == stride[strided[j]]) r[j--] = 0;
+    if (j < 0) break;
+  }
+  return out;
+}
+
 // Transposed convolution whose strided dims all have one tap (K = 1, e.g.
 // the gradient of a strided 1 x 1 convolution, ResNet's downsampling): input
 // i reaches output i s - p alone, so the result is a stride-1 transposed
@@ -1475,6 +1673,10 @@ at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at:
 at::Tensor conv_transpose_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                                   at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef output_padding,
                                   at::IntArrayRef dilation, int64_t groups) {
+  if (at::Tensor y = conv_transpose_exact_phases(x, w, bias, stride, padding, output_padding, dilation, groups);
+      y.defined()) {
+    return y;
+  }
   if (at::Tensor y = conv_transpose_phases(x, w, bias, stride, padding, output_padding, dilation, groups); y.defined()) {
     return y;
   }
@@ -1639,6 +1841,27 @@ at::Tensor pointwise_weight_grad(const at::Tensor& x, const at::Tensor& g, at::I
   return at::bmm(gm, xm.transpose(1, 2)).sum(0).view(wsize);
 }
 
+// Whether a 2-D weight gradient at stride 1, of C input channels and L
+// output positions, that would take im2col columns and one product (float32,
+// and 16-bit without cooperative matrices) takes the rows route below
+// instead (M233). Measured on an Intel HD 530: from 14 x 14 outputs the
+// rows were up to 1.9 times faster (64 channels at 56 x 56: 25.7 ms against
+// 49.1 for a batch of 8), at 7 x 7 slower. On an AMD RDNA GPU only with 128
+// channels or more (128 at 28 x 28: 7.4 ms against 8.9 for 16), slower with
+// 32 or 64. Elsewhere, as M91 measured on the L40S, never.
+// TORCH_VK_GW_ROWS_S1=0 or 1 forces it.
+bool rows_at_stride1(int64_t C, int64_t L) {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_GW_ROWS_S1");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(uint32_t, vendor, vkt_vendor_id());
+  if (vendor == 0x8086) return L >= 100;
+  if (vendor == 0x1002) return L >= 100 && C >= 128;
+  return false;
+}
+
 at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize, at::IntArrayRef stride,
                             const std::vector<std::pair<int64_t, int64_t>>& pad, at::IntArrayRef dilation,
                             int64_t groups) {
@@ -1691,12 +1914,13 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   // (16-bit on cooperative matrices; 16-bit on gemmsg, conv16_gemmsg, takes
   // float32's routes below, for float32's bits)
   bool half = t16 && coop_matmul16(x.scalar_type());
-  if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1)) {
+  if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1 || rows_at_stride1(C, L))) {
     // gw^T [C K, Co] = rows [C K, N L] @ g^T [N L, Co]: conv_forward's rows
     // by shaders/im2col.slang (contiguous writes) and a transposing copy of
     // g, which is C K / Co times smaller than the columns [N L, C K] the
     // product below needs (M91). (Not for 1 x 1 kernels, or float32 at
-    // stride 1, where the product in this order was slower on the L40S.)
+    // stride 1, where the product in this order was slower on the L40S,
+    // except where rows_at_stride1 measured it faster: M233.)
     int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
     at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
     if (im2col_rows(x, rows, NL8, k, stride, pad, dilation, out)) {
