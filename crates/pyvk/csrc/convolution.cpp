@@ -1912,6 +1912,12 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   // (16-bit on cooperative matrices; 16-bit on gemmsg, conv16_gemmsg, takes
   // float32's routes below, for float32's bits)
   bool half = t16 && coop_matmul16(x.scalar_type());
+  if (groups == 1 && s == 2 && Kp > 1 && !t16 && pad[0].first == pad[0].second && pad[1].first == pad[1].second) {
+    at::Tensor gw = at::empty({Co, C * Kp}, x.options());
+    if (conv_weight_grad_sg(x, g, gw, k[0], k[1], stride, pad[0].first, pad[1].first, dilation)) {
+      return gw.view(wsize);
+    }
+  }
   if (groups == 1 && s == 2 && Kp > 1 && (half || stride[0] > 1 || stride[1] > 1 || rows_at_stride1(C, L))) {
     // gw^T [C K, Co] = rows [C K, N L] @ g^T [N L, Co]: conv_forward's rows
     // by shaders/im2col.slang (contiguous writes) and a transposing copy of

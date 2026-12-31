@@ -355,6 +355,11 @@ const char* coop_tile(int64_t m, int64_t n, int64_t k, int64_t& bm, int64_t& bn)
 // and rounded once. linalg.cpp.
 void split_k_finish(const at::Tensor& ws, int64_t splits, const at::Tensor& c, const at::Tensor* cin = nullptr,
                     double alpha = 1.0, double beta = 1.0);
+// PROTOTYPE (M247): gw [Co, C KH KW] of a float32 2-D convolution on
+// shaders/gemmsgw.slang (TORCH_VK_GW_SG=1); false where it does not run.
+// linalg.cpp.
+bool conv_weight_grad_sg(const at::Tensor& x, const at::Tensor& g, const at::Tensor& gw, int64_t kh, int64_t kw,
+                         at::IntArrayRef stride, int64_t ph, int64_t pw, at::IntArrayRef dilation);
 // c [m, n] = sum_i a[i] @ b[i] for 16-bit a [B, m, k], b [B, k, n], summed in
 // float32 and rounded once; false where it does not run. linalg.cpp.
 bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c);
