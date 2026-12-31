@@ -51,6 +51,19 @@ GB/s count x and g once):
 | 960 @ 7, s1, 2 | 1.89 (1.6) | 0.84 (3.6) | 0.19 (16.3) |
 | all, times count | 61.5 | 23.9 | 11.9 |
 
-BF16_ROW
+bfloat16 (11:52–12:01): MODE 2 86.2 ms, dw2dw 46.5, copy 11.7. So
+in bfloat16 dw2dw takes about twice its float32 time for half the bytes,
+while M235's forward takes about its float32 time; the 16-bit loads, which
+both make, do not explain it. Left for later.
 
-STEP_ROWS
+MobileNetV2 training step (batch 8, 224², SGD with momentum; M235's
+method), this branch built 11:37, two alternating rounds (12:38–12:41):
+
+| | `TORCH_VK_DW2D=0` | `=1` |
+|---|--:|--:|
+| float32 | 670.3, 670.4 ms | 586.3, 588.4 |
+| bfloat16 | 779.2, 779.6 | 690.4, 692.5 |
+
+With M235 alone the float32 step was 621–654 ms, so the weight gradients
+take another 35–65 ms off it. These rounds agreed within 0.4%, closer
+than M235's did.
