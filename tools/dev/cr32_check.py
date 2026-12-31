@@ -1,6 +1,6 @@
-"""Checks torch.exp, log, exp2, log2, log10, expm1, log1p, sinh, cosh, tanh
-and erf on device "vk" (float32) against the correctly rounded result for
-every float32 input (#54, shaders/_cr32.slang).
+"""Checks torch.exp, log, exp2, log2, log10, expm1, log1p, sinh, cosh, tanh,
+erf and erfc on device "vk" (float32) against the correctly rounded result
+for every float32 input (#54, shaders/_cr32.slang).
 
     python tools/dev/cr32_check.py exp [--chunks 0:256]
     python tools/dev/cr32_check.py exp --chunks 0:16 --dump DIR
@@ -31,11 +31,12 @@ import numpy as np
 mpmath.mp.prec = 200
 NUMPY = {"exp": np.exp, "log": np.log, "exp2": np.exp2, "log2": np.log2, "log10": np.log10,
          "expm1": np.expm1, "log1p": np.log1p, "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
-         "erf": lambda d: np.frompyfunc(math.erf, 1, 1)(d).astype(np.float64)}  # (libm's, under an ulp)
+         "erf": lambda d: np.frompyfunc(math.erf, 1, 1)(d).astype(np.float64),  # (libm's, under an ulp)
+         "erfc": lambda d: np.frompyfunc(math.erfc, 1, 1)(d).astype(np.float64)}
 MPMATH = {"exp": mpmath.exp, "log": mpmath.log, "exp2": lambda v: mpmath.power(2, v),
           "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10, "expm1": mpmath.expm1,
           "log1p": mpmath.log1p, "sinh": mpmath.sinh, "cosh": mpmath.cosh, "tanh": mpmath.tanh,
-          "erf": mpmath.erf}
+          "erf": mpmath.erf, "erfc": mpmath.erfc}
 CHUNK = 1 << 24
 
 
@@ -81,7 +82,7 @@ def exact_bits(fn, x):
 def inputs(fn, c):
     u = np.arange(c * CHUNK, (c + 1) * CHUNK, dtype=np.uint64).astype(np.uint32)
     x = u.view(np.float32)
-    keep = np.isfinite(x) & (True if fn.startswith("exp") or fn in ("sinh", "cosh", "tanh", "erf")
+    keep = np.isfinite(x) & (True if fn.startswith("exp") or fn in ("sinh", "cosh", "tanh", "erf", "erfc")
                              else x > (-1 if fn == "log1p" else 0))
     return x[keep]
 

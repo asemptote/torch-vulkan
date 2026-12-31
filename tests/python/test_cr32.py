@@ -1,6 +1,5 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh and erf
-(shaders/_cr32.slang, #54): a sample of inputs, the special values and the
+cosh, tanh, erf and erfc (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
 edges of the ranges, against the correctly rounded result (float64 rounded
 once, mpmath where float64 alone could round the wrong way).
 tools/dev/cr32_check.py checks every float32."""
@@ -41,6 +40,12 @@ def sample(fn, n=1 << 20, seed=0):
         # reaches 1 (3.9192)
         x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 8)], unif(-4, 4, n // 4), unif(-2.0**-10, 2.0**-10, n // 8),
                             unif(3.8, 3.95, n // 8)])
+    elif fn == "erfc":
+        # the 1/8 intervals either side of 1/2 (1 - erf, then e^(-x^2)
+        # erfcx), where erfc reaches 2 (-3.8325), the subnormal results
+        # (above 9.19) and 0 (10.0542), and around 0
+        x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 12)], unif(-4, 11, n // 4), unif(0.4, 0.6, n // 8),
+                            unif(9, 10.1, n // 8), unif(-2.0**-10, 2.0**-10, n // 8)])
     elif fn == "log1p":
         x = np.concatenate([x[np.isfinite(x) & (x > -1)], unif(-1, -0.98, n // 8), unif(-0.04, 0.04, n // 4),
                             unif(-2.0**-10, 2.0**-10, n // 8)])
@@ -83,6 +88,13 @@ EDGES = {
                                0x407c0000, 0x407ad444, 0x407ad445, 0x00000001, 0x007fffff, 0x00800000, 0x3f800000,
                                0x3f000000, 0x40000000, 0x7f7fffff)
             for sign in (0, 0x80000000)],
+    # 1/2 (the switch to e^(-x^2) erfcx) and around it, the interval edges
+    # at 0.5625 and 10.0625, where erfc reaches 2 and 0 and around them, the
+    # smallest normal result's neighbourhood (9.194), 2^-26, either sign
+    "erfc": [b | sign for b in (0x3f000000, 0x3effffff, 0x3f000001, 0x3f100000, 0x3f0fffff, 0x407547ca, 0x407547cb,
+                                0x4120ddfb, 0x4120ddfc, 0x41200000, 0x41131ce0, 0x41131cdf, 0x32800000, 0x00000001, 0x3f800000,
+                                0x40000000, 0x7f7fffff)
+             for sign in (0, 0x80000000)],
     "log": LOG_EDGES,
     "log2": LOG_EDGES,
     "log10": LOG_EDGES,
