@@ -707,12 +707,14 @@ mod tests {
     fn skipped_variants() {
         let has = |name: &str| SPIRV.iter().any(|(n, _)| *n == name);
         for name in ["optim_f64_bf16", "fft_reg_c128_e16", "cast_f32_f32", "cast_bf16_bf16", "conv4s_f16h_d1_r8n1",
-                     "conv4s_f32_d2_r8n2", "conv4s_bf16_d5_r8n2", "conv4s_f32_d1_r4n1", "conv4s_f16h_d1_r4n1"] {
+                     "conv4s_f32_d2_r8n2", "conv4s_bf16_d5_r8n2", "conv4s_f32_d1_r4n1", "conv4s_f16h_d1_r4n1",
+                     "conv4s_f32_s2_r4n2", "conv4s_f16h_s2_r8n2", "conv4s_f16h_s2_r8n1"] {
             assert!(!has(name), "{name} compiled");
         }
         for name in ["optim_f32_bf16", "optim_f64_t", "fft_reg_c64_e16", "fft_reg_c128_e8", "cast_f32_f64", "cast_b8_u8",
                      "cast_bf16_f16", "conv4s_f16h_d1_r8n2", "conv4s_f16h_d5_r4n2", "conv4s_f32_d1_r8n1",
-                     "conv4s_bf16_d3_r4n2", "conv4s_bf16_d2_r4n1", "conv4s_f16_d5_r4n1"] {
+                     "conv4s_bf16_d3_r4n2", "conv4s_bf16_d2_r4n1", "conv4s_f16_d5_r4n1",
+                     "conv4s_f32_s2_r8n1", "conv4s_f32_s2_r4n1", "conv4s_bf16_s2_r4n1", "conv4s_f16_s2_r8n1"] {
             assert!(has(name), "{name} missing");
         }
     }
@@ -729,6 +731,34 @@ mod tests {
             .map(|(name, _)| *name)
             .collect();
         assert!(offenders.is_empty(), "forward pointers left in: {offenders:?}");
+    }
+
+    /// The functions that many call sites reach stay calls in the SPIR-V
+    /// (`[noinline]`, M175): the correctly rounded wrappers in the unary
+    /// kernels, the gamma family, and the float16 conversions in gemmsg.
+    /// Inlined at every call site, they took slangc up to 5.5 GB for one
+    /// variant.
+    #[test]
+    fn shared_functions_stay_calls() {
+        const DONT_INLINE: u32 = 2;
+        let calls = |name: &str| {
+            let spirv = SPIRV.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("{name} missing")).1;
+            let words = ash::util::read_spv(&mut std::io::Cursor::new(spirv)).unwrap();
+            let (mut i, mut n) = (5, 0);
+            while i < words.len() {
+                let count = (words[i] >> 16) as usize;
+                if words[i] & 0xffff == 54 && words[i + 3] & DONT_INLINE != 0 {
+                    n += 1;
+                }
+                i += count.max(1);
+            }
+            n
+        };
+        for (name, least) in [("unary_f32", 10), ("unary_f16", 10), ("unary_bf16", 10), ("unary_f64", 8),
+                              ("special_f32_gam", 12), ("special_f64_gam", 12), ("gemmsg_f16", 2)] {
+            let n = calls(name);
+            assert!(n >= least, "{name}: {n} functions kept as calls, expected at least {least}");
+        }
     }
 
     /// The cache directory keeps this build's file, recently used other

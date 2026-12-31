@@ -352,6 +352,12 @@ def main():
     out = out.replace("uint64_t index", "uint index").replace("int64_t", "poly_int")
     out = out.replace("typedef poly_int poly_int", "typedef int64_t poly_int")  # (the header's own)
     out = tabulate_erfcx(out)
+    # The gamma group's long functions as calls rather than copies: inlined
+    # into every caller (igamma's helpers into both igamma and igammac, zeta
+    # into polygamma's arms), slangc took 2.4 GB (float32) and 3.5 GB
+    # (float64) compiling special.slang's G_gam variants; as calls, 0.3 GB
+    # (docs/log/M175). The bits are the same.
+    out = re.sub(r"^((static )?FT (_\w+|calc_igamma|calc_igammac|zeta|calc_ndtri|trigamma)\()", r"[noinline] \1", out, flags=re.M)
     out = re.sub(r"\n{3,}", "\n\n", out)
     OUT.write_text(out, encoding="utf-8", newline="\n")
     print(f"wrote {OUT} ({out.count(chr(10))} lines)")

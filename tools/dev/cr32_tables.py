@@ -1,5 +1,5 @@
 """Generates crates/vkcore/shaders/_cr32_tables.slang: the constants of the
-correctly rounded float32 exp and log (shaders/_cr32.slang, #54), each as
+correctly rounded float32 exp, log and erf (shaders/_cr32.slang, #54), each as
 the bits of one to three floats whose sum is the value to about 2^-72.
 
     python tools/dev/cr32_tables.py > crates/vkcore/shaders/_cr32_tables.slang
@@ -114,6 +114,22 @@ def main():
     out.append("static const uint CR32_INV_K[48] = {")
     for k in range(1, 17):
         out.append(f"    {hexes(split(mpmath.mpf(1) / k))},")
+    out.append("};")
+    # erf (M148b): its Taylor coefficients at c_i = i/8, i < 32, for
+    # |x - c_i| <= 1/16: k = 0..5 as triples, 6..10 as double-floats, 11..15
+    # as floats (33 floats each). The fast path takes the triples' hi + mid
+    # and the double-floats' hi up to k = 10; the slow path everything.
+    out.append("// erf's Taylor coefficients f_k at i/8, i < 32: k = 0..5 (hi, mid, lo), 6..10 (hi, lo), 11..15")
+    out.append("static uint CR32_ERF[1056] = {")
+    for i in range(32):
+        c = mpmath.mpf(i) / 8  # f_k = 2/sqrt(pi) (-1)^(k-1) H_(k-1)(c) e^(-c^2) / k!, exact zeros at 0
+        co = [mpmath.erf(c)] + [2 / mpmath.sqrt(mpmath.pi) * (-1) ** (k - 1) * mpmath.hermite(k - 1, c)
+                                * mpmath.exp(-c * c) / mpmath.factorial(k) for k in range(1, 16)]
+        parts = [p for k in range(6) for p in split(co[k])]
+        parts += [p for k in range(6, 11) for p in split(co[k], 2)]
+        parts += [rnd24(co[k]) if co[k] != 0 else 0.0 for k in range(11, 16)]
+        assert len(parts) == 33
+        out.append(f"    {hexes(parts)},")
     out.append("};")
     print("\n".join(out))
 

@@ -1,5 +1,5 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh and tanh
+cosh, tanh and erf
 (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
 edges of the ranges, against the correctly rounded result (float64 rounded
 once, mpmath where float64 alone could round the wrong way).
@@ -36,6 +36,11 @@ def sample(fn, n=1 << 20, seed=0):
         # 17.5, and around 0 (the 2^-12 shortcut, expm1's series below 2^-5)
         x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(-90, 90, n // 4), unif(-20, 20, n // 8),
                             unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.07, 0.07, n // 8)])
+    elif fn == "erf":
+        # around 0 (the 2^-13 shortcut), the 1/8 intervals, and where erf
+        # reaches 1 (3.9192)
+        x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 8)], unif(-4, 4, n // 4), unif(-2.0**-10, 2.0**-10, n // 8),
+                            unif(3.8, 3.95, n // 8)])
     elif fn == "log1p":
         x = np.concatenate([x[np.isfinite(x) & (x > -1)], unif(-1, -0.98, n // 8), unif(-0.04, 0.04, n // 4),
                             unif(-2.0**-10, 2.0**-10, n // 8)])
@@ -71,6 +76,13 @@ EDGES = {
     "sinh": HYP_EDGES,
     "cosh": HYP_EDGES,
     "tanh": HYP_EDGES,
+    # 2^-13 (the shortcut) and around it, the edges of the 1/8 intervals at
+    # 1/16, 3/16 and 3.9375, the largest x with erf x < 1 and the next,
+    # subnormals and the smallest normal, either sign
+    "erf": [b | sign for b in (0x39000000, 0x38ffffff, 0x39000001, 0x3d800000, 0x3d7fffff, 0x3e400000, 0x3e3fffff,
+                               0x407c0000, 0x407ad444, 0x407ad445, 0x00000001, 0x007fffff, 0x00800000, 0x3f800000,
+                               0x3f000000, 0x40000000, 0x7f7fffff)
+            for sign in (0, 0x80000000)],
     "log": LOG_EDGES,
     "log2": LOG_EDGES,
     "log10": LOG_EDGES,

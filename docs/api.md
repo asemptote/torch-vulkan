@@ -176,16 +176,16 @@ within half an ulp of the exact value; the other transcendental functions
 are about 1 ulp, like the CPU's own:
 
 - float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
-  `cosh`, `tanh`, and division, `sqrt` and `rsqrt`. (float16 and bfloat16
-  evaluate these in float32 and round that result once more.)
+  `cosh`, `tanh`, `erf`, and division, `sqrt` and `rsqrt`. (float16 and
+  bfloat16 evaluate these in float32 and round that result once more.)
 - float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
   `cosh`, `tanh`, and division.
 
 Functions built from these are the CPU's formulas over vk's own ops, so
 they give the same bits as composing the ops by hand: `silu`, `softplus`,
-`elu`, `mish`, `gelu(approximate="tanh")`, the LSTM and GRU cells and
-float32 `sigmoid` use the correctly rounded `exp`, `log1p`, `expm1` and
-`tanh` (docs/log/M69, M147, M148).
+`elu`, `mish`, `gelu` (both forms), the LSTM and GRU cells and float32
+`sigmoid` use the correctly rounded `exp`, `log1p`, `expm1`, `tanh` and
+(float32) `erf` (docs/log/M69, M147, M148, M149).
 
 ## The CPU fallback
 
@@ -335,6 +335,7 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_GWG=0` or `1`, `TORCH_VK_GWG_PER=n` | kernel | `0` turns off, `1` turns on wherever it runs (by default on AMD and Intel), the weight gradient of 2-D grouped convolutions with 9 to 32 channels a group by `gwgrp.slang` (then im2col columns and a batched product); `TORCH_VK_GWG_PER` sets the output positions each workgroup sums (default 256). For comparisons (docs/log/M194). |
 | `TORCH_VK_GWG_SMALL=0` or `1` | kernel | `0` turns off, `1` turns on wherever `gwgrp` runs (by default on AMD and Intel), the weight gradient of 2-D grouped convolutions with 8 input and 8 output channels a group by `gwgrp8.slang` (then `dwconv.slang`'s direct sums). For comparisons (docs/log/M204). |
 | `TORCH_VK_CONV4S_TILE=r8n1`, `r4n2` or `r4n1` | kernel | The direct convolution's tile: 8 rows × 4 columns per lane, 4 × 8, or 4 × 4 (float16 and bfloat16 storage only). The bits don't depend on the tile. By default `r4n2` on Mali, `r4n1` for float16 and bfloat16 storage on Intel, otherwise `r8n1` (8 × 8 for float16 arithmetic, which ignores this). For comparisons (docs/log/M193). |
+| `TORCH_VK_CONV4S_S2=0` or `1` | kernel | Stride-2 2-D convolutions (dilation 1) by the direct convolution kernel's stride-2 variant: `0` never, `1` wherever the direct kernel runs with a tile of 4 columns a lane (not Mali). By default on Intel, grouped with at least 8 outputs a group in float32 (4 in float16 and bfloat16), and ungrouped with up to 32 input channels; otherwise im2col columns and a product. For comparisons (docs/log/M205). |
 | `TORCH_VK_DWCONV=0` | kernel | Depthwise convolutions (one input channel per group) without the depthwise kernel (`dwconv.slang`): as grouped products of im2col columns. |
 | `TORCH_VK_FUSION=1` or `0` | kernel | `torch.compile(backend="vk")`: `1` fuses on every device, `0` on none (the graph's ops run as with `backend="eager"`). By default it fuses except on Intel GPUs, where fused kernels are slower than the ops they replace (docs/log/M198). |
 | `TORCH_VK_SDPA=math` or `flash` | kernel | `scaled_dot_product_attention`: `math` prefers the math path (the full attention matrix, as before 0.3), `flash` the fused kernel (`attention.slang`) wherever it applies, when `torch.nn.attention.sdpa_kernel` leaves both enabled. By default the fused kernel wherever it applies: float32, float16 and bfloat16, head dims up to 256, no mask gradient (see [kernel-routes.md](kernel-routes.md#attention)). `sdpa_kernel([SDPBackend.MATH])` or `([SDPBackend.OVERRIDEABLE])` chooses per call. |
@@ -345,6 +346,7 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_SVD_SMALL=0` | kernel | `svd`: one-sided Jacobi with a dispatch per round of rotations and a check by the host after every sweep, and bidiagonalisation from 32 columns, instead of the sweeps in one kernel (`factor.slang`'s SVD_SMALL) for matrices of 3 to 64 columns and at most 2^15 entries. |
 | `TORCH_VK_LU_PANEL_ROWS=n` | kernel | LU panels of at most `n` rows (up to 256; default 128, 256 with 4 or more matrices) run on one workgroup per matrix (`getrf.slang`'s PANEL), taller ones with a dispatch per column (`0`: always the latter). |
 | `TORCH_VK_LU_GROUPS=n` | kernel | LU panels' column-per-dispatch STEPs on at most `n` workgroups per matrix, each taking as many 32-row chunks as that needs (default: the GPU's compute units, at least 16, for fewer than 4 matrices and no limit for more; 8 shared by the batch where the count is unknown). |
+| `TORCH_VK_LU_WORK=n` | kernel | The LU family's launches of at most `n` units of work (a matrix: m min(n, 64) min(m, n, 64), twice for float64 and complex64 and four times for complex128; solves n min(n, 64) (min(n, 64) + min(k, 64))), at least 8 matrices (default 2^28, about 0.3 s on the HD 530; `0`: one launch's matrices, M201). |
 | `TORCH_VK_LU_SMALL=0` | kernel | LU factorisations of matrices of at most 16 rows and columns, and of at most 64 when there are fewer than 4 or on AMD GPUs, take the panels (`getrf.slang`'s PANEL or STEP) instead of one dispatch with several matrices to a workgroup (`getrf.slang`'s SMALL). |
 | `TORCH_VK_LU_SMALL_SG=0` / `=1` / `=tree` | kernel | LU factorisations of 4 or more matrices of 17 to 32 rows and at most as many columns on Intel GPUs, and of matrices of more than 32 rows or columns (at most 64) on AMD GPUs, run SMALL with each step's pivot found by subgroup reductions (`getrf_small.slang`, the same results): `0` takes the route without it (`getrf.slang`'s PANEL, or SMALL on AMD), `1` takes it on any GPU that can run it for matrices of at most 64 rows and columns, `tree` as `1` with each pivot from SMALL's tree in shared memory. |
 | `TORCH_VK_LU_TALL=0` / `=1` | kernel | LU panels taller than PANEL's, of at most 1024 rows, run on one workgroup per matrix a strip of columns at a time (`getrf_tall.slang`; default on AMD GPUs with subgroup size control): `0` takes `getrf.slang`'s START and a STEP per column instead, `1` the former on any GPU that can run it. |

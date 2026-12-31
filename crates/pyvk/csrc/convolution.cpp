@@ -252,8 +252,33 @@ bool use_conv4s(at::ScalarType t, int64_t kw, bool half_math) {
   return half_math || (t != at::kFloat && kw >= 5);
 }
 
-// A stride-1 convolution by shaders/conv4s.slang (where use_conv4s), reading
-// the zero-padded input in place: no im2col columns. The input is copied
+// The tile with which a stride-2 2-D convolution with dilation 1 runs as
+// conv4s.slang's s2 variant (where use_conv4s; docs/log/M205), or nullptr
+// where it doesn't. By default on Intel, where it was measured faster on the
+// HD 530 than im2col columns and a product:
+// - grouped, with 4 rows (4 x 4 a lane: 7-12% faster than 8 rows in float32
+//   there), at least 8 outputs a group in float32 (with 4 it was no faster)
+//   and 4 in 16-bit storage;
+// - ungrouped with up to 32 input channels (a network's stem; with 64 it
+//   was 12-16% slower), with conv4s_tile's tile and at least its rows a
+//   subgroup of outputs.
+// TORCH_VK_CONV4S_S2=0 never, =1 wherever it runs (with those tiles).
+const Conv4sTile* conv4s_stride2(at::ScalarType t, bool half_math, int64_t groups, int64_t Cg, int64_t Cog) {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_CONV4S_S2");
+    return e == nullptr ? -1 : std::strcmp(e, "0") == 0 ? 0 : 1;
+  }();
+  if (env == 0 || half_math || arm_gpu()) return nullptr;  // (tiles of 8 columns a lane: no s2 variant)
+  const Conv4sTile* tile = groups > 1 ? &kConv4sR4N1 : &conv4s_tile(t, half_math);
+  if (tile->cols != 64) return nullptr;  // (TORCH_VK_CONV4S_TILE=r4n2: no s2 variant)
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  bool measured = groups > 1 ? Cog >= (t == at::kFloat ? 8 : 4) : Cg <= 32 && Cog >= tile->rows / 2;
+  return env == 1 || (intel && measured) ? tile : nullptr;
+}
+
+// A convolution by shaders/conv4s.slang (where use_conv4s), reading
+// the zero-padded input in place: no im2col columns. Stride 1, or stride 2
+// where conv4s_stride2 says. The input is copied
 // once into a buffer padded as the kernel needs (rows of Wp, a multiple of
 // 4 values, for 2-D and 3-D; each channel's plane a multiple of 4; slack at
 // the end for the columns and taps read past the last valid one), the
@@ -269,7 +294,13 @@ at::Tensor conv_direct(const at::Tensor& x_in, const at::Tensor& w, const std::o
       (bias.has_value() && bias->defined() && bias->scalar_type() != t)) {
     return {};
   }
-  for (int64_t d = 0; d < s; ++d) {
+  // Stride 2 (both dims of a 2-D convolution, dilation 1): conv4s's s2
+  // variant, where conv4s_stride2 says (docs/log/M205).
+  const Conv4sTile* s2_tile = s == 2 && stride[0] == 2 && stride[1] == 2 && dilation[0] == 1 && dilation[1] == 1
+                                  ? conv4s_stride2(t, half_math, groups, C / groups, Co / groups)
+                                  : nullptr;
+  bool s2 = s2_tile != nullptr;
+  for (int64_t d = 0; d < s && !s2; ++d) {
     if (stride[d] != 1) return {};
   }
   int64_t KW = w.size(-1), DW = dilation[s - 1];
@@ -298,16 +329,23 @@ at::Tensor conv_direct(const at::Tensor& x_in, const at::Tensor& w, const std::o
           Do = s == 3 ? out[0] : 1;
   int64_t plane = ceil_div(Dp * Hp * Wp, 4) * 4;
   // (virtual columns: up to the last output's, rounded up to whole workgroups of columns)
-  int64_t nv = ((Do - 1) * Hp + (Ho - 1)) * Wp + Wo;
+  // (s2: the output's columns, rows of Wv, Wo rounded up to a multiple of 4)
+  int64_t Wv = ceil_div(Wo, 4) * 4;
+  int64_t nv = s2 ? (Ho - 1) * Wv + Wo : ((Do - 1) * Hp + (Ho - 1)) * Wp + Wo;
   if (s >= 2 && Wo < 8) return {};  // (mostly wrapped columns: the columns' product does better)
   // (few output positions, many channels: the product of columns did better
   // on both GPUs measured, e.g. 1024 channels over 242 frames)
   if (N * nv < 2048) return {};
   int64_t KH = s >= 2 ? w.size(-2) : 1, KD = s == 3 ? w.size(2) : 1, KO = KD * KH;
   int64_t off_h = s >= 2 ? dilation[s - 2] * Wp : 0, off_d = s == 3 ? dilation[0] * Hp * Wp : 0;
-  const Conv4sTile& tile = conv4s_tile(t, half_math);
+  const Conv4sTile& tile = s2 ? *s2_tile : conv4s_tile(t, half_math);
   int64_t cols = tile.cols;
   int64_t reach = ceil_div(nv, cols) * cols + (KD - 1) * off_d + (KH - 1) * off_h + (KW + 8) * DW + 32;
+  if (s2) {
+    // (the last lane's row 2 oh, columns up to 2 Wv, and its taps)
+    int64_t ohm = (ceil_div(nv, cols) * cols - 1) / Wv;
+    reach = (2 * ohm + KH - 1) * Wp + 2 * Wv + KW + 8 + 32;
+  }
   int64_t slack = std::max<int64_t>(0, reach - plane);
   int64_t total = N * C * plane + slack;
   if (total >= (int64_t(1) << 31) || N * Co * (Do * Ho * Wo) >= (int64_t(1) << 31) || N * groups > 65535 ||
@@ -351,14 +389,14 @@ at::Tensor conv_direct(const at::Tensor& x_in, const at::Tensor& w, const std::o
   p.w_sm = static_cast<int32_t>(Cg * KO * KW4);
   p.y_sc = static_cast<int32_t>(Do * Ho * Wo);
   p.y_sn = static_cast<int32_t>(Co * Do * Ho * Wo);
-  p.wp = static_cast<uint32_t>(s == 1 ? nv : Wp);
+  p.wp = static_cast<uint32_t>(s2 ? Wv : s == 1 ? nv : Wp);
   p.wo = static_cast<uint32_t>(s == 1 ? nv : Wo);
   p.hp = static_cast<uint32_t>(s == 3 ? Hp : nv);
   p.ho = static_cast<uint32_t>(s == 3 ? Ho : nv);
   p.groups = static_cast<uint32_t>(groups);
   p.kg = static_cast<uint32_t>(KW4 / 4);
-  dispatch(std::string("conv4s_") + (half_math ? "f16h" : storage_label(t)) + "_d" + std::to_string(DW) + "_" +
-               tile.label,
+  dispatch(std::string("conv4s_") + (half_math ? "f16h" : storage_label(t)) +
+               (s2 ? std::string("_s2_") : "_d" + std::to_string(DW) + "_") + tile.label,
            {use_bias ? 1u : 0u}, p,
            static_cast<uint32_t>(ceil_div(nv, cols)), static_cast<uint32_t>(ceil_div(Cog, tile.rows)),
            static_cast<uint32_t>(N * groups));
