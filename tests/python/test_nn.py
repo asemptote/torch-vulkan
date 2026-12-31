@@ -769,14 +769,17 @@ def test_conv_backward_16bit_cooperative_matrices(dtype, groups, n, stride, tran
 @pytest.mark.parametrize("n,cin,cout,groups,stride,pad,dil", [
     (5, 32, 32, 8, 1, 1, 1), (7, 32, 32, 8, 2, 1, 1), (3, 64, 64, 8, 1, 2, 2), (6, 16, 32, 16, 1, 1, 1),
     (4, 24, 24, 24, 2, 1, 1), (1, 32, 32, 8, 1, 0, 1), (5, 64, 64, 4, 1, 1, 1), (3, 64, 64, 2, 2, 1, 1),
-    (4, 48, 36, 3, 1, 2, 2), (2, 40, 80, 4, 1, 1, 1), (40, 64, 64, 4, 1, 1, 1)])
+    (4, 48, 36, 3, 1, 2, 2), (2, 40, 80, 4, 1, 1, 1), (40, 64, 64, 4, 1, 1, 1), (9, 64, 64, 8, 1, 1, 1),
+    (4, 128, 128, 16, 2, 1, 1)])
 def test_conv_grouped_weight_grad(dtype, n, cin, cout, groups, stride, pad, dil):
     # grouped and depthwise 2-D weight gradients summed directly in pieces of
     # the batch (dwconv.slang MODE 2, M92): 4 and 8 channels per group, a
     # channel multiplier of 2, stride, padding and dilation, one sample and
     # batches split unevenly; and by gwgrp.slang (M194): 10 to 32 channels a
     # group, input and output counts differing, many pieces of the positions;
-    # against the CPU in float64
+    # and by gwgrp8.slang (M204): 8 channels a group, with stride, padding,
+    # dilation, and pieces ending in part of a chunk; against the CPU in
+    # float64
     x = make((n, cin, 15, 13), torch.float32, 1)
     w = make((cout, cin // groups, 3, 3), torch.float32, 2)
     xr, wr = x.to(dtype).double(), w.to(dtype).double()
@@ -793,11 +796,12 @@ def test_conv_grouped_weight_grad(dtype, n, cin, cout, groups, stride, pad, dil)
     torch.testing.assert_close(got.cpu().double() / scale, want / scale, atol=tol, rtol=0)
 
 def test_conv_grouped_weight_grad_gwgrp_switched_on():
-    # the test above with gwgrp.slang wherever it runs (TORCH_VK_GWG=1; by
-    # default AMD and Intel only, M194), in a subprocess
+    # the test above with gwgrp.slang and gwgrp8.slang wherever they run
+    # (TORCH_VK_GWG=1 and TORCH_VK_GWG_SMALL=1; by default AMD and Intel only,
+    # M194 and M204), in a subprocess
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           "test_conv_grouped_weight_grad and not switched"],
-                         env=dict(os.environ, TORCH_VK_GWG="1"), capture_output=True, text=True, timeout=600)
+                         env=dict(os.environ, TORCH_VK_GWG="1", TORCH_VK_GWG_SMALL="1"), capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
@@ -1798,6 +1802,7 @@ _CONV16_CASES = [
     ((2, 32, 9, 9), (12, 32, 1, 1), 1, 0, 1, 1, False, False),       # 1 x 1, 12 outputs (pointwise in float32)
     ((2, 32, 10, 10), (64, 8, 3, 3), 1, 1, 1, 4, False, False),      # grouped
     ((3, 64, 9, 11), (64, 16, 3, 3), 2, 1, 1, 4, False, True),      # grouped, 16 a group (gwgrp, M194)
+    ((3, 64, 9, 11), (64, 8, 3, 3), 1, 1, 1, 8, False, False),      # grouped, 8 a group (gwgrp8, M204)
     ((2, 16, 10, 10), (16, 1, 3, 3), 1, 1, 1, 16, False, True),      # depthwise
     ((2, 24, 11, 9), (48, 24, 3, 3), 2, 1, 2, 1, False, False),      # dilated
     ((2, 32, 7, 7), (32, 16, 4, 4), 2, 1, 1, 1, True, True),         # transposed

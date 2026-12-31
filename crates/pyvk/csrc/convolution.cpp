@@ -969,7 +969,17 @@ at::Tensor conv_grouped_weight_grad_tiles(const at::Tensor& x_in, const at::Tens
   }
   int64_t N = x_in.size(0), Co = wsize[0], Cg = wsize[1], Cog = Co / groups, KH = wsize[2], KW = wsize[3];
   int64_t limit = grouped_weight_grad_limit();
-  if (Cg > 32 || Cog > 32 || (Cg <= limit && Cog <= limit) || x_in.size(1) != groups * Cg ||
+  // Groups of 8 input and 8 output channels take gwgrp8.slang (8 rows, 72
+  // columns a workgroup) before dwconv's MODE 2, by default on AMD and
+  // Intel, where it was measured faster (M204: MODE 2 rereads x and gy for
+  // every weight element; with 4 channels gwgrp8 was 2-3x slower than it);
+  // TORCH_VK_GWG_SMALL=1 wherever this runs, =0 never.
+  static const int small_env = [] {
+    const char* e = std::getenv("TORCH_VK_GWG_SMALL");
+    return e == nullptr ? -1 : std::strcmp(e, "0") == 0 ? 0 : 1;
+  }();
+  bool small = (small_env == 1 || (small_env == -1 && measured)) && Cg == 8 && Cog == 8;
+  if (Cg > 32 || Cog > 32 || (!small && Cg <= limit && Cog <= limit) || x_in.size(1) != groups * Cg ||
       x_in.numel() >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31)) {
     return {};
   }
@@ -978,7 +988,10 @@ at::Tensor conv_grouped_weight_grad_tiles(const at::Tensor& x_in, const at::Tens
   int64_t per = per_env > 0 ? per_env : 256;
   per = ceil_div(per, 16) * 16;
   int64_t pieces = ceil_div(npos, per);
-  int64_t blocks = ceil_div(ck, 144);
+  int64_t cb = small ? 72 : 144;  // (the variant's columns a workgroup)
+  per = small ? ceil_div(per, 32) * 32 : per;
+  pieces = ceil_div(npos, per);
+  int64_t blocks = ceil_div(ck, cb);
   if (pieces > 65535 || groups > 65535 || pieces * Co * ck >= (int64_t(1) << 31)) {
     return {};
   }
@@ -1005,7 +1018,8 @@ at::Tensor conv_grouped_weight_grad_tiles(const at::Tensor& x_in, const at::Tens
   p.dw = static_cast<int32_t>(dilation[1]);
   p.ck = static_cast<uint32_t>(ck);
   p.per = static_cast<uint32_t>(per);
-  dispatch(std::string("gwgrp_") + dwconv_label(t) + (Cog <= 16 ? "_m4" : "_m8"), {}, p,
+  dispatch((small ? std::string("gwgrp8_") + dwconv_label(t)
+                 : std::string("gwgrp_") + dwconv_label(t) + (Cog <= 16 ? "_m4" : "_m8")), {}, p,
            static_cast<uint32_t>(blocks), static_cast<uint32_t>(groups), static_cast<uint32_t>(pieces));
   at::Tensor gw = pieces > 1 ? parts.sum(0) : parts.select(0, 0);
   return gw.view(wsize).to(t);
@@ -1598,10 +1612,10 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
   if (at::Tensor gw = weight_grad_implicit(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
-  if (at::Tensor gw = conv_grouped_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
+  if (at::Tensor gw = conv_grouped_weight_grad_tiles(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
-  if (at::Tensor gw = conv_grouped_weight_grad_tiles(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
+  if (at::Tensor gw = conv_grouped_weight_grad(x, g, wsize, stride, pad, dilation, groups); gw.defined()) {
     return gw;
   }
   if (Cg == 1) {
