@@ -101,6 +101,7 @@ T param(slot64 bits)
 [vk::constant_id(0)] const int USE_CIN = 0;
 [vk::constant_id(1)] const int SPLIT = 0;
 [vk::constant_id(2)] const int VEC = 0;  // B's block read in fours (M240)
+[vk::constant_id(3)] const int PREFETCH = 1;  // the next block's loads during this one's multiply-adds (M240)
 
 #define WG 128
 #define MR 8
@@ -264,10 +265,12 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
     // (zeros past m and k), so the tail of k adds nothing.
     Stage g = stage_of<S, NR, KM>(t, col0, bbase);
     T pre[PS];
-    if (klo < khi)
+    if (PREFETCH != 0 && klo < khi)
         stage_load<S, NR, KM>(g, t, klo, col0, pre);
     for (uint k0 = klo; k0 < khi; k0 += S)
     {
+        if (PREFETCH == 0)  // (this block's loads now: fewer registers held, csrc/linalg.cpp's gemmsg_spec)
+            stage_load<S, NR, KM>(g, t, k0, col0, pre);
         stage_store<S, NR, KM>(g, t, pre);
         uint ka = k0 + lane;
         T av[MR];
@@ -279,7 +282,7 @@ void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, 
                 av[i] = LD(p.a[abase + int(row0 + i) * p.a_sm + int(ka) * p.a_sk]);
         }
         GroupMemoryBarrierWithGroupSync();
-        if (k0 + S < khi)
+        if (PREFETCH != 0 && k0 + S < khi)
             stage_load<S, NR, KM>(g, t, k0 + S, col0, pre);
         [ForceUnroll]
         for (int kk = 0; kk < S; kk++)
