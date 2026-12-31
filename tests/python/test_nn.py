@@ -1557,8 +1557,12 @@ def make(shape, scale=3.0, shift=0.0):
 def h(*ts):
     d = hashlib.sha256()
     for t in ts:
-        t = t.detach().cpu().contiguous()
-        d.update((t.view(torch.int16) if t.element_size() == 2 else t.view(torch.int32)).numpy().tobytes())
+        # (every value's bits, but any NaN as one NaN: which NaN operand a
+        # sum or product passes on, and so a float16 NaN's sign, is the
+        # compiler's choice)
+        t = t.detach().cpu().float().contiguous()
+        t[t.isnan()] = float("nan")
+        d.update(t.view(torch.int32).numpy().tobytes())
     return d.hexdigest()[:16]
 for dtype in (torch.float16, torch.bfloat16):
     for shape in [(2, 3, 4, 5), (3, 5, 7, 7), (2, 6, 14, 14), (4, 8, 8, 8), (1, 4, 2, 2), (5, 2, 1, 12), (2, 3, 6, 10)]:
@@ -1594,8 +1598,9 @@ def test_norm_16bit_vectors_bit_identical():
     # eval) and group norm's, where L is a multiple of 4 and the operands are
     # 8-byte aligned: four values a thread a step (normgrad.slang's VEC,
     # M260; TORCH_VK_VEC16=1 turns it on on every GPU), with the bits of the
-    # one-value kernels (TORCH_VK_VEC16=0), inf and NaN included; L not a
-    # multiple of 4 and unaligned x take the one-value kernels either way
+    # one-value kernels (TORCH_VK_VEC16=0), infinities included and NaN where
+    # they give NaN; L not a multiple of 4 and unaligned x take the one-value
+    # kernels either way
     if not tv._native.capabilities() & 6 == 6:
         pytest.skip("no 16-bit storage kernels on this device")
     runs = {}
@@ -1604,7 +1609,7 @@ def test_norm_16bit_vectors_bit_identical():
                              env=dict(os.environ, TORCH_VK_VEC16=v, TORCH_VK_TRACE="1"), timeout=900)
         assert out.returncode == 0 and last_line(out.stdout) == "ok", out.stdout[-2000:] + out.stderr[-3000:]
         lines = out.stdout.splitlines()
-        trace = [s for s in lines if s.startswith("[torch_vulkan] normgrad_")]
+        trace = [s for s in lines + out.stderr.splitlines() if s.startswith("[torch_vulkan] normgrad_")]
         runs[v] = ([s for s in lines if not s.startswith(("BLAS : ", "[torch_vulkan]"))],
                    {op: sum(1 for s in trace if f"[{op}, " in s and ", 256, 0, 1]" in s) for op in (1, 2, 4)})
     assert runs["1"][0] == runs["0"][0]
