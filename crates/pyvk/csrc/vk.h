@@ -560,6 +560,22 @@ torch::jit::Stack on_cpu(const char* name, const char* overload, const Args&... 
 // as reading and writing all of that allocation. So kernels must get every
 // address they use from their push constants, as uint64 fields (8-byte
 // aligned), never from memory or from another allocation's address.
+// While one lives (on its thread), matrix products take no route that a
+// single matrix takes and a batch does not (gemm's gemv4, for products of at
+// most 8 rows or columns), so that the linear algebra that sets one (eigh,
+// svd, lstsq) gives a matrix the same result alone as in any batch (M203).
+class BatchInvariantProducts {
+ public:
+  BatchInvariantProducts();
+  ~BatchInvariantProducts();
+  BatchInvariantProducts(const BatchInvariantProducts&) = delete;
+  BatchInvariantProducts& operator=(const BatchInvariantProducts&) = delete;
+
+ private:
+  bool prev_;
+};
+bool batch_invariant_products();
+
 template <typename P>
 void dispatch(const std::string& kernel, const std::vector<uint32_t>& spec, const P& params, uint32_t gx,
               uint32_t gy = 1, uint32_t gz = 1) {

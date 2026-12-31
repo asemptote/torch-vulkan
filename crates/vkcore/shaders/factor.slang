@@ -22,6 +22,13 @@
 //               column-major (column j at j * ld, V's at j * cols),
 //               rotate the two columns to make them orthogonal; the
 //               pair's |w_p^H w_q| / (|w_p| |w_q|) into aux2
+//   SVD_SMALLS  smalls[z] = min(tol |W_z|_F^2, 1e38) for SVD_ROUND and
+//               SVD_SMALL (W column-major as theirs): a workgroup per
+//               matrix, so that each matrix's comes out the same in any
+//               batch (M203)
+//   SVD_NORMS   aux2[z * saux2 + j] = |w_j| for each column j of W_z (as
+//               SVD_SMALLS): the singular values, in the same order of
+//               additions in any batch (M203)
 //   SVD_SMALL   one-sided Jacobi for small matrices, a workgroup per
 //               matrix: up to b sweeps of k rounds of SVD_ROUND's rotations
 //               (npairs pairs a round, from pairs), stopping once a sweep
@@ -115,7 +122,8 @@ struct Params
     uint npairs;
     uint spiv;   // elements between pivot vectors
     float tol;   // SVD_ROUND: columns this close to orthogonal are not rotated,
-    float small; // nor columns of at most this squared norm (negligible beside |A|)
+    float pad;
+    float* smalls; // nor columns of at most smalls[z] squared norm (negligible beside matrix z's |A|)
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -359,6 +367,21 @@ void larft(uint t, uint z)
 
 // ---------------------------------------------------------------- Jacobi
 
+
+// sqrt(alpha * beta) for the Jacobi orthogonality test. In float32 the
+// product overflows from squared norms of about 1e19 (such columns were
+// never rotated): two square roots there (M203). float64's product reaches
+// that only past 1e154, so it keeps the one root (two cost 5% of a float64
+// svd on the HD 530; a select would compute both).
+R pair_norm(R alpha, R beta)
+{
+#if defined(T_f64) || defined(T_c128)
+    return sqrt(alpha * beta);
+#else
+    return sqrt(alpha) * sqrt(beta);
+#endif
+}
+
 void svd_round(uint t, uint pair, uint z)
 {
     T* w = p.a + z * p.sa;
@@ -384,8 +407,9 @@ void svd_round(uint t, uint pair, uint z)
     }
     reduce_sum3(t, alpha, beta, gamma);
     R g = mag(gamma);
-    bool negligible = alpha <= R(p.small) || beta <= R(p.small);
-    R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / sqrt(alpha * beta) : R(0);
+    R small = R(p.smalls[z]);
+    bool negligible = alpha <= small || beta <= small;
+    R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / pair_norm(alpha, beta) : R(0);
     if (t == 0)
         p.aux2[z * p.saux2 + pair] = fromr(off);
     if (g == R(0) || off <= R(p.tol))  // (as LAPACK's gesvj)
@@ -415,6 +439,47 @@ void svd_round(uint t, uint pair, uint z)
     }
 }
 
+void svd_smalls(uint t, uint z)
+{
+    T* w = p.a + z * p.sa;
+    R s = R(0);
+    for (uint j = 0; j < p.cols; j++)
+        for (uint i = t; i < p.rows; i += WG)
+            s += norm2(w[j * p.ld + i]);
+    s = reduce_sum_real(t, s);
+    if (t == 0)
+        p.smalls[z] = float(min(R(p.tol) * s, R(1e38)));
+}
+
+void svd_norms(uint t, uint z)
+{
+    // L lanes a column, as SVD_SMALL's pairs (WG / L columns at a time)
+    T* w = p.a + z * p.sa;
+    uint n = p.cols, L = WG;
+    while (L > 1 && L * n > WG)
+        L >>= 1;
+    uint lane = t % L;
+    for (uint j0 = 0; j0 < n; j0 += WG / L)
+    {
+        uint j = j0 + t / L;
+        R s = R(0);
+        if (j < n)
+            for (uint i = lane; i < p.rows; i += L)
+                s += norm2(w[j * p.ld + i]);
+        rval[t] = s;
+        barrier();
+        for (uint st = L / 2; st > 0; st >>= 1)
+        {
+            if (lane < st)
+                rval[t] += rval[t + st];
+            barrier();
+        }
+        if (lane == 0 && j < n)
+            p.aux2[z * p.saux2 + j] = fromr(sqrt(rval[t]));
+        barrier();
+    }
+}
+
 // SVD_SMALL: every round's pairs at once, L threads per pair, and the
 // sweeps in the kernel (#52 item 3): SVD_ROUND takes a dispatch per round
 // and a host read per sweep, most of the time for small matrices.
@@ -425,6 +490,7 @@ void svd_small(uint t, uint z)
     uint m = p.rows, n = p.cols, ld = p.ld, np = p.npairs;
     if (re(p.aux2[z * p.saux2]) != R(0))
         return;  // (uniform: converged in an earlier dispatch)
+    R small = R(p.smalls[z]);
     uint L = WG;
     while (L > 1 && L * np > WG)
         L >>= 1;
@@ -469,8 +535,8 @@ void svd_small(uint t, uint z)
             // alpha = beta = 0: per-lane float64 divisions came out
             // infinite in partly active SIMD threads on the UHD 620)
             R g = mag(gamma);
-            bool negligible = alpha <= R(p.small) || beta <= R(p.small);
-            R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / sqrt(alpha * beta) : R(0);
+            bool negligible = alpha <= small || beta <= small;
+            R off = (alpha > R(0) && beta > R(0) && !negligible) ? g / pair_norm(alpha, beta) : R(0);
             worst = max(worst, off);
             bool rotate = live && g != R(0) && off > R(p.tol);
             R gs = g != R(0) ? g : R(1);
@@ -1056,6 +1122,8 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_LARFT: larft(t, gid.x); break;
     case FACTOR_SVD_ROUND: svd_round(t, gid.x, gid.y); break;
     case FACTOR_SVD_SMALL: svd_small(t, gid.x); break;
+    case FACTOR_SVD_SMALLS: svd_smalls(t, gid.x); break;
+    case FACTOR_SVD_NORMS: svd_norms(t, gid.x); break;
     case FACTOR_EIG_COLS: eig_cols(t, gid.x, gid.y); break;
     case FACTOR_EIG_SMALL: eig_small(t, gid.x); break;
     case FACTOR_LDL: ldl(t, gid.x); break;

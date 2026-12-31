@@ -50,9 +50,10 @@ constexpr int64_t kMaxBatch = 65535;  // workgroups per dispatch dimension
 struct FactorParams {
   uint64_t a, piv, aux, aux2, info, pairs;
   uint32_t rows, cols, ld, k, b, sa, saux, saux2, npairs, spiv;
-  float tol, small;  // (SVD_ROUND)
+  float tol, pad;    // (SVD_ROUND)
+  uint64_t smalls;  // (SVD_ROUND, SVD_SMALL: each matrix's negligible squared column norm, float32)
 };
-static_assert(sizeof(FactorParams) == 96, "must match shaders/factor.slang");
+static_assert(sizeof(FactorParams) == 104, "must match shaders/factor.slang");
 
 struct TriangleParams {
   uint64_t in, out;
@@ -1364,16 +1365,18 @@ bool stedc(const at::Tensor& d0, const at::Tensor& e0, int64_t B, int64_t n, at:
     at::Tensor vals = rw.narrow(0, 4 * G * m, G * m).view({G, m});
     auto [sv, order] = at::sort(vals, /*stable=*/true, 1, false);
     at::Tensor Us = at::gather(U, 2, order.unsqueeze(1).expand({G, m, m}));
-    // QM is diag(Q1, Q2) unless a deflation rotation mixed the halves: then
-    // QM U is two products of half the size
-    bool cross = iw.narrow(0, 4 * G * m, 4 * G).view({G, 4}).select(1, 2).any().item<bool>();
-    if (cross) {
-      Qb = at::bmm(QM, Us);
-    } else {
-      Qb = at::empty({G, m, m}, d.options());
-      at::Tensor top = Qb.narrow(1, 0, h), bottom = Qb.narrow(1, h, h);
-      at::bmm_out(top, QM.narrow(1, 0, h).narrow(2, 0, h), Us.narrow(1, 0, h));
-      at::bmm_out(bottom, QM.narrow(1, h, h).narrow(2, h, h), Us.narrow(1, h, h));
+    // QM is diag(Q1, Q2), and QM U two products of half the size, unless a
+    // deflation rotation mixed the halves: then the whole product, for that
+    // merge only (for every merge where one mixed them, before M203: a
+    // matrix's vectors then hung on the others')
+    at::Tensor cross = iw.narrow(0, 4 * G * m, 4 * G).view({G, 4}).select(1, 2).ne(0);
+    Qb = at::empty({G, m, m}, d.options());
+    at::Tensor top = Qb.narrow(1, 0, h), bottom = Qb.narrow(1, h, h);
+    at::bmm_out(top, QM.narrow(1, 0, h).narrow(2, 0, h), Us.narrow(1, 0, h));
+    at::bmm_out(bottom, QM.narrow(1, h, h).narrow(2, h, h), Us.narrow(1, h, h));
+    at::Tensor mixed = cross.nonzero().squeeze(1);  // (a host read, as before)
+    if (mixed.numel() > 0) {
+      Qb.index_copy_(0, mixed, at::bmm(QM.index_select(0, mixed), Us.index_select(0, mixed)));
     }
     Dc = sv.reshape({B * np});
   }
@@ -1535,20 +1538,37 @@ at::Tensor orthonormalize(const at::Tensor& q3) {
 // values at 0 leave them in any mix) take orthonormalize()'s QR instead.
 at::Tensor polar_orthonormalize(const at::Tensor& x3) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
-  int64_t n = x3.size(2);
+  int64_t B = x3.size(0), n = x3.size(2);
   double eps = epsilon(x3.scalar_type());
   at::Tensor x = x3.contiguous();
   at::Tensor eye = at::eye(n, x.options());
+  // Each matrix on its own (M203; the batch's largest |X^H X - I| decided
+  // the steps and the QR for every matrix before): a matrix takes the QR
+  // where it is too far, and otherwise steps until it is orthonormal to
+  // 64 eps, then one step more (the error squares: to rounding).
+  at::Tensor live = at::ones({B}, x.options().dtype(at::kBool)), far = at::zeros({B}, live.options());
+  bool far_any = false;
   for (int it = 0; it < 8; ++it) {
     at::Tensor e = at::bmm(adj(x), x) - eye;
-    double d = at::abs(e).amax().item<double>();
-    if (d <= 64 * eps) {
+    at::Tensor d = at::abs(e).amax({1, 2});
+    at::Tensor step = at::logical_and(live, at::le(d, 0.5));
+    far = at::logical_or(far, at::logical_and(live, at::gt(d, 0.5)));
+    live = at::logical_and(step, at::gt(d, 64 * eps));
+    // (one read a step, as before: whether any matrix steps, still steps
+    // after this one, or is too far)
+    at::Tensor any = at::stack({step.any(), live.any(), far.any()}).cpu();
+    const bool* a = any.data_ptr<bool>();
+    far_any = a[2];
+    if (!a[0]) {
       break;
     }
-    if (d > 0.5) {
-      return orthonormalize(x3);
+    x = at::where(step.view({B, 1, 1}), x - 0.5 * at::bmm(x, e), x);
+    if (!a[1]) {
+      break;
     }
-    x = x - 0.5 * at::bmm(x, e);
+  }
+  if (far_any) {
+    x = at::where(far.view({B, 1, 1}), orthonormalize(x3), x);
   }
   return x;
 }
@@ -1698,10 +1718,16 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> jacobi_svd(const at::Tensor& a3_i
     p.tol = static_cast<float>(tol);
     // A column of norm under eps |A|_F (|A|_F is unchanged by the rotations)
     // is negligible: rotating it only orthogonalizes rounding noise, which
-    // takes many sweeps for a rank-deficient A. (The batch's smallest |A|_F.)
-    double frob2 = abs2(a3).sum({1, 2}).amin().item<double>();
+    // takes many sweeps for a rank-deficient A. Each matrix's own |A|_F, by
+    // a workgroup per matrix (SVD_SMALLS: the same sum in any batch; the
+    // batch's smallest before M203, so that a matrix's result hung on the
+    // others'.)
     double eps = epsilon(a3.scalar_type());
-    p.small = static_cast<float>(std::min(eps * eps * frob2, 1e38));
+    at::Tensor smalls = at::empty({B}, a3.options().dtype(at::kFloat));
+    p.smalls = gpu_address(smalls);
+    p.tol = static_cast<float>(eps * eps);
+    factor(op::FACTOR_SVD_SMALLS, p, B, a3.scalar_type());
+    p.tol = static_cast<float>(tol);
     if (svd_small(m, n)) {
       // A workgroup per matrix takes every round of up to kSweeps sweeps in
       // one dispatch (SVD_SMALL), then sets its status once a sweep rotates
@@ -1723,6 +1749,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> jacobi_svd(const at::Tensor& a3_i
           q.a = p.a + static_cast<uint64_t>(z0 * n * m * esize);
           q.aux = p.aux + static_cast<uint64_t>(z0 * n * n * esize);
           q.aux2 = gpu_address(status) + static_cast<uint64_t>(z0 * esize);
+          q.smalls = p.smalls + static_cast<uint64_t>(z0 * sizeof(float));
           factor(op::FACTOR_SVD_SMALL, q, std::min(per, B - z0), a3.scalar_type());
         }
         if (at::ne(status, 0).all().item<bool>()) {
@@ -1743,7 +1770,24 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> jacobi_svd(const at::Tensor& a3_i
       }
     }
   }
-  at::Tensor sigma = abs2(a3).sum(1).sqrt();  // [B, n], real
+  // [B, n], real: by a workgroup per matrix (SVD_NORMS), as a reduction's
+  // splits turn on the batch (M203)
+  at::Tensor sigma;
+  if (B > 0 && m > 0 && n > 0) {
+    at::Tensor norms = at::empty({B, n}, a3.options());
+    FactorParams q{};
+    q.a = gpu_address(wc);
+    q.rows = static_cast<uint32_t>(m);
+    q.cols = static_cast<uint32_t>(n);
+    q.ld = static_cast<uint32_t>(m);
+    q.sa = static_cast<uint32_t>(n * m);
+    q.aux2 = gpu_address(norms);
+    q.saux2 = static_cast<uint32_t>(n);
+    factor(op::FACTOR_SVD_NORMS, q, B, a3.scalar_type());
+    sigma = at::real(norms);
+  } else {
+    sigma = abs2(a3).sum(1).sqrt();
+  }
   auto [values, order] = at::sort(sigma, /*stable=*/true, 1, /*descending=*/true);
   at::Tensor w = at::gather(a3, 2, order.unsqueeze(1).expand({B, m, n}));
   at::Tensor vs = at::gather(v, 2, order.unsqueeze(1).expand({B, n, n}));
@@ -2297,6 +2341,7 @@ std::tuple<at::Tensor&, at::Tensor&> eigh_out(const at::Tensor& a, c10::string_v
     on_cpu("aten::_linalg_eigh", "eigenvalues", a, uplo, compute_v, values, vectors);
     return {values, vectors};
   }
+  BatchInvariantProducts invariant;  // (M203)
   // Symmetric (Hermitian) matrix from the chosen triangle and the real part
   // of the diagonal.
   bool upper = uplo == "U" || uplo == "u";  // (either case, as the CPU)
@@ -2338,6 +2383,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> svd_out(const at::Tensor& a, b
     on_cpu("aten::_linalg_svd", "U", a, full_matrices, compute_uv, driver, U, S, Vh);
     return {U, S, Vh};
   }
+  BatchInvariantProducts invariant;  // (M203)
   int64_t m = a.size(-2), n = a.size(-1), k = std::min(m, n);
   bool wide = m < n;  // work with A^H (tall): A = U S V^H  <=>  A^H = V S U^H
   at::Tensor a3 = batched(wide ? adj(a) : a);
@@ -2415,6 +2461,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
     on_cpu("aten::linalg_lstsq", "out", a, b, rcond, driver, solution, residuals, rank, singular_values);
     return {solution, residuals, rank, singular_values};
   }
+  BatchInvariantProducts invariant;  // (M203)
   std::string drv = driver.has_value() ? std::string(*driver) : "gelsy";
   TORCH_CHECK(drv == "gels" || drv == "gelsy" || drv == "gelsd" || drv == "gelss",
               "torch.linalg.lstsq: parameter `driver` should be one of (gels, gelsy, gelsd, gelss)");
