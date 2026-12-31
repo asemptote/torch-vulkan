@@ -185,6 +185,7 @@ void reflect(uint t, uint zi)
         part += norm2(h[i * n + k]);
     S xnorm2 = reduce_sum_real(t, part);
     T alpha = h[(k + 1) * n + k];
+    barrier();  // (every lane has read alpha before lane 0 overwrites it with beta below)
     if (xnorm2 == S(0) && alpha.y == S(0))
     {
         if (t == 0)
