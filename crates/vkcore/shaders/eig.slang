@@ -17,6 +17,21 @@
 //               aux, n x n) solves (T - t_kk) x = 0 with x_k = 1 by back
 //               substitution, one thread per k; small pivots are replaced by
 //               smin (aux2[z].x), as LAPACK's ztrevc does
+//
+// HESSENBERG by columns, as LAPACK's gehd2, for large matrices (M222): the
+// same arithmetic as HESSENBERG's, column p.k at a time, in three
+// dispatches over workgroups (x: a block, y: the matrix), so that none
+// takes a matrix's O(n^3) work on one workgroup:
+//   REFLECT     zlarfg on column k (a workgroup a matrix): v (at aux, n per
+//               matrix, v[k+1] = 1), tau (at aux2[z]; 0 where H(k) = I),
+//               column k written; Z (at z) set to I at k = 0
+//   LEFT        H <- P^H H on columns k+1.., a thread a column
+//   RIGHT       H <- H P and Z <- Z P on columns k+1.., a thread a row
+//   NORMALISE   each column of the n x n matrix at aux scaled to unit norm,
+//               its largest component real (geev's), a thread a column
+//   VECTOR_ROWS VECTORS for rows p.k .. p.budget - 1 of every column, a
+//               thread a column over workgroups, the blocks of rows taken
+//               from the bottom up: each sum in VECTORS' order (M223)
 
 #include "opcodes.slang"
 
@@ -36,6 +51,8 @@ struct Params
     int* state;
     uint n;
     uint budget;
+    uint k;
+    uint pad;
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -144,6 +161,145 @@ void hessenberg(uint t, uint zi)
                 row[j] -= cmul(w, cconj(v[j]));
         }
         barrier();
+    }
+}
+
+// ---------------------------------------------------------------- Hessenberg by columns
+
+// (Indices past the matrix are clamped for loads and only stores are
+// skipped: lavapipe's code performs loads on paths a lane does not take;
+// see the note in qr.)
+void reflect(uint t, uint zi)
+{
+    uint n = p.n, k = p.k;
+    T* h = p.a + zi * n * n;
+    T* v = p.aux + zi * n;
+    if (k == 0)
+    {
+        T* q = p.z + zi * n * n;
+        for (uint e = t; e < n * n; e += WG)
+            q[e] = (e / n == e % n) ? cone() : czero();
+    }
+    S part = S(0);
+    for (uint i = k + 2 + t; i < n; i += WG)
+        part += norm2(h[i * n + k]);
+    S xnorm2 = reduce_sum_real(t, part);
+    T alpha = h[(k + 1) * n + k];
+    barrier();  // (every lane has read alpha before lane 0 overwrites it with beta below)
+    if (xnorm2 == S(0) && alpha.y == S(0))
+    {
+        if (t == 0)
+            p.aux2[zi] = czero();  // H(k) = I
+        return;
+    }
+    S beta = (alpha.x < S(0) ? S(1) : S(-1)) * sqrt(norm2(alpha) + xnorm2);
+    T tau = T((beta - alpha.x) / beta, -alpha.y / beta);
+    T scale = cdiv(cone(), alpha - T(beta, S(0)));
+    // (each lane zeroes the entries of column k it has read)
+    for (uint i = k + 1 + t; i < n; i += WG)
+    {
+        v[i] = i == k + 1 ? cone() : cmul(h[i * n + k], scale);
+        h[i * n + k] = i == k + 1 ? T(beta, S(0)) : czero();
+    }
+    if (t == 0)
+        p.aux2[zi] = tau;
+}
+
+void left(uint t, uint zi, uint bx)
+{
+    uint n = p.n, k = p.k;
+    T tau = p.aux2[zi];
+    if (tau.x == S(0) && tau.y == S(0))
+        return;
+    T* h = p.a + zi * n * n;
+    T* v = p.aux + zi * n;
+    uint j0 = k + 1 + bx * WG + t, j = min(j0, n - 1);
+    T ctau = cconj(tau);
+    T w = czero();
+    for (uint i = k + 1; i < n; i++)
+        w += cmul(cconj(v[i]), h[i * n + j]);
+    w = cmul(ctau, w);
+    if (j0 < n)
+        for (uint i = k + 1; i < n; i++)
+            h[i * n + j] -= cmul(v[i], w);
+}
+
+void right(uint t, uint zi, uint bx)
+{
+    uint n = p.n, k = p.k;
+    T tau = p.aux2[zi];
+    if (tau.x == S(0) && tau.y == S(0))
+        return;
+    T* v = p.aux + zi * n;
+    uint r0 = bx * WG + t, r = min(r0, 2 * n - 1);
+    T* row = r < n ? p.a + zi * n * n + r * n : p.z + zi * n * n + (r - n) * n;
+    T w = czero();
+    for (uint j = k + 1; j < n; j++)
+        w += cmul(row[j], v[j]);
+    w = cmul(w, tau);
+    if (r0 < 2 * n)
+        for (uint j = k + 1; j < n; j++)
+            row[j] -= cmul(w, cconj(v[j]));
+}
+
+// Column c of X (at aux): x / |x|, times conj(x_m) / |x_m| for its first
+// largest |x_m| (as geev's).
+void normalise(uint t, uint zi, uint bx)
+{
+    uint n = p.n, c0 = bx * WG + t, c = min(c0, n - 1);
+    T* x = p.aux + zi * n * n;
+    S ss = S(0), big = S(-1);
+    uint m = 0;
+    for (uint r = 0; r < n; r++)
+    {
+        S a2 = norm2(x[r * n + c]);
+        ss += a2;
+        if (a2 > big)
+        {
+            big = a2;
+            m = r;
+        }
+    }
+    S nrm = sqrt(ss);
+    T xm = x[m * n + c];
+    S am = sqrt(norm2(xm)) / nrm;
+    T phase = cconj(T(xm.x / nrm, xm.y / nrm));
+    phase = T(phase.x / am, phase.y / am);
+    if (c0 < n)
+        for (uint r = 0; r < n; r++)
+        {
+            T y = x[r * n + c];
+            x[r * n + c] = cmul(T(y.x / nrm, y.y / nrm), phase);
+        }
+}
+
+// VECTORS' back substitution for rows [p.k, p.budget) of column c (rows
+// below already done): the same sums, in the same order, so that no thread
+// walks a whole column's O(n^2) in one dispatch (M223).
+void vector_rows(uint t, uint zi, uint bx)
+{
+    uint n = p.n, r0 = p.k, r1 = p.budget;
+    T* tm = p.a + zi * n * n;
+    T* x = p.aux + zi * n * n;
+    S smin = p.aux2[zi].x;
+    uint k0 = bx * WG + t, k = min(k0, n - 1);  // (lanes past n load, but do not store)
+    T lam = tm[k * n + k];
+    for (uint j1 = r1; j1 > r0; j1--)
+    {
+        uint u = j1 - 1;
+        T val = u == k ? cone() : czero();
+        if (u < k)
+        {
+            T s = czero();
+            for (uint m = u + 1; m <= k; m++)
+                s += cmul(tm[u * n + m], x[m * n + k]);
+            T dd = tm[u * n + u] - lam;
+            if (abs1(dd) < smin)
+                dd = T(smin, S(0));
+            val = -cdiv(s, dd);
+        }
+        if (k0 < n)
+            x[u * n + k] = val;
     }
 }
 
@@ -329,6 +485,11 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     {
     case EIG_HESSENBERG: hessenberg(lid.x, gid.x); break;
     case EIG_QR: qr(lid.x, gid.x); break;
+    case EIG_REFLECT: reflect(lid.x, gid.y); break;
+    case EIG_LEFT: left(lid.x, gid.y, gid.x); break;
+    case EIG_RIGHT: right(lid.x, gid.y, gid.x); break;
+    case EIG_NORMALISE: normalise(lid.x, gid.y, gid.x); break;
+    case EIG_VECTOR_ROWS: vector_rows(lid.x, gid.y, gid.x); break;
     default: vectors(lid.x, gid.x); break;  // EIG_VECTORS
     }
 }

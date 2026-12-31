@@ -2708,6 +2708,47 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
 
 // ---------------------------------------------------------------- LDL (Bunch-Kaufman)
 
+bool ldl_blocked(int64_t n);
+
+// LDL's factors of a3 [B, n, n] (contiguous, in place; p: params_for(a3)
+// with its pivots and info) by blocks, as LAPACK's sytrf (lower): a panel
+// of kLdlPanel columns (LDL_PANEL: Bunch-Kaufman pivoting as LDL's, the
+// panel's own updates delayed), then the trailing matrix's lower triangle
+// less X L^T (L^H where `upper`, hermitian) by the matrix products. No
+// dispatch takes a matrix's O(n^3) work on one workgroup, as LDL does
+// (M221). The pivots are LDL's rule on the same values, added in another
+// order: a near tie can choose another pivot, as LAPACK's sytrf and sytf2
+// can.
+constexpr int64_t kLdlPanel = 32;
+void ldl_factor_blocked(const at::Tensor& a3, FactorParams p, bool upper) {
+  BatchInvariantProducts invariant;  // (each matrix's factors its own: M203)
+  int64_t B = a3.size(0), n = a3.size(1), nb = kLdlPanel, w = nb + 1;
+  at::Tensor xs = at::empty({B, n * w + 3 * n}, a3.options());  // X, then 3 columns
+  at::Tensor ls = at::empty({B, n * w}, a3.options());
+  p.aux = gpu_address(xs);
+  p.saux = static_cast<uint32_t>(xs.size(1));
+  p.aux2 = gpu_address(ls);
+  p.saux2 = static_cast<uint32_t>(ls.size(1));
+  p.b = static_cast<uint32_t>(nb);
+  at::Tensor X = xs.narrow(1, 0, n * w).view({B, n, w}), L = ls.view({B, n, w});
+  for (int64_t k = 0; k < n; k += nb) {
+    p.k = static_cast<uint32_t>(k);
+    factor(op::FACTOR_LDL_PANEL, p, B, a3.scalar_type(), upper);
+    int64_t t = k + nb, m = n - t;
+    if (m > 0) {
+      // The lower triangle in strips of columns, each with the rows from
+      // its first down: 1/2 + 1/(2 strips) of the square's products (the
+      // products were 30 to 60% of the whole on the HD 530 as one square).
+      at::Tensor lt = upper ? adj(L.narrow(1, t, m)) : L.narrow(1, t, m).transpose(1, 2);
+      int64_t strips = std::clamp<int64_t>(m / 128, 1, 8), sw = (m + strips - 1) / strips;
+      for (int64_t c = 0; c < m; c += sw) {
+        int64_t cw = std::min(sw, m - c);
+        a3.narrow(1, t + c, m - c).narrow(2, t + c, cw).baddbmm_(X.narrow(1, t + c, m - c), lt.narrow(2, c, cw), 1.0, -1.0);
+      }
+    }
+  }
+}
+
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Tensor& self, bool hermitian,
                                                                     bool check, at::Tensor& LD, at::Tensor& pivots,
                                                                     at::Tensor& info) {
@@ -2718,8 +2759,11 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
   int64_t nl = self.size(-1);
   // (n^3 / 3: LDL's one unblocked kernel a matrix takes about a third of
   // LU's time per unit of its bound, 4096 matrices of 64 x 64 in 412 ms on
-  // the HD 530 in float32, M206)
-  if (int64_t step = piece_matrices(self, std::max<int64_t>(nl * nl * nl / 3, 1))) {
+  // the HD 530 in float32, M206. The blocked route's longest dispatch is a
+  // panel, about n nb^2 a matrix (each column brought up to date against
+  // the panel's earlier ones, with column imax's): twice that, M221)
+  int64_t per = ldl_blocked(nl) ? 2 * nl * kLdlPanel * kLdlPanel : nl * nl * nl / 3;
+  if (int64_t step = piece_matrices(self, std::max<int64_t>(per, 1))) {
     // (in pieces: M206)
     at::Tensor a3 = matrices3(self);
     if (pieces_into(batch_shape(self), a3.size(0), step,
@@ -2759,8 +2803,11 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
   p.info = gpu_address(status);
   p.aux = gpu_address(scratch);
   p.saux = static_cast<uint32_t>(scratch.size(1));
-  if (n > 0) {
-    factor(op::FACTOR_LDL, p, B, a3.scalar_type(), /*upper=hermitian*/ hermitian && a3.is_complex());
+  bool upper = hermitian && a3.is_complex();
+  if (n > 0 && ldl_blocked(n)) {
+    ldl_factor_blocked(a3, p, upper);
+  } else if (n > 0) {
+    factor(op::FACTOR_LDL, p, B, a3.scalar_type(), upper);
   }
   auto bs = batch_shape(self);
   assign(LD, a3.tril().view(self.sizes()));
@@ -2773,7 +2820,8 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
 }
 
 // The blocked LDL solve (LAPACK's sytrs2) from this many rows up
-// (TORCH_VK_LDL_BLOCKED: 0 never, 1 always), else LDL_SOLVE (M220).
+// (TORCH_VK_LDL_BLOCKED: 0 never, 1 always), else LDL_SOLVE (M220); the
+// blocked factorisation likewise, else LDL (M221).
 bool ldl_blocked(int64_t n) {
   static const int64_t from = [] {
     const char* e = std::getenv("TORCH_VK_LDL_BLOCKED");
@@ -2866,9 +2914,36 @@ at::Tensor& ldl_solve_out(const at::Tensor& LD, const at::Tensor& pivots, const 
 
 struct EigParams {
   uint64_t a, z, aux, aux2, state;
-  uint32_t n, budget;
+  uint32_t n, budget, k, pad;
 };
-static_assert(sizeof(EigParams) == 48, "must match shaders/eig.slang");
+static_assert(sizeof(EigParams) == 56, "must match shaders/eig.slang");
+
+// The Hessenberg reduction by columns (EIG_REFLECT, LEFT, RIGHT: gehd2's
+// steps over workgroups) from this many rows up, else in one kernel a
+// matrix (EIG_HESSENBERG) (TORCH_VK_EIG_COLUMNS: 0 never, 1 always; M222).
+bool eig_by_columns(int64_t n) {
+  static const int64_t from = [] {
+    const char* e = std::getenv("TORCH_VK_EIG_COLUMNS");
+    if (e == nullptr || *e == '\0') return int64_t(256);
+    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
+  }();
+  return n >= from;
+}
+
+// The rows a VECTOR_ROWS dispatch takes for n x n matrices: at most about
+// 2^17 steps a thread (M223).
+int64_t eig_vector_rows(int64_t n) {
+  return std::clamp<int64_t>((int64_t(1) << 17) / std::max<int64_t>(n, 1), 32, 256);
+}
+
+// eig's work a matrix for piece_matrices (M206 units): its longest
+// dispatch, the one-kernel Hessenberg reduction (about 10/3 n^3 complex
+// multiply-adds) or, by columns, a VECTOR_ROWS dispatch (rows n^2 / 2) or a
+// QR one (8 sweeps of about 3 n^2), each complex step four real ones (M222,
+// M223).
+int64_t eig_work(int64_t n) {
+  return 4 * (eig_by_columns(n) ? std::max(eig_vector_rows(n) * n * n / 2, 24 * n * n) : 10 * n * n * n / 3);
+}
 
 at::ScalarType complex_of(at::ScalarType t) {
   return t == at::kFloat || t == at::kComplexFloat ? at::kComplexFloat : at::kComplexDouble;
@@ -2883,7 +2958,19 @@ std::tuple<at::Tensor, at::Tensor> real_eig_pairs(const at::Tensor& w, const at:
 std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_vectors) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
   TORCH_CHECK(at::isfinite(a).all().item<bool>(), "torch.linalg.eig: input tensor should not contain infs or NaNs.");
+  BatchInvariantProducts invariant;  // (each matrix's results its own, in pieces: M206)
   at::ScalarType ct = complex_of(a.scalar_type());
+  if (int64_t step = piece_matrices(a, eig_work(a.size(-1)))) {
+    // (in pieces: M206, M222)
+    at::Tensor a3 = matrices3(a);
+    std::vector<at::Tensor> ws, vs;
+    in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+      auto [w, v] = general_eig(a3.narrow(0, i, len), want_vectors);
+      ws.push_back(w);
+      if (want_vectors) vs.push_back(v);
+    });
+    return {at::cat(ws), want_vectors ? at::cat(vs) : at::Tensor()};
+  }
   at::Tensor h = flat3(a).to(ct).clone(at::MemoryFormat::Contiguous);
   int64_t B = h.size(0), n = h.size(1);
   at::Tensor z = at::empty({B, n, n}, h.options());
@@ -2897,8 +2984,24 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   p.aux = gpu_address(aux);
   p.state = gpu_address(state);
   p.n = static_cast<uint32_t>(n);
-  if (B > 0 && n > 0) {
+  if (B > 0 && n > 0 && eig_by_columns(n)) {
+    // (column k's reflector, then its updates of H's columns and of H's
+    // and Z's rows over workgroups: no dispatch takes a matrix's O(n^3)
+    // work, as HESSENBERG's one workgroup does; the same arithmetic, M222)
+    at::Tensor taus = at::empty({B}, h.options());
+    p.aux2 = gpu_address(taus);
+    uint32_t b = static_cast<uint32_t>(B), rows = static_cast<uint32_t>((2 * n + 255) / 256);
+    for (int64_t k = 0; k + 2 < n; ++k) {
+      p.k = static_cast<uint32_t>(k);
+      dispatch(kernel, {op::EIG_REFLECT}, p, 1, b);
+      dispatch(kernel, {op::EIG_LEFT}, p, static_cast<uint32_t>((n - k - 1 + 255) / 256), b);
+      dispatch(kernel, {op::EIG_RIGHT}, p, rows, b);
+    }
+    p.aux2 = 0;
+  } else if (B > 0 && n > 0) {
     dispatch(kernel, {op::EIG_HESSENBERG}, p, static_cast<uint32_t>(B));
+  }
+  if (B > 0 && n > 0) {
     // A few sweeps per dispatch keeps each dispatch short; QR needs ~2-3
     // sweeps per eigenvalue, 30 per eigenvalue at most.
     p.budget = 8;
@@ -2921,13 +3024,35 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   at::Tensor smin = at::clamp_min(tabs * epsilon(c10::toRealValueType(ct)),
                                   std::numeric_limits<float>::min()).to(ct);
   p.aux2 = gpu_address(smin);
-  dispatch(kernel, {op::EIG_VECTORS}, p, static_cast<uint32_t>(B));
-  at::Tensor v = at::bmm(z, aux.narrow(1, 0, n * n).view({B, n, n}));
-  at::Tensor norms = abs2(v).sum(1, true).sqrt();
-  v = v / norms.to(ct);
-  at::Tensor big = at::gather(v, 1, abs2(v).argmax(1, true));  // [B, 1, n]
-  at::Tensor phase = at::conj_physical(big) / at::abs(big).to(ct);
-  return a.is_complex() ? std::make_tuple(values, v * phase) : real_eig_pairs(values, v * phase);
+  if (eig_by_columns(n)) {
+    // (blocks of rows from the bottom up, a thread a column over
+    // workgroups: at most about 2^17 steps a thread a dispatch, where
+    // VECTORS' thread walks its whole column, O(n^2); the same sums, M223)
+    int64_t rows = eig_vector_rows(n);
+    for (int64_t r1 = n; r1 > 0; r1 -= rows) {
+      p.k = static_cast<uint32_t>(std::max<int64_t>(r1 - rows, 0));
+      p.budget = static_cast<uint32_t>(r1);
+      dispatch(kernel, {op::EIG_VECTOR_ROWS}, p, static_cast<uint32_t>((n + 255) / 256), static_cast<uint32_t>(B));
+    }
+  } else {
+    dispatch(kernel, {op::EIG_VECTORS}, p, static_cast<uint32_t>(B));
+  }
+  at::Tensor v = at::bmm(z, aux.narrow(1, 0, n * n).view({B, n, n})).contiguous();
+  // (unit columns, each's largest component real, in a kernel: each
+  // matrix's own sums, whatever the batch, M222)
+  p.aux = gpu_address(v);
+  dispatch(kernel, {op::EIG_NORMALISE}, p, static_cast<uint32_t>((n + 255) / 256), static_cast<uint32_t>(B));
+  if (a.is_complex()) {
+    return {values, v};
+  }
+  // A real eigenvalue's vector is its complex one's real part: still an
+  // eigenvector, but shorter where the eigenvalue is repeated (any complex
+  // vector of its eigenspace): unit again (M222).
+  auto [w2, v2] = real_eig_pairs(values, v);
+  v2 = v2.contiguous();
+  p.aux = gpu_address(v2);
+  dispatch(kernel, {op::EIG_NORMALISE}, p, static_cast<uint32_t>((n + 255) / 256), static_cast<uint32_t>(B));
+  return {w2, v2};
 }
 
 // For a real matrix, eigenvalues as LAPACK's dgeev returns them: real ones
@@ -2955,7 +3080,7 @@ std::tuple<at::Tensor, at::Tensor> real_eig_pairs(const at::Tensor& w, const at:
 }
 
 bool eig_ok(const at::Tensor& a) {
-  return gpu_matrices(a) && is_square(a);
+  return gpu_matrices_any(a) && is_square(a);  // (in pieces: M222)
 }
 
 std::tuple<at::Tensor&, at::Tensor&> eig_out(const at::Tensor& a, at::Tensor& values, at::Tensor& vectors) {

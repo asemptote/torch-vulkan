@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -337,6 +338,18 @@ std::string gemv_choice() {
 }
 
 }  // namespace
+
+bool broadcast_bmm_in_place(int64_t n) {
+  // (mode 2: by n; on the HD 530 1 x 1 convolutions over 7 x 7 positions
+  // (n = 49) ran as fast or faster so, and over 56 x 56 1.3-2.2 times as
+  // fast; much fewer columns than a tile's 64 waste most of it, M244)
+  VK_PER_DEVICE(int, mode, [] {
+    const char* env = std::getenv("TORCH_VK_BCAST_BMM");
+    if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) return env[0] - '0';
+    return vkt_vendor_id() == 0x8086 ? 2 : 0;
+  }());
+  return mode == 1 || (mode == 2 && n >= 48);
+}
 
 bool coop_matmul16(at::ScalarType t) {
   return use_coopmat(t);
@@ -1392,9 +1405,11 @@ at::Tensor& bmm_out(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& 
   }
   if (is_vk(self) && is_vk(mat2) && is_vk(out) && self.dim() == 3 && mat2.dim() == 3 && self.size(0) > 1 &&
       (self.stride(0) == 0 || mat2.stride(0) == 0) && self.scalar_type() == mat2.scalar_type() &&
-      out.scalar_type() == self.scalar_type() && out.numel() > 0) {
+      out.scalar_type() == self.scalar_type() && out.numel() > 0 &&
+      !(self.stride(0) == 0 && mat2.stride(0) != 0 && broadcast_bmm_in_place(mat2.size(2)))) {
     // (one matrix for every batch, as matmul's broadcasting gives: one product
-    // of the batches side by side, not many tiny ones)
+    // of the batches side by side, not many tiny ones; for a broadcast A with
+    // enough columns, broadcast_bmm_in_place: the batched product below)
     int64_t B = self.size(0), m = self.size(1), k = self.size(2), n = mat2.size(2);
     at::Tensor r;
     if (self.stride(0) == 0) {
