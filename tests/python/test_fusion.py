@@ -373,10 +373,10 @@ def kernel(monkeypatch):
     torch._dynamo.reset()
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
 @pytest.mark.parametrize("f", ["gelu", "rms_norm"])
 def test_specialised_kernel_gives_the_interpreters_bits(kernel, f, dtype):
-    if dtype != torch.float32 and not torch_vulkan._native.capabilities() & 2:
+    if dtype != torch.float32 and not torch_vulkan._native.capabilities() & {torch.float16: 4, torch.bfloat16: 2}[dtype]:
         pytest.skip("no 16-bit storage on this device")
     torch.manual_seed(0)
     x = torch.randn(4, 40, 96, device="vk", dtype=dtype) * 2
