@@ -28,6 +28,15 @@ The 3 matches the HD 530's three subslices (GT2: 24 EUs in 3 x 8). On
 larger integrated GPUs it under-splits but never splits less than before.
 NVIDIA, AMD and Arm GPUs report a count, so nothing changes on them.
 
+On such a GPU, a product whose workgroups already fill the 3 units' slots
+(`kSgOccupancy` 8 each: 24) is not split (`sg_wanted_splits`). With the
+count of 3 alone, `fill_splits` asks for twice the slots, so products of 24
+to 47 workgroups were split in 2 or 3. The weight gradients of 1 x 1
+convolutions, as a batch of 8 per-sample products, ran slower so: for
+[144, 3136] x [3136, 24] (24 workgroups) and [256, 3136] x [3136, 64] (32),
+5.75 ms whole against 6.61 ms in pieces, and 8.77 against 9.53. With
+`TORCH_VK_COMPUTE_UNITS` set, or a reported count, the rule is unchanged.
+
 ## Results
 
 HD 530 (Mesa), main 3a46c5f, `TORCH_VK_COMPUTE_UNITS` from 0 (main's
@@ -111,6 +120,46 @@ alternating (main, branch, main, branch):
 
 Products with enough output tiles to fill the GPU (1024^3, [1000, 4096] x
 [4096, 512], [512, 8192] x [8192, 512]) run whole as before, within 1 %.
+
+The table above is from bf19e48, before the rule for full slots. The final
+branch (fb6489c) against main, alternating, same rounds:
+
+| dtype | m x k x n | main | branch |
+|---|---|---|---|
+| float32 | 147 x 100352 x 64 | 60.6 | 20.3 |
+| float32 | 27 x 100352 x 32 | 63.4 | 7.0 |
+| float32 | 64 x 25088 x 128 | 15.2 | 3.9 |
+| float32 | 64 x 25088 x 576 | 16.5 | 15.7 |
+| float32 | 128 x 6272 x 1152 | 13.7 | 13.8 |
+| float32 | 256 x 32768 x 256 | 42.3 | 35.1 |
+| float32 | 512 x 8192 x 512 | 33.0 | 33.3 |
+| float32 | 1024 x 1024 x 1024 | 15.6 | 15.7 |
+| float32 | 64 x 50176 x 64 | 30.4 | 3.8 |
+| float32 | 1000 x 4096 x 512 | 31.5 | 31.7 |
+| float32 | 128 x 25088 x 64 T | 19.9 | 5.0 |
+| float32 | 147 x 100352 x 64 T | 78.6 | 25.7 |
+| float32 | 64 x 25088 x 576 T | 21.7 | 20.8 |
+
+[128, 6272] x [6272, 1152] (36 workgroups) now runs whole, as on main.
+
+1 x 1 convolutions, float32, N = 8, `F.conv2d` and its two gradients
+(the weight gradient a batch of per-sample products, then their sum), ms,
+best of two rounds each:
+
+| C -> Co, H = W | main fwd / dx / dw | branch fwd / dx / dw |
+|---|---|---|
+| 16 -> 96, 112 | 14.26 / 18.77 / 20.20 | 14.25 / 18.70 / 16.71 |
+| 96 -> 24, 56 | 4.11 / 4.73 / 5.55 | 4.10 / 4.70 / 4.74 |
+| 24 -> 144, 56 | 6.72 / 5.76 / 5.82 | 6.70 / 5.77 / 5.77 |
+| 144 -> 24, 56 | 5.64 / 6.82 / 6.18 | 5.66 / 6.78 / 6.10 |
+| 64 -> 256, 56 | 13.19 / 10.87 / 8.78 | 13.24 / 10.90 / 8.61 |
+| 256 -> 64, 56 | 10.03 / 14.10 / 8.89 | 10.03 / 14.14 / 8.75 |
+| 64 -> 64, 56 | 3.96 / 4.28 / 3.27 | 3.95 / 4.27 / 2.78 |
+| 256 -> 128, 56, stride 2 | 4.92 / 10.82 / 6.36 | 4.98 / 10.80 / 5.76 |
+
+The forwards and input gradients are unchanged: their products have a
+short k. The other 1 x 1 shapes measured (7 to 28 wide, 32 to 1024
+channels) are within 3 % either way.
 
 ## Not covered
 
