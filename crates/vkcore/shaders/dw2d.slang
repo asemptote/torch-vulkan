@@ -105,26 +105,48 @@ void strip(uint i)
         acc[r] = A(0);
 
     int h0 = int(oh) * S - p.ph, w0 = int(ow0) * S - p.pw;
-    // (window columns inside x: the same for every row)
-    bool colok[WINMAX];
-    for (int j = 0; j < WIN; j++)
-        colok[j] = w0 + j >= 0 && w0 + j < int(p.W);
     uint xplane = plane * p.H * p.W;
-    for (int kh = 0; kh < K; kh++)
+    if (w0 >= 0 && w0 + WIN <= int(p.W))
     {
-        int ih = h0 + kh;
-        if (ih < 0 || ih >= int(p.H))
-            continue;
-        uint row = xplane + uint(ih) * p.W;
-        A xr[WINMAX];
-        for (int j = 0; j < WIN; j++)
-            xr[j] = colok[j] ? ld(p.x[row + uint(w0 + j)]) : A(0);
-        for (int r = 0; r < R; r++)
+        // (the window's columns all inside x: no tests per tap)
+        for (int kh = 0; kh < K; kh++)
         {
-            for (int kw = 0; kw < K; kw++)
+            int ih = h0 + kh;
+            if (ih < 0 || ih >= int(p.H))
+                continue;
+            uint row = xplane + uint(ih) * p.W + uint(w0);
+            A xr[WINMAX];
+            for (int j = 0; j < WIN; j++)
+                xr[j] = ld(p.x[row + uint(j)]);
+            for (int r = 0; r < R; r++)
             {
-                if (colok[r * S + kw])
+                for (int kw = 0; kw < K; kw++)
                     acc[r] = fma(xr[r * S + kw], wk[kh * K + kw], acc[r]);
+            }
+        }
+    }
+    else
+    {
+        // (window columns inside x: the same for every row)
+        bool colok[WINMAX];
+        for (int j = 0; j < WIN; j++)
+            colok[j] = w0 + j >= 0 && w0 + j < int(p.W);
+        for (int kh = 0; kh < K; kh++)
+        {
+            int ih = h0 + kh;
+            if (ih < 0 || ih >= int(p.H))
+                continue;
+            uint row = xplane + uint(ih) * p.W;
+            A xr[WINMAX];
+            for (int j = 0; j < WIN; j++)
+                xr[j] = colok[j] ? ld(p.x[row + uint(w0 + j)]) : A(0);
+            for (int r = 0; r < R; r++)
+            {
+                for (int kw = 0; kw < K; kw++)
+                {
+                    if (colok[r * S + kw])
+                        acc[r] = fma(xr[r * S + kw], wk[kh * K + kw], acc[r]);
+                }
             }
         }
     }
