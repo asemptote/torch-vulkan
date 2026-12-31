@@ -38,7 +38,7 @@ elsewhere MODE 4 runs as before.
 ## Measured
 
 HD 530 (Mesa 26.0.8), built 31 Dec 12:04 (this branch, on M236's), timed
-12:05–STOP; same layers and method as M235 (alone, best of 7 × 10; GB/s
+12:05–12:20; same layers and method as M235 (alone, best of 7 × 10; GB/s
 count x and the output once). Two rounds each way, alternating; the
 rounds agreed within 1%.
 
@@ -50,6 +50,23 @@ rounds agreed within 1%.
 | 576 @ 14, 1 | 1.67 (2.7) | 0.39 (11.5) | 0.25 (18.3) |
 | all four | 27.1 | 5.74 | 3.99 |
 
-BF16_ROWS
+bfloat16, same layers (12:12–12:19): MODE 4 41.3 ms, dw2dx 20.0, copy
+3.9. As with M236's weight gradients, bfloat16 takes far longer than
+float32 for half the bytes (and so does the stride-1 input gradient, 40
+ms against float32's 16); left for later.
 
-STEP_ROWS
+All of MobileNetV2's depthwise input gradients, float32: 71.4 ms with
+`TORCH_VK_DW2D=0`, 22.0 ms with it on (M235 and this); bfloat16 109.7 and
+60.0.
+
+MobileNetV2 training step (batch 8, 224², SGD with momentum; M235's
+method), this branch built 12:04, two alternating rounds (12:41–12:44):
+
+| | `TORCH_VK_DW2D=0` | `=1` |
+|---|--:|--:|
+| float32 | 670.1, 670.0 ms | 566.1, 566.7 |
+| bfloat16 | 777.7, 779.9 | 671.0, 670.6 |
+
+With M235 and M236 alone (same session, 12:38–12:41) the steps were 586–588
+and 690–693 ms, so this takes another 20 ms off each: 15–16% of the step
+in all with the three kernels.
