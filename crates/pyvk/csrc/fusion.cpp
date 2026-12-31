@@ -10,6 +10,8 @@
 #include <torch/library.h>
 
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
 
@@ -66,6 +68,38 @@ std::vector<uint32_t> op_set(at::IntArrayRef program) {
   return spec;
 }
 
+// Whether fused kernels run specialised to their whole program (PROG=spec,
+// docs/log/M200) rather than interpreting it (PROG=interp):
+// TORCH_VK_FUSED_SPEC=0 interprets.
+bool specialise() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_FUSED_SPEC");
+    return env == nullptr || std::strcmp(env, "0") != 0;
+  }();
+  return on;
+}
+
+// The specialisation constants of shaders/_fused.slang's PROG=spec: op_set's
+// six words, then the header (6), the inputs' modes (7), the outputs'
+// registers (8), the reduced register (9), and from 16 one word per op.
+std::vector<uint32_t> program_spec(at::IntArrayRef program, int64_t red_reg) {
+  std::vector<uint32_t> spec = op_set(program);
+  spec.resize(16 + kMaxOps, 0);
+  int64_t nin = program[0], nops = program[1], nout = program[2], nconst = program[31];
+  spec[6] = static_cast<uint32_t>(nin | (nops << 4) | (nout << 10) | (nconst << 13));
+  for (int64_t k = 0; k < nin; ++k) spec[7] |= static_cast<uint32_t>(program[kModes + k] & 3) << (2 * k);
+  for (int64_t k = 0; k < nout; ++k) spec[8] |= static_cast<uint32_t>(program[3 + k] & 15) << (4 * k);
+  spec[9] = static_cast<uint32_t>(red_reg);
+  for (int64_t o = 0; o < nops; ++o) {
+    const int64_t* w = program.data() + kOpWords + 9 * o;
+    TORCH_CHECK(w[0] >= 0 && w[0] < 8 && w[1] >= 0 && w[1] < 128 && w[2] >= 0 && w[2] < kRegs && w[3] >= 0 &&
+                    w[3] < kRegs && w[4] >= 0 && w[4] < kRegs && w[5] >= 0 && w[5] < kRegs,
+                "fused program: op ", o, " out of range");
+    spec[16 + o] = static_cast<uint32_t>(w[0] | (w[1] << 3) | (w[2] << 10) | (w[3] << 14) | (w[4] << 18) | (w[5] << 22));
+  }
+  return spec;
+}
+
 // The parts of a launch both ops share: checks, outputs (nout tensors of
 // `sizes`, dtype, plus `reduced` if defined), the inputs as the kernel reads
 // them, and the push constants; then `launch(kernel name, specialisation
@@ -73,7 +107,7 @@ std::vector<uint32_t> op_set(at::IntArrayRef program) {
 template <typename F>
 std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::TensorList inputs, at::IntArrayRef program,
                                   at::IntArrayRef sizes, int64_t nout, at::ScalarType dtype,
-                                  at::IntArrayRef reduced_sizes, bool reduce, F&& launch) {
+                                  at::IntArrayRef reduced_sizes, bool reduce, int64_t red_reg, F&& launch) {
   int64_t ninputs = static_cast<int64_t>(inputs.size());
   TORCH_CHECK(static_cast<int64_t>(program.size()) >= kOpWords && program[0] == ninputs && program[2] == nout &&
                   program[1] >= 0 && program[1] <= kMaxOps &&
@@ -119,7 +153,10 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
   const at::Tensor& words = uploaded(program, inputs[0].device());
   p.prog = gpu_address(words);
   p.n = static_cast<uint32_t>(n);
-  launch(std::string(kernel) + label, op_set(program), p);
+  if (specialise())
+    launch(std::string(kernel) + label + "_spec", program_spec(program, red_reg), p);
+  else
+    launch(std::string(kernel) + label + "_interp", op_set(program), p);
   if (kernel_dtype != dtype) {
     for (size_t k = 0; k < outs.size(); ++k) outs[k].copy_(kernel_outs[k]);
   }
@@ -130,7 +167,7 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
 // (shaders/_fused.slang's words) over `inputs`.
 std::vector<at::Tensor> fused_elementwise(at::TensorList inputs, at::IntArrayRef program, at::IntArrayRef sizes,
                                           int64_t nout, at::ScalarType dtype) {
-  return run_fused("fused_elementwise", "fused_", inputs, program, sizes, nout, dtype, {}, false,
+  return run_fused("fused_elementwise", "fused_", inputs, program, sizes, nout, dtype, {}, false, 0,
                    [&](const std::string& kernel, const std::vector<uint32_t>& spec, FusedParams& p) {
                      uint32_t groups = 0;
                      check(vkt_grid_1d(p.n, &groups, &p.stride));
@@ -148,7 +185,7 @@ std::vector<at::Tensor> fused_reduce(at::TensorList inputs, at::IntArrayRef prog
   TORCH_CHECK(len >= 1 && n % len == 0 && c10::multiply_integers(reduced_sizes) == n / len,
               "fused_reduce: rows of ", len, " do not divide ", sizes, " into ", reduced_sizes);
   TORCH_CHECK(reg >= 0 && reg < kRegs && kind >= 0 && kind <= 2, "fused_reduce: register ", reg, ", kind ", kind);
-  return run_fused("fused_reduce", "fused_reduce_", inputs, program, sizes, nout, dtype, reduced_sizes, true,
+  return run_fused("fused_reduce", "fused_reduce_", inputs, program, sizes, nout, dtype, reduced_sizes, true, reg,
                    [&](const std::string& kernel, const std::vector<uint32_t>& spec, FusedParams& p) {
                      uint32_t groups = static_cast<uint32_t>(std::clamp<int64_t>(n / len, 1, kMaxGroups));
                      p.stride = groups;
