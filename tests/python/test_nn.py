@@ -1,6 +1,7 @@
 """Neural-network ops on "vk" vs the CPU (M12), forward and backward."""
 
 import contextlib
+import hashlib
 import itertools
 import os
 import subprocess
@@ -320,11 +321,12 @@ DW2D_CASES = [
 ]
 
 
-def dw2d_outputs(path):
-    """The DW2D_CASES' outputs on vk, the inputs' gradients of the stride-1
-    ones (depthwise convolutions of the output's gradient by the flipped
-    kernel, with negative padding where the padding passes K - 1) and a
-    case with an infinite and a NaN weight, saved to path (for
+def dw2d_outputs():
+    """For each of the DW2D_CASES' outputs on vk, the inputs' gradients of
+    stride-1 cases (depthwise convolutions of the output's gradient by the
+    flipped kernel, with negative padding where the padding passes K - 1)
+    and a case with an infinite and a NaN weight: its dtype, shape and the
+    SHA-256 of its bytes, a line each (for
     test_conv_depthwise2d_bit_identical)."""
     outs = []
     for n, c, h, w_, k, s, pad, bias, dt in DW2D_CASES:
@@ -344,10 +346,12 @@ def dw2d_outputs(path):
     w[1, 0, 0, 0] = float("inf")
     w[2, 0, 2, 1] = float("nan")
     outs.append(F.conv2d(x.to("vk"), w.to("vk"), None, 1, 1, 1, 4).cpu())
-    torch.save(outs, path)
+    for t in outs:
+        data = t.contiguous().view(torch.uint8).numpy().tobytes()
+        print(t.dtype, tuple(t.shape), hashlib.sha256(data).hexdigest())
 
 
-def test_conv_depthwise2d_bit_identical(tmp_path):
+def test_conv_depthwise2d_bit_identical():
     # 2-D depthwise convolutions in strips (shaders/dw2d.slang, M235; on
     # Intel GPUs by default) give dwconv.slang MODE 0's results bit for bit,
     # forward and the stride-1 input's gradient, whatever the dtype, sizes,
@@ -355,24 +359,20 @@ def test_conv_depthwise2d_bit_identical(tmp_path):
     # TORCH_VK_DW2D=1. Each route in a subprocess.
     script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
               "import test_nn as t\n"
-              "t.dw2d_outputs(sys.argv[1])\n"
+              "t.dw2d_outputs()\n"
               "print('ok')\n")
     got = {}
     for on in ("0", "1"):
-        path = str(tmp_path / f"dw2d_{on}.pt")
-        out = subprocess.run([sys.executable, "-c", script, path],
+        out = subprocess.run([sys.executable, "-c", script],
                              env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_TRACE="1"),
                              capture_output=True, text=True, timeout=600)
         assert out.returncode == 0, out.stderr[-2000:]
         assert last_line(out.stdout) == "ok"
         launches = out.stderr.count("[torch_vulkan] dw2d_")
         assert (launches > 0) == (on == "1"), out.stderr[-2000:]
-        got[on] = torch.load(path)
-    assert len(got["0"]) == len(got["1"])
-    for i, (a, b) in enumerate(zip(got["0"], got["1"])):
-        assert a.dtype == b.dtype and a.shape == b.shape, i
-        assert torch.equal(a.view(torch.int16 if a.element_size() == 2 else torch.int32),
-                           b.view(torch.int16 if b.element_size() == 2 else torch.int32)), i
+        got[on] = out.stdout.splitlines()[-len(DW2D_CASES) - 6:-1]
+    for i, (a, b) in enumerate(zip(got["0"], got["1"], strict=True)):
+        assert a == b, (i, a, b)
 
 
 def test_subprocesses_reference_on_one_thread():
