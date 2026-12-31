@@ -625,12 +625,13 @@ ops = {
     "gelu": lambda a, b: torch.nn.functional.gelu(a),
     "silu": lambda a, b: torch.nn.functional.silu(a),
     "hardtanh": lambda a, b: torch.nn.functional.hardtanh(a, -0.5, 2.0),
+    "clone": lambda a, b: a.clone(),
 }
 g = torch.Generator().manual_seed(243)
 special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
 bits = lambda t: t.cpu().view(torch.int16)
 strided = lambda t: torch.empty(t.numel(), 2, dtype=t.dtype, device=t.device)[:, 0].copy_(t)
-for n in [4, 12, 1001, 4100]:
+for n in [4, 12, 1001, 4096, 4100]:
     x, y = (torch.cat([special, torch.randn(n + 1, generator=g) * 3])[:n + 1].to(dtype) for _ in range(2))
     xv, yv = x.to("vk"), y.to("vk")
     for name, f in ops.items():
@@ -647,7 +648,8 @@ def test_16bit_vectors_and_strided_agree(dtype):
     # multiple of 4 run four values per access (f16v, bf16v, M243;
     # TORCH_VK_VEC16=1 turns them on on every GPU); lengths that are not,
     # unaligned starts (x[1:]) and strided views run the one-value kernels.
-    # The two give the same bits, NaN included. (The CPU is no reference at
+    # The two give the same bits, NaN included. Contiguous copies (clone) move
+    # up to 16 bytes per access. (The CPU is no reference at
     # lengths like these: its scalar tail can differ from its vectorised
     # body, e.g. in the sign of gelu(-0) or a fused multiply-add.)
     if not tv._native.capabilities() & _HALF16[dtype]:
@@ -656,7 +658,7 @@ def test_16bit_vectors_and_strided_agree(dtype):
                          env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_TRACE="1"), timeout=600)
     assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
     label = "f16" if dtype == torch.float16 else "bf16"
-    assert f"unary_{label}v" in out.stderr and f"binary_{label}v" in out.stderr
+    assert f"unary_{label}v" in out.stderr and f"binary_{label}v" in out.stderr and "move_b16" in out.stderr
 
 
 _MIXED_OPS = {

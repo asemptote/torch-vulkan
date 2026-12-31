@@ -171,6 +171,31 @@ bool vector16(const char* kernel, StridedDims<K>& dims, const std::array<uint64_
   return true;
 }
 
+// A contiguous copy (move.slang's MOVE_COPY) of 1-, 2- or 4-byte elements,
+// one run after merging dims: as the widest elements, up to 16 bytes, that
+// its length and both operands' addresses allow (a bfloat16 clone as uint4s,
+// eight values per access; M243). Where vector16_on().
+template <size_t K>
+const char* move_wide(const char* kernel, const std::vector<uint32_t>& spec, StridedDims<K>& dims,
+                      const std::array<uint64_t, K>& base, std::array<int64_t, K>& itemsize) {
+  std::string_view name(kernel);
+  if (K != 3 || !(name == "move_b1" || name == "move_b2" || name == "move_b4") || spec.size() != 1 ||
+      spec[0] != op::MOVE_COPY || dims.ndim() != 1 || base[2] != 0 || dims.stride[0][0] != 1 ||
+      dims.stride[0][1] != 1 || !vector16_on()) {
+    return nullptr;
+  }
+  int64_t bytes = dims.size[0] * itemsize[0];
+  for (int64_t w : {16, 8, 4}) {
+    if (w > itemsize[0] && bytes % w == 0 && base[0] % w == 0 && base[1] % w == 0 &&
+        bytes / w < (int64_t(1) << 31)) {
+      dims.size[0] = bytes / w;
+      itemsize[0] = itemsize[1] = w;
+      return w == 16 ? "move_b16" : w == 8 ? "move_b8" : "move_b4";
+    }
+  }
+  return nullptr;
+}
+
 template <size_t K>
 void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::array<const at::Tensor*, K>& ops,
             c10::ArrayRef<uint64_t> bits) {
@@ -185,6 +210,10 @@ void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::ar
     itemsize[k] = ops[k] ? ops[k]->itemsize() : 0;
   }
   StridedDims<K> dims = plan_operands<K>(out, ops);
+  if (const char* wide = move_wide<K>(kernel, spec, dims, base, itemsize)) {
+    launch_dims<K>(wide, spec, dims, base, itemsize, bits);
+    return;
+  }
   if (vector16<K>(kernel, dims, base, itemsize)) {
     launch_dims<K>((std::string(kernel) + "v").c_str(), spec, dims, base, itemsize, bits);
     return;
