@@ -20,6 +20,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <utility>
@@ -85,6 +86,18 @@ int64_t env_int(const char* name, int64_t fallback) {
 // The device's SMs or compute units (0: unknown).
 int64_t compute_units() {
   VK_PER_DEVICE(int64_t, units, vkt_compute_units());
+  return units;
+}
+
+// The compute units gemmsg.slang's split-k pieces are sized for: the
+// device's, or 3 where it reports none (Intel's integrated GPUs before Arc,
+// lavapipe). Without a count those products never split k: on the HD 530
+// (3 subslices), the weight gradient of ResNet's stem, float32 [147, 100352]
+// x [100352, 64], ran in 3 workgroups for 60.6 ms, against 20.3 in pieces
+// sized for 3 units. 2 units' fewer pieces and 4 units' more were slower
+// for some products (M242).
+int64_t split_units() {
+  VK_PER_DEVICE(int64_t, units, compute_units() > 0 ? compute_units() : 3);
   return units;
 }
 
@@ -325,6 +338,18 @@ std::string gemv_choice() {
 }
 
 }  // namespace
+
+bool broadcast_bmm_in_place(int64_t n) {
+  // (mode 2: by n; on the HD 530 1 x 1 convolutions over 7 x 7 positions
+  // (n = 49) ran as fast or faster so, and over 56 x 56 1.3-2.2 times as
+  // fast; much fewer columns than a tile's 64 waste most of it, M244)
+  VK_PER_DEVICE(int, mode, [] {
+    const char* env = std::getenv("TORCH_VK_BCAST_BMM");
+    if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) return env[0] - '0';
+    return vkt_vendor_id() == 0x8086 ? 2 : 0;
+  }());
+  return mode == 1 || (mode == 2 && n >= 48);
+}
 
 bool coop_matmul16(at::ScalarType t) {
   return use_coopmat(t);
@@ -620,6 +645,19 @@ int64_t long_k_splits(int64_t s, int64_t cap, int64_t groups, int64_t slots, int
 int64_t long_k_pieces_sg(int64_t groups) {
   static const int64_t total = env_int("TORCH_VK_LONG_K_PIECES_SG", 720);
   return std::clamp<int64_t>(total / std::max<int64_t>(groups, 1), kLongKPieces, 144);
+}
+
+// The pieces of k gemmsg.slang's product of `groups` workgroups wants
+// (before split_pieces): enough to fill twice its slots (M121), more for a
+// long k (M84, M98). On a GPU that reports no compute units, none once the
+// workgroups fill the 3 units' slots: on the HD 530, the weight gradients of
+// 1 x 1 convolutions as a batch of 8 products, [144, 3136] x [3136, 24] in 24
+// workgroups and [256, 3136] x [3136, 64] in 32, ran 9-15 % slower in 2 and
+// 3 pieces than whole (M242).
+int64_t sg_wanted_splits(int64_t groups, int64_t k) {
+  int64_t slots = kSgOccupancy * split_units();
+  if (compute_units() == 0 && groups >= slots) return 1;
+  return long_k_splits(fill_splits(groups, 2 * slots, k, 1024, 16), 16, groups, slots, k, long_k_pieces_sg(groups));
 }
 
 // The pieces k is split into (TORCH_VK_SPLIT_K, else `wanted`), at most one
@@ -993,10 +1031,9 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
   }
-  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t kc = 0, sg_groups = sx * sy * batch;
   int64_t splits = split_pieces(
-      long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
-                    long_k_pieces_sg(sg_groups)),
+      sg_wanted_splits(sg_groups, k),
       k, kc, kSgSplitAlign);
   GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
   p.alpha = pack_param(alpha, at::kFloat);  // (the kernel scales in float32)
@@ -1050,10 +1087,9 @@ bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
   }
-  int64_t kc = 0, sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+  int64_t kc = 0, sg_groups = sx * sy * batch;
   int64_t splits = split_pieces(
-      long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
-                    long_k_pieces_sg(sg_groups)),
+      sg_wanted_splits(sg_groups, k),
       k, kc, kSgSplitAlign);
   at::Tensor prod = at::empty({batch, m, n}, c.options().dtype(at::kFloat));
   GemmParams p = gemm_params(a, b, prod, nullptr, 1.0, 0.0);
@@ -1118,10 +1154,9 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
       int64_t kc = 0;
       // (pieces of k to fill twice gemmsg's slots, in multiples of 32 of
       // k, gemmsg's block: M121)
-      int64_t sg_groups = sx * sy * batch, sg_slots = kSgOccupancy * compute_units();
+      int64_t sg_groups = sx * sy * batch;
       int64_t splits = split_pieces(
-          long_k_splits(fill_splits(sg_groups, 2 * sg_slots, k, 1024, 16), 16, sg_groups, sg_slots, k,
-                        long_k_pieces_sg(sg_groups)),
+          sg_wanted_splits(sg_groups, k),
           k, kc, kSgSplitAlign);
       if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, c.scalar_type())) {
         return true;
@@ -1370,9 +1405,11 @@ at::Tensor& bmm_out(const at::Tensor& self, const at::Tensor& mat2, at::Tensor& 
   }
   if (is_vk(self) && is_vk(mat2) && is_vk(out) && self.dim() == 3 && mat2.dim() == 3 && self.size(0) > 1 &&
       (self.stride(0) == 0 || mat2.stride(0) == 0) && self.scalar_type() == mat2.scalar_type() &&
-      out.scalar_type() == self.scalar_type() && out.numel() > 0) {
+      out.scalar_type() == self.scalar_type() && out.numel() > 0 &&
+      !(self.stride(0) == 0 && mat2.stride(0) != 0 && broadcast_bmm_in_place(mat2.size(2)))) {
     // (one matrix for every batch, as matmul's broadcasting gives: one product
-    // of the batches side by side, not many tiny ones)
+    // of the batches side by side, not many tiny ones; for a broadcast A with
+    // enough columns, broadcast_bmm_in_place: the batched product below)
     int64_t B = self.size(0), m = self.size(1), k = self.size(2), n = mat2.size(2);
     at::Tensor r;
     if (self.stride(0) == 0) {
