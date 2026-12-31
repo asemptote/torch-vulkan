@@ -30,7 +30,8 @@ nearest i/8, from a table. `erf_cr64(x)`, for a = |x| (erf is odd):
     decides it.
   - The slow path takes every coefficient, in doubles for k = 26 down to 18,
     double-double for 17 down to 8 and triple-double for 7 down to 0: about
-    2^-139, rounded as exact (`cr64_round3`).
+    2^-139, rounded as exact (`cr64_round3`). Its loops are left as loops
+    (see "First use"); the fast path's are unrolled.
 
 `unary_op`'s erf and the exact gelu call it through `m_erf_cr`, which is
 `[noinline]` like the other float64 wrappers (M175). erf's backward and
@@ -38,13 +39,14 @@ nearest i/8, from a table. `erf_cr64(x)`, for a = |x| (erf is odd):
 
 ## Checks
 
-Built from 7e52a43 (31 Dec), whose shaders are this note's.
+With 3bbf660's shaders (merging main afterwards changed none of erf's
+code):
 
 - `tools/dev/cr64_check.py erf` (mpmath at 200 bits): 2 x 10^6 samples, two
   seeds (by value over (-6.5, 6.5), by magnitude from 2^-1074, around 2^-27
   and the first intervals, and where erf reaches 1), 0 wrong on the AMD
-  Radeon (Windows) and 0 wrong on the Intel HD 530 (Linux, Mesa, built
-  31 Dec 04:06, run under the lab's shared lock). A dispatch of 2 x 10^6
+  Radeon (Windows) and 0 wrong on the Intel HD 530 (Linux, Mesa; LABBUILD,
+  run under the lab's shared lock). A dispatch of 2 x 10^6
   takes milliseconds on either GPU, far under the 0.5 s limit.
 - Every input forced down the slow path (both rounding-test bounds set to 1
   in a local build): 4 x 10^5 samples, 0 wrong, and `test_cr64.py -k erf`
@@ -73,5 +75,19 @@ terms near 2.5, each with a division) and used 1 - erfc above, by a
 continued fraction of 24 to 45 terms, so its time depended on x; the new
 one is a fixed 17-term polynomial at every x.
 
-The float64 unary module grows from 1.07 to 1.30 MB of SPIR-V (erf's body
-and the table). FIRSTUSE
+## First use
+
+The float64 unary module grows from 1.07 to 1.24 MB of SPIR-V (erf's body
+and the table). First use with the disk cache off and a module the driver
+had not seen (a constant changed in each build), after the device is up, s:
+
+| float64 | abs | erf | exp | tanh | log |
+|---|--:|--:|--:|--:|--:|
+| main | 1.7 | 0.7 | 1.8 | 1.6 | 0.8 |
+| correctly rounded | 1.2-1.3 | 2.1 | 1.3 | 1.4 | 0.7-0.8 |
+
+(two builds for the second row.) erf's pipeline is the largest of the
+module's now, like tanh's in M148. With the slow path unrolled as well it
+was 2.7 s and the module 1.30 MB; as loops, the slow path runs at the same
+speed (71.1 ms above).
+
