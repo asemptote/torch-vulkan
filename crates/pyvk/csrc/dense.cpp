@@ -445,21 +445,49 @@ void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool u
 // (or a panel of at most 64 columns) in one dispatch, m min(n, 64)
 // min(m, n, 64) multiply-adds per matrix; the solve (LU_SOLVE, or a block
 // inverse and its products) n min(n, 64) (min(n, 64) + min(k, 64)). At most
-// lu_launch_work() such units (of 4-byte elements: twice for float64 and
+// launch_work(t) such units (of 4-byte elements: twice for float64 and
 // complex64, four times for complex128) a launch: on the HD 530 PANEL took
-// 0.6 to 1 ns a unit (40 x 40), so a dispatch stays under 0.3 s there,
-// well under Windows' 2 s TDR (M201). At least 8 matrices, so
-// in_pieces leaves 4 or more in each piece, the routes of the whole batch.
-// TORCH_VK_LU_WORK=n sets the units (0: no limit but the launch's).
+// 0.6 to 1 ns a unit (40 x 40), so 2^28 units a dispatch stays under 0.3 s
+// there, well under Windows' 2 s TDR (M201); faster GPUs take more
+// (work_scale). At least 8 matrices, so in_pieces leaves 4 or more in each
+// piece, the routes of the whole batch. TORCH_VK_LU_WORK=n sets the units
+// on every device (0: no limit but the launch's).
 int64_t lu_launch_work() {
   static const int64_t n = [] {
     const char* env = std::getenv("TORCH_VK_LU_WORK");
-    return env != nullptr && *env != '\0' ? std::atoll(env) : int64_t(1) << 28;
+    return env != nullptr && *env != '\0' ? std::atoll(env) : int64_t(-1);
   }();
   return n;
 }
+
+// The device's float32 lanes over 96: the HD 530's 192 at about half the
+// clock of the GPUs counted here (compute units of 64 lanes on AMD, SMs and
+// Xe cores of 128 on NVIDIA and Intel), at least 1, so the HD 530, Mali and
+// devices of unknown size keep 2^28 units. 8 on a 12-CU AMD iGPU, which runs
+// qr, ldl_factor and the one-kernel eigh and svd 4 to 10 times as fast as
+// the HD 530 (M206).
+int64_t work_scale() {
+  uint32_t vendor = vkt_vendor_id();
+  int64_t lanes = vendor == 0x1002 ? 64 : vendor == 0x10DE || vendor == 0x8086 ? 128 : 0;
+  return std::max<int64_t>(static_cast<int64_t>(vkt_compute_units()) * lanes / 96, 1);
+}
+
+// The units a launch: TORCH_VK_LU_WORK, or 2^28 times the device's scale,
+// at most 8 for float64 and complex128 (which GPUs other than the HD 530's
+// kind run at 1/16 to 1/64 of float32's rate; 8 is what AMD's iGPU needs to
+// take 4096 matrices of 64 x 64 in one piece, as main does) and 64 for the
+// others (an L40S's count would give 189: not yet measured against the
+// 0.5 s a dispatch, M206).
+int64_t launch_work(at::ScalarType t) {
+  if (int64_t env = lu_launch_work(); env >= 0) {
+    return env;
+  }
+  VK_PER_DEVICE(int64_t, scale, work_scale());
+  bool f64 = t == at::kDouble || t == at::kComplexDouble;
+  return (int64_t(1) << 28) * std::min<int64_t>(scale, f64 ? 8 : 64);
+}
 int64_t work_matrices(int64_t work, at::ScalarType t) {
-  int64_t w = std::max<int64_t>(static_cast<int64_t>(c10::elementSize(t)) / 4, 1), budget = lu_launch_work();
+  int64_t w = std::max<int64_t>(static_cast<int64_t>(c10::elementSize(t)) / 4, 1), budget = launch_work(t);
   if (budget <= 0) return std::numeric_limits<int64_t>::max();
   return std::max<int64_t>(budget / std::max<int64_t>(work * w, 1), 8);
 }
@@ -475,6 +503,65 @@ void in_pieces(int64_t B, int64_t step, F f) {
     f(i, l);
     i += l;
   }
+}
+
+// The matrices of a piece for a factorisation of t's matrices whose largest
+// dispatch does `work` units a matrix (M201's bound, as for LU: eigh, svd
+// and LDL take a matrix in one kernel, QR a panel), where t's are more than
+// one launch takes or the bound allows; 0 where one launch takes them all.
+// Pieces have at least 4 matrices (in_pieces), the routes of the whole
+// batch (M206).
+int64_t piece_matrices(const at::Tensor& t, int64_t work) {
+  int64_t B = 1;
+  for (int64_t d = 0; d + 2 < t.dim(); ++d) B *= t.size(d);
+  int64_t step = std::min(chunk_matrices(t.size(-2) * t.size(-1)), work_matrices(work, t.scalar_type()));
+  return B > step ? step : 0;
+}
+
+// An output of a factorisation in pieces: the tensor, its shape past the
+// batch dimensions, and its dtype.
+struct PieceOut {
+  at::Tensor* t;
+  std::vector<int64_t> tail;
+  at::ScalarType dtype;
+};
+
+// Runs f(i, len, outs) for each piece of a batch `bs` of B matrices, outs
+// narrowed to the piece's matrices, where every output, resized to the
+// whole batch, is contiguous and of its dtype: the pieces then write their
+// results in place (gathering them cost 6 to 19% of qr and ldl_factor at
+// 4096 x 64 x 64, M206). False, with nothing run, where one is not.
+template <class F>
+bool pieces_into(const std::vector<int64_t>& bs, int64_t B, int64_t step, std::vector<PieceOut> outs, F f) {
+  for (auto& o : outs) {
+    std::vector<int64_t> shape = bs;
+    shape.insert(shape.end(), o.tail.begin(), o.tail.end());
+    at::native::resize_output(*o.t, shape);
+    if (!o.t->is_contiguous() || o.t->scalar_type() != o.dtype) {
+      return false;
+    }
+  }
+  in_pieces(B, step, [&](int64_t i, int64_t len) {
+    std::vector<at::Tensor> v;
+    for (auto& o : outs) {
+      std::vector<int64_t> shape{B};
+      shape.insert(shape.end(), o.tail.begin(), o.tail.end());
+      v.push_back(o.t->view(shape).narrow(0, i, len));
+    }
+    f(i, len, v);
+  });
+  return true;
+}
+
+// QR's work a matrix (its panels, as LU's: M201) for piece_matrices.
+int64_t qr_work(const at::Tensor& t) {
+  int64_t m = t.size(-2), n = t.size(-1);
+  return m * std::min<int64_t>(n, kBlock) * std::min<int64_t>({m, n, kBlock});
+}
+
+// t's matrices as [B, rows, cols] (a view where it can be).
+at::Tensor matrices3(const at::Tensor& t) {
+  return t.reshape({-1, t.size(-2), t.size(-1)});
 }
 
 // Runs f(i, y) to solve, in place, the pieces y of x3 [B, n, k] (contiguous;
@@ -2207,7 +2294,7 @@ at::Tensor& cholesky_inverse_out(const at::Tensor& a, bool upper, at::Tensor& ou
   TORCH_CHECK(a.size(-1) == a.size(-2), "cholesky_inverse", ": A must be batches of square matrices, but they are ", a.size(-2), " by ",
               a.size(-1), " matrices");
   check_castable_out(a, "cholesky_inverse", "result", a.scalar_type(), out);
-  if (!gpu_matrices(a) || !is_vk(out)) {
+  if (!gpu_matrices_any(a) || !is_vk(out)) {
     on_cpu("aten::cholesky_inverse", "out", a, upper, out);
     return out;
   }
@@ -2227,8 +2314,30 @@ at::Tensor cholesky_inverse_vk(const at::Tensor& a, bool upper) {
 // ---------------------------------------------------------------- QR family
 
 std::tuple<at::Tensor&, at::Tensor&> geqrf_out(const at::Tensor& a, at::Tensor& qr, at::Tensor& tau) {
-  if (!gpu_matrices(a) || !is_vk(qr)) {
+  if (!gpu_matrices_any(a) || !is_vk(qr)) {
     on_cpu("aten::geqrf", "a", a, qr, tau);
+    return {qr, tau};
+  }
+  if (int64_t step = piece_matrices(a, qr_work(a))) {
+    // (in pieces: M206)
+    at::Tensor a3 = matrices3(a);
+    int64_t m = a.size(-2), n = a.size(-1);
+    if (pieces_into(batch_shape(a), a3.size(0), step,
+                    {{&qr, {m, n}, a.scalar_type()}, {&tau, {std::min(m, n)}, a.scalar_type()}},
+                    [&](int64_t i, int64_t len, std::vector<at::Tensor>& o) {
+                      at::geqrf_outf(a3.narrow(0, i, len), o[0], o[1]);
+                    })) {
+      return {qr, tau};
+    }
+    std::vector<at::Tensor> qs, ts;
+    in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+      auto [q, t] = at::geqrf(a3.narrow(0, i, len));
+      qs.push_back(q);
+      ts.push_back(t);
+    });
+    at::Tensor t = at::cat(ts);
+    assign(qr, at::cat(qs).view(a.sizes()));
+    assign(tau, t.view(with_tail(batch_shape(a), {t.size(1)})));
     return {qr, tau};
   }
   at::Tensor a3 = batched(a);
@@ -2254,8 +2363,18 @@ at::Tensor& householder_product_out(const at::Tensor& a, const at::Tensor& tau, 
   TORCH_CHECK(tau.scalar_type() == a.scalar_type(), "torch.linalg.householder_product: tau dtype ", tau.scalar_type(),
               " does not match input dtype ", a.scalar_type());
   check_castable_out(a, "torch.linalg.householder_product", "result", a.scalar_type(), out);
-  if (!gpu_matrices(a) || !is_vk(tau) || !is_vk(out)) {
+  if (!gpu_matrices_any(a) || !is_vk(tau) || !is_vk(out)) {
     on_cpu("aten::linalg_householder_product", "out", a, tau, out);
+    return out;
+  }
+  if (int64_t step = piece_matrices(a, qr_work(a))) {
+    // (in pieces: M206)
+    at::Tensor a3 = matrices3(a), t2 = tau.reshape({-1, tau.size(-1)});
+    std::vector<at::Tensor> qs;
+    in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+      qs.push_back(at::linalg_householder_product(a3.narrow(0, i, len), t2.narrow(0, i, len)));
+    });
+    assign(out, at::cat(qs).view(a.sizes()), /*castable=*/true);
     return out;
   }
   at::Tensor a3 = batched(a);
@@ -2290,8 +2409,20 @@ at::Tensor& ormqr_out(const at::Tensor& a, const at::Tensor& tau, const at::Tens
     TORCH_CHECK(c.sizes().slice(0, c.dim() - 2).equals(batch), "torch.ormqr: Expected batch dimensions of other to "
                 "be equal to input.shape[:-2], but got ", c.sizes().slice(0, c.dim() - 2));
   }
-  if (!gpu_matrices(a) || !is_vk(tau) || !is_vk(c) || !is_vk(out) || c.scalar_type() != a.scalar_type()) {
+  if (!gpu_matrices_any(a) || !is_vk(tau) || !is_vk(c) || !is_vk(out) || c.scalar_type() != a.scalar_type()) {
     on_cpu("aten::ormqr", "out", a, tau, c, left, transpose, out);
+    return out;
+  }
+  int64_t pa = piece_matrices(a, qr_work(a)), pc = piece_matrices(c, qr_work(c));
+  if (pa > 0 || pc > 0) {
+    // (in pieces: M206; a, tau and c have the same batch)
+    int64_t s2 = pa > 0 && pc > 0 ? std::min(pa, pc) : std::max(pa, pc);
+    at::Tensor a3 = matrices3(a), t2 = tau.reshape({-1, tau.size(-1)}), c3 = matrices3(c);
+    std::vector<at::Tensor> cs;
+    in_pieces(a3.size(0), s2, [&](int64_t i, int64_t len) {
+      cs.push_back(at::ormqr(a3.narrow(0, i, len), t2.narrow(0, i, len), c3.narrow(0, i, len), left, transpose));
+    });
+    assign(out, at::cat(cs).view(c.sizes()));
     return out;
   }
   // Reflectors as an m x m-wide block (Q is m x m for left, n x n for right).
@@ -2310,8 +2441,45 @@ at::Tensor ormqr_vk(const at::Tensor& a, const at::Tensor& tau, const at::Tensor
 
 std::tuple<at::Tensor&, at::Tensor&> linalg_qr_out(const at::Tensor& a, c10::string_view mode, at::Tensor& Q,
                                                    at::Tensor& R) {
-  if (!gpu_matrices(a) || !is_vk(Q)) {
+  if (!gpu_matrices_any(a) || !is_vk(Q)) {
     on_cpu("aten::linalg_qr", "out", a, mode, Q, R);
+    return {Q, R};
+  }
+  if (int64_t step = piece_matrices(a, qr_work(a))) {
+    // (in pieces: M206)
+    at::Tensor a3 = matrices3(a);
+    {
+      int64_t m = a.size(-2), n = a.size(-1), k = std::min(m, n);
+      int64_t rr = mode == "complete" ? m : k;
+      std::vector<PieceOut> outs{{&R, {rr, n}, a.scalar_type()}};
+      if (mode != "r") {
+        outs.push_back({&Q, {m, rr}, a.scalar_type()});
+      }
+      if (pieces_into(batch_shape(a), a3.size(0), step, outs, [&](int64_t i, int64_t len, std::vector<at::Tensor>& o) {
+            at::Tensor q = mode != "r" ? o[1] : at::empty({0}, a.options());
+            at::linalg_qr_outf(a3.narrow(0, i, len), mode, q, o[0]);
+          })) {
+        if (mode == "r") {
+          at::native::resize_output(Q, {0});
+        }
+        return {Q, R};
+      }
+    }
+    std::vector<at::Tensor> qs, rs;
+    in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+      auto [q, r] = at::linalg_qr(a3.narrow(0, i, len), mode);
+      qs.push_back(q);
+      rs.push_back(r);
+    });
+    auto bs = batch_shape(a);
+    at::Tensor r = at::cat(rs);
+    assign(R, r.view(with_tail(bs, {r.size(1), r.size(2)})));
+    if (mode != "r") {
+      at::Tensor q = at::cat(qs);
+      assign(Q, q.view(with_tail(bs, {q.size(1), q.size(2)})));
+    } else {
+      at::native::resize_output(Q, {0});
+    }
     return {Q, R};
   }
   bool complete = mode == "complete", want_q = mode != "r";
@@ -2337,11 +2505,29 @@ std::tuple<at::Tensor&, at::Tensor&> eigh_out(const at::Tensor& a, c10::string_v
   if (compute_v) check_out_device(a, vectors);
   check_exact_out(a, c10::toRealValueType(a.scalar_type()), values);
   if (compute_v) check_exact_out(a, a.scalar_type(), vectors);
-  if (!gpu_matrices(a) || !is_square(a) || !is_vk(values)) {
+  if (!gpu_matrices_any(a) || !is_square(a) || !is_vk(values)) {
     on_cpu("aten::_linalg_eigh", "eigenvalues", a, uplo, compute_v, values, vectors);
     return {values, vectors};
   }
   BatchInvariantProducts invariant;  // (M203)
+  int64_t na = a.size(-1);
+  if (int64_t step = piece_matrices(a, na * na * std::min<int64_t>(na, kBlock))) {
+    // (in pieces: M206)
+    at::Tensor a3 = matrices3(a);
+    std::vector<at::Tensor> ws, vs;
+    in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+      auto [w, v] = at::_linalg_eigh(a3.narrow(0, i, len), uplo, compute_v);
+      ws.push_back(w);
+      vs.push_back(v);
+    });
+    assign(values, at::cat(ws).view(with_tail(batch_shape(a), {na})));
+    if (compute_v) {
+      assign(vectors, at::cat(vs).view(a.sizes()));
+    } else {
+      at::native::resize_output(vectors, {0});
+    }
+    return {values, vectors};
+  }
   // Symmetric (Hermitian) matrix from the chosen triangle and the real part
   // of the diagonal.
   bool upper = uplo == "U" || uplo == "u";  // (either case, as the CPU)
@@ -2379,11 +2565,36 @@ std::tuple<at::Tensor, at::Tensor> eigh_vk(const at::Tensor& a, c10::string_view
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> svd_out(const at::Tensor& a, bool full_matrices, bool compute_uv,
                                                           std::optional<c10::string_view> driver, at::Tensor& U,
                                                           at::Tensor& S, at::Tensor& Vh) {
-  if (!gpu_matrices(a) || !is_vk(S)) {
+  if (!gpu_matrices_any(a) || !is_vk(S)) {
     on_cpu("aten::_linalg_svd", "U", a, full_matrices, compute_uv, driver, U, S, Vh);
     return {U, S, Vh};
   }
   BatchInvariantProducts invariant;  // (M203)
+  {
+    int64_t m = a.size(-2), n = a.size(-1), k = std::min(m, n);
+    if (int64_t step = piece_matrices(a, std::max(m, n) * k * std::min<int64_t>(k, kBlock))) {
+      // (in pieces: M206)
+      at::Tensor a3 = matrices3(a);
+      std::vector<at::Tensor> us, ss, vs;
+      in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+        auto [u, sv, vh] = at::_linalg_svd(a3.narrow(0, i, len), full_matrices, compute_uv, driver);
+        us.push_back(u);
+        ss.push_back(sv);
+        vs.push_back(vh);
+      });
+      auto bs = batch_shape(a);
+      assign(S, at::cat(ss).view(with_tail(bs, {k})));
+      if (!compute_uv) {
+        at::native::resize_output(U, {0});
+        at::native::resize_output(Vh, {0});
+        return {U, S, Vh};
+      }
+      at::Tensor u = at::cat(us), vh = at::cat(vs);
+      assign(U, u.view(with_tail(bs, {u.size(1), u.size(2)})));
+      assign(Vh, vh.view(with_tail(bs, {vh.size(1), vh.size(2)})));
+      return {U, S, Vh};
+    }
+  }
   int64_t m = a.size(-2), n = a.size(-1), k = std::min(m, n);
   bool wide = m < n;  // work with A^H (tall): A = U S V^H  <=>  A^H = V S U^H
   at::Tensor a3 = batched(wide ? adj(a) : a);
@@ -2457,7 +2668,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
   TORCH_CHECK(a.size(-2) == (vector ? b.size(-1) : b.size(-2)),
               vector ? "torch.linalg.lstsq: input.size(-2) should match other.size(-1)"
                      : "torch.linalg.lstsq: input.size(-2) should match other.size(-2)");
-  if (!gpu_matrices(a) || !is_vk(b) || b.scalar_type() != a.scalar_type() || !is_vk(solution)) {
+  if (!gpu_matrices_any(a) || !is_vk(b) || b.scalar_type() != a.scalar_type() || !is_vk(solution)) {
     on_cpu("aten::linalg_lstsq", "out", a, b, rcond, driver, solution, residuals, rank, singular_values);
     return {solution, residuals, rank, singular_values};
   }
@@ -2500,8 +2711,41 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Tensor& self, bool hermitian,
                                                                     bool check, at::Tensor& LD, at::Tensor& pivots,
                                                                     at::Tensor& info) {
-  if (!gpu_matrices(self) || !is_square(self) || !is_vk(LD)) {
+  if (!gpu_matrices_any(self) || !is_square(self) || !is_vk(LD)) {
     on_cpu("aten::linalg_ldl_factor_ex", "out", self, hermitian, check, LD, pivots, info);
+    return {LD, pivots, info};
+  }
+  int64_t nl = self.size(-1);
+  // (n^3 / 3: LDL's one unblocked kernel a matrix takes about a third of
+  // LU's time per unit of its bound, 4096 matrices of 64 x 64 in 412 ms on
+  // the HD 530 in float32, M206)
+  if (int64_t step = piece_matrices(self, std::max<int64_t>(nl * nl * nl / 3, 1))) {
+    // (in pieces: M206)
+    at::Tensor a3 = matrices3(self);
+    if (pieces_into(batch_shape(self), a3.size(0), step,
+                    {{&LD, {nl, nl}, self.scalar_type()}, {&pivots, {nl}, at::kInt}, {&info, {}, at::kInt}},
+                    [&](int64_t i, int64_t len, std::vector<at::Tensor>& o) {
+                      at::linalg_ldl_factor_ex_outf(a3.narrow(0, i, len), hermitian, false, o[0], o[1], o[2]);
+                    })) {
+      if (check) {
+        check_errors(info, "torch.linalg.ldl_factor_ex", self.dim() == 2);
+      }
+      return {LD, pivots, info};
+    }
+    std::vector<at::Tensor> ls, ps, is;
+    in_pieces(a3.size(0), step, [&](int64_t i, int64_t len) {
+      auto [l, pv, in] = at::linalg_ldl_factor_ex(a3.narrow(0, i, len), hermitian, false);
+      ls.push_back(l);
+      ps.push_back(pv);
+      is.push_back(in);
+    });
+    auto bs = batch_shape(self);
+    assign(LD, at::cat(ls).view(self.sizes()));
+    assign(pivots, at::cat(ps).view(with_tail(bs, {nl})));
+    assign(info, at::cat(is).view(bs));
+    if (check) {
+      check_errors(info, "torch.linalg.ldl_factor_ex", self.dim() == 2);
+    }
     return {LD, pivots, info};
   }
   at::Tensor a3 = batched(self);
