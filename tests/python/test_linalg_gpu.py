@@ -627,3 +627,28 @@ def test_lu_small_subgroups_match(tmp_path):
         for k in res[0]:
             for x, y in zip(res[0][k], other[k]):
                 assert x.numpy().tobytes() == y.numpy().tobytes(), k
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
+def test_lu_family_more_matrices_than_a_launch(dtype):
+    # More matrices than a launch takes (65535 workgroups a grid dimension):
+    # the LU family in pieces, each matrix's results those of a smaller batch
+    B, n = 70000, 6
+    g = torch.Generator().manual_seed(0)
+    a = torch.randn(B, n, n, generator=g, dtype=torch.float64).to(dtype) + 2 * torch.eye(n, dtype=dtype)
+    b = torch.randn(B, n, 2, generator=g, dtype=torch.float64).to(dtype)
+    a, b = a.to("vk"), b.to("vk")
+
+    def ops(a, b):
+        lu, piv = torch.linalg.lu_factor(a)
+        return [lu, piv, *torch.linalg.lu(a), *torch.lu_unpack(lu, piv), torch.linalg.solve(a, b),
+                torch.linalg.solve(a, b.mT, left=False), torch.linalg.lu_solve(lu, piv, b, adjoint=True),
+                torch.linalg.inv(a), torch.linalg.det(a), *torch.linalg.slogdet(a)]
+
+    with on_gpu():
+        whole = ops(a, b)
+        parts = [ops(a[i:i + 20000], b[i:i + 20000]) for i in range(0, B, 20000)]
+    for k, x in enumerate(whole):
+        y = torch.cat([p[k].cpu() for p in parts])
+        assert x.cpu().numpy().tobytes() == y.numpy().tobytes(), k
+    check(whole[11], torch.linalg.inv(a.cpu()), rtol=1e-2, atol=1e-3)  # (some of the 70000 ill-conditioned)
