@@ -210,6 +210,10 @@ const char* dtype_label(at::ScalarType t);
 // supports them; nullptr otherwise.
 const char* storage_label(at::ScalarType t);
 
+// Whether 16-bit kernels may take four contiguous values per access where
+// their operands allow (TORCH_VK_VEC16; on by default on Intel, M243).
+bool vector16_enabled();
+
 // Whether float16 matrix products and convolutions may multiply and add in
 // float16 (TORCH_VK_FP16_ARITHMETIC=1, torch_vulkan.set_fp16_arithmetic):
 // off by default, results then matching the CPU's float32 sums rounded once.

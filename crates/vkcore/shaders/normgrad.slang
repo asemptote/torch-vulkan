@@ -89,6 +89,11 @@ struct Params
 // update per thread, the threads' results combined by Chan et al.'s
 // formula) rather than two (M230)
 [vk::constant_id(5)] const int ONEPASS = 0;
+// NORMGRAD_AFFINE, _APPLY_BN and _APPLY_GN on f16 and bf16: each thread
+// takes four contiguous values a step, as vectors of four (L a multiple of
+// 4, so that the four share a slice; x, g and out 8-byte aligned): the
+// same arithmetic per value, a quarter of the accesses (M260)
+[vk::constant_id(6)] const int VEC = 0;
 
 T scalar(uint2 w)
 {
@@ -229,6 +234,60 @@ void finish(uint o, T sg, T sgx)
         ((X*)p.gb16)[o] = STORE(sg);
     }
 }
+
+#if defined(T_f16) || defined(T_bf16)
+typedef vector<S16, 4> X4;
+
+// The element-wise ops on values 4 i to 4 i + 3, all of slice o (VEC), each
+// value as the one-value loop computes it.
+void elementwise4(uint i, uint o)
+{
+    float4 xv = float4(0), gv = float4(0);
+    if (OP != NORMGRAD_APPLY_BN || TRAIN != 0)
+    {
+        X4 v = ((X4*)p.x)[i];
+        xv = float4(LOAD(v.x), LOAD(v.y), LOAD(v.z), LOAD(v.w));
+    }
+    if (OP != NORMGRAD_AFFINE)
+    {
+        X4 v = ((X4*)p.g)[i];
+        gv = float4(LOAD(v.x), LOAD(v.y), LOAD(v.z), LOAD(v.w));
+    }
+    float4 r;
+    if (OP == NORMGRAD_AFFINE)
+    {
+        float a = p.a[o], c = p.c[o];
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            r[k] = xv[k] * a + c;
+    }
+    else if (OP == NORMGRAD_APPLY_BN)
+    {
+        float a = p.a[o];
+        if (TRAIN != 0)
+        {
+            float ctr = HAS_CENTER != 0 ? p.center[o] : 0.0f, b = p.b[o], c = p.c[o];
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                r[k] = ((gv[k] - (xv[k] - ctr) * b) - c) * a;
+        }
+        else
+        {
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                r[k] = gv[k] * a;
+        }
+    }
+    else
+    {
+        float a = p.a[o], b = p.b[o], c = p.c[o];
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            r[k] = a * gv[k] + b * xv[k] + c;
+    }
+    ((X4*)p.out)[i] = X4(STORE(r.x), STORE(r.y), STORE(r.z), STORE(r.w));
+}
+#endif
 
 [shader("compute")]
 [numthreads(G, 1, 1)]
@@ -529,6 +588,9 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         }
         return;
     }
+    // (VEC: i counts groups of four values, and L is in fours)
+    if (VEC != 0)
+        L /= 4u;
     uint total = p.outer * O * L;
     uint i0 = gid.x * G + tid, stride = p.ngroups * G;
     uint q0 = i0 / L, sq = stride / L;
@@ -544,6 +606,13 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             o += dout + c;
             o -= select(o >= O, O, 0u);
         }
+#if defined(T_f16) || defined(T_bf16)
+        if (VEC != 0)
+        {
+            elementwise4(i, o);
+            continue;
+        }
+#endif
         if (OP == NORMGRAD_AFFINE)
         {
             p.out[i] = STORE(LOAD(p.x[i]) * p.a[o] + p.c[o]);

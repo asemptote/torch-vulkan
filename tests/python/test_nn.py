@@ -1544,6 +1544,74 @@ def test_batch_norm_channels_last(shape, dtype, wdtype, training):
             torch.testing.assert_close(gt / scale, wt.detach() / scale, atol=1e-4, rtol=0)
 
 
+NORM16_VEC_SCRIPT = r"""
+import hashlib, sys, torch, torch.nn.functional as F, torch_vulkan as tv
+A = torch.ops.aten
+g = torch.Generator().manual_seed(260)
+special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 6e-8, 1e-40, 3e4])
+def make(shape, scale=3.0, shift=0.0):
+    n = 1
+    for s in shape:
+        n *= s
+    return (torch.randn(n, generator=g) * scale + shift).view(shape)
+def h(*ts):
+    d = hashlib.sha256()
+    for t in ts:
+        t = t.detach().cpu().contiguous()
+        d.update((t.view(torch.int16) if t.element_size() == 2 else t.view(torch.int32)).numpy().tobytes())
+    return d.hexdigest()[:16]
+for dtype in (torch.float16, torch.bfloat16):
+    for shape in [(2, 3, 4, 5), (3, 5, 7, 7), (2, 6, 14, 14), (4, 8, 8, 8), (1, 4, 2, 2), (5, 2, 1, 12), (2, 3, 6, 10)]:
+        c = shape[1]
+        for pdtype in (dtype, torch.float32):
+            x = make(shape, 3, 2)
+            x.view(-1)[:4] = special[:4] if shape == (2, 6, 14, 14) else x.view(-1)[:4]
+            gy = make(shape)
+            xv, gv = x.to(dtype).to("vk"), gy.to(dtype).to("vk")
+            w, b = make((c,)).to(pdtype).to("vk"), make((c,)).to(pdtype).to("vk")
+            rm, rv = make((c,)).to(pdtype).to("vk"), (make((c,)).abs() + 0.5).to(pdtype).to("vk")
+            for off in (0, 1):  # (1: x and g 2 bytes past an 8-byte boundary: the one-value kernels)
+                xo = torch.empty(xv.numel() + 1, dtype=dtype, device="vk")[off:off + xv.numel()].view(shape).copy_(xv)
+                go = torch.empty(gv.numel() + 1, dtype=dtype, device="vk")[off:off + gv.numel()].view(shape).copy_(gv)
+                y, sm, si = A.native_batch_norm(xo, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5)
+                bt = A.native_batch_norm_backward(go, xo, w, rm, rv, sm, si, True, 1e-5, [True, True, True])
+                ye = A.native_batch_norm(xo, w, b, rm, rv, False, 0.1, 1e-5)[0]
+                be = A.native_batch_norm_backward(go, xo, w, rm, rv, sm, si, False, 1e-5, [True, True, True])
+                print(dtype, shape, pdtype, off, "bn", h(y, sm, si, *bt, ye, *be), flush=True)
+        if c % 2 == 0:
+            xg = make(shape, 3, 2).to(dtype).to("vk")
+            wg, bg = make((c,)).to(dtype).to("vk"), make((c,)).to(dtype).to("vk")
+            yg, mg, rg = A.native_group_norm(xg, wg, bg, shape[0], c, shape[2] * shape[3], 2, 1e-5)
+            gg = A.native_group_norm_backward(gv, xg, mg, rg, wg, shape[0], c, shape[2] * shape[3], 2,
+                                              [True, True, True])
+            print(dtype, shape, "gn", h(yg, mg, rg, *gg), flush=True)
+print("ok")
+"""
+
+
+def test_norm_16bit_vectors_bit_identical():
+    # float16 and bfloat16 batch norm's output and input gradient (train and
+    # eval) and group norm's, where L is a multiple of 4 and the operands are
+    # 8-byte aligned: four values a thread a step (normgrad.slang's VEC,
+    # M260; TORCH_VK_VEC16=1 turns it on on every GPU), with the bits of the
+    # one-value kernels (TORCH_VK_VEC16=0), inf and NaN included; L not a
+    # multiple of 4 and unaligned x take the one-value kernels either way
+    if not tv._native.capabilities() & 6 == 6:
+        pytest.skip("no 16-bit storage kernels on this device")
+    runs = {}
+    for v in ("1", "0"):
+        out = subprocess.run([sys.executable, "-c", NORM16_VEC_SCRIPT], capture_output=True, text=True,
+                             env=dict(os.environ, TORCH_VK_VEC16=v, TORCH_VK_TRACE="1"), timeout=900)
+        assert out.returncode == 0 and last_line(out.stdout) == "ok", out.stdout[-2000:] + out.stderr[-3000:]
+        lines = out.stdout.splitlines()
+        trace = [s for s in lines if s.startswith("[torch_vulkan] normgrad_")]
+        runs[v] = ([s for s in lines if not s.startswith(("BLAS : ", "[torch_vulkan]"))],
+                   {op: sum(1 for s in trace if f"[{op}, " in s and ", 256, 0, 1]" in s) for op in (1, 2, 4)})
+    assert runs["1"][0] == runs["0"][0]
+    # (four-value launches of NORMGRAD_APPLY_BN 1, _APPLY_GN 2 and _AFFINE 4)
+    assert sum(runs["0"][1].values()) == 0 and min(runs["1"][1].values()) >= 8, runs
+
+
 def test_batch_norm_integer_inputs_raise():
     # (as the CPU: no batch norm for integer or bool inputs)
     for dtype in (torch.int64, torch.uint8, torch.bool):
