@@ -347,3 +347,75 @@ def test_mean_backward_reads_the_rows(made):
     f(xe).backward(g)
     torch.testing.assert_close(xc.grad, xe.grad)
     assert made == [1, 1]
+
+
+# The kernel specialised to each program (docs/log/M208), the default on AMD
+# GPUs only, is forced on here, on every device (CI's lavapipe too): the
+# same programs through both kernels give the same bits. (A subset of the
+# ops: each program is a pipeline of its own, compiled at its first launch.)
+
+
+def _same_bits(a, b):
+    return bool(((a == b) | (a.isnan() & b.isnan())).all())
+
+
+@pytest.fixture
+def kernel(monkeypatch):
+    def use(k):
+        monkeypatch.setattr(_fusion, "KERNEL", k)
+        torch._dynamo.reset()
+
+    yield use
+    torch._dynamo.reset()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("f", ["gelu", "rms_norm"])
+def test_specialised_kernel_gives_the_interpreters_bits(kernel, f, dtype):
+    if dtype != torch.float32 and not torch_vulkan._native.capabilities() & 2:
+        pytest.skip("no 16-bit storage on this device")
+    torch.manual_seed(0)
+    x = torch.randn(4, 40, 96, device="vk", dtype=dtype) * 2
+    w = torch.randn(96, device="vk", dtype=dtype)
+    g = torch.randn_like(x)
+    fn = (lambda x, w: new_gelu(x) * w) if f == "gelu" else rms_norm
+    results = []
+    for k in (1, 2):
+        kernel(k)
+        xc, wc = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
+        y = torch.compile(fn, backend="vk")(xc, wc)
+        y.backward(g)
+        results.append((y.detach(), xc.grad, wc.grad))
+    for a, b in zip(*results):
+        assert _same_bits(a, b)
+
+
+_SPEC_OPS = ["UNARY_TANH", "UNARY_ERF", "UNARY_EXP", "UNARY_LOG", "UNARY_RSQRT", "UNARY_SIGMOID", "BINARY_POW",
+             "BINARY_DIV", "BINARY_GELU_TANH_BACKWARD", "COMPARE_GT"]
+
+
+@pytest.mark.parametrize("name", _SPEC_OPS)
+def test_specialised_ops_give_the_interpreters_bits(name):
+    codes = torch_vulkan._native.opcodes()
+    torch.manual_seed(0)
+    x = torch.randn(1000, device="vk") * 4
+    y = torch.randn(1000, device="vk") * 4
+    kind = {"UNARY": 0, "BINARY": 1, "COMPARE": 2}[name.split("_")[0]]
+    # (r2 = op(r0, r1); r3 = r2 * r0 + r1: a multiply and an add of two ops)
+    head = [2, 3, 1, 4, 0, 0, 0] + [0] * 8 + [1] * 8 + [1] * 8 + [0]
+    program = head + [kind, codes[name], 2, 0, 1, 0, 0x3F000000, 0x3F800000, 0]
+    program += [1, codes["BINARY_MUL"], 3, 2, 0, 0, 0, 0, 0] + [1, codes["BINARY_ADD"], 4, 3, 1, 0, 0, 0, 0]
+    outs = [torch.ops.torch_vulkan.fused_elementwise([x, y], program, [1000], 1, torch.float32, k)[0] for k in (1, 2)]
+    assert _same_bits(*outs)
+
+
+def test_specialised_reduce_gives_the_interpreters_bits():
+    codes = torch_vulkan._native.opcodes()
+    x = torch.randn(40, 77, device="vk")
+    v = torch.randn(77, device="vk")
+    head = [2, 1, 1, 2, 0, 0, 0] + [0, 2] + [0] * 6 + [1, 1] + [0] * 6 + [1, 77] + [0] * 6 + [0]
+    program = head + [1, codes["BINARY_MUL"], 2, 0, 1, 0, 0, 0, 0]
+    for kind in (0, 1, 2):
+        a, b = (torch.ops.torch_vulkan.fused_reduce([x, v], program, [40, 77], 1, torch.float32, 2, kind, [40], 77, k)
+                for k in (1, 2))
+        assert _same_bits(a[0], b[0]) and _same_bits(a[1], b[1])
