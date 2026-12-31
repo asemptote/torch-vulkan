@@ -697,15 +697,12 @@ double erf_cr64(double x)
         if (!ok)
         {
             double pt = cr64_d(CR64_ERF[b + 52]);
-            [ForceUnroll]
             for (int k = 25; k >= 18; k--)
                 pt = cr64_d(CR64_ERF[b + 44 + k - 18]) + t * pt;
             double2 d = double2(pt, 0.0l);
-            [ForceUnroll]
             for (int k = 17; k >= 8; k--)
                 d = dd_add(cr64_d2(CR64_ERF[b + 24 + 2 * (k - 8)], CR64_ERF[b + 25 + 2 * (k - 8)]), dd_mul(d, double2(t, 0.0l)));
             double3 yt = td_of(d);
-            [ForceUnroll]
             for (int k = 7; k >= 0; k--)
                 yt = td_add(cr64_d3(CR64_ERF[b + 3 * k], CR64_ERF[b + 3 * k + 1], CR64_ERF[b + 3 * k + 2]),
                             td_mul(yt, double3(t, 0.0l, 0.0l)));
