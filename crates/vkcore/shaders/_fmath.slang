@@ -224,9 +224,10 @@ float m_atanh(float x)
 
 float m_erf(float x) { return erf32(x); }
 // erf (comp = 0) or erfc (comp = 1), correctly rounded (M149, M209): one
-// body for both, as a call (M175); m_erf and m_erfc stay for the backward
+// body for both, inlined (unary_op has the one call; erf and gelu ran 5 and
+// 11 % slower through a call, M209); m_erf and m_erfc stay for the backward
 // kernels and _special
-[noinline] float m_erfx_cr(float x, int comp) { return erfx_cr32(x, comp != 0); }
+float m_erfx_cr(float x, int comp) { return erfx_cr32(x, comp != 0); }
 float m_erfc(float x) { return erfc32(x); }
 float m_erfinv(float x) { return erfinv32(x); }
 float m_lgamma(float x) { return lgamma32(x); }
@@ -487,7 +488,7 @@ double m_asinh(double x) { return asinh64(x); }
 double m_acosh(double x) { return acosh64(x); }
 double m_atanh(double x) { return atanh64(x); }
 double m_erf(double x) { return erf64(x); }
-[noinline] double m_erfx_cr(double x, int comp) { return comp != 0 ? erfc64(x) : erf64(x); }  // (float64: not yet correctly rounded)
+double m_erfx_cr(double x, int comp) { return comp != 0 ? erfc64(x) : erf64(x); }  // (float64: not yet correctly rounded)
 double m_erfc(double x) { return erfc64(x); }
 double m_erfinv(double x) { return erfinv64(x); }
 double m_lgamma(double x) { return lgamma64(x); }

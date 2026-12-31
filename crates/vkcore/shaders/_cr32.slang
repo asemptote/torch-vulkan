@@ -753,18 +753,18 @@ float erfx_cr32(float x, bool comp)
     float t = a - float(i) * 0.125f;
     int b = 33 * (big ? i + 28 : i);
     float2 y = cr32_erf_series(b, t);
-    // e^(-x^2) = 2^(j/64 + e0) e^r, -x^2 = -(s.x + s.y) = k ln2/64 + r (big only)
-    float2 s = two_prod32(x, x);
-    float kf = big ? floor(-s.x * cr32_f(CR32_EXP_INV) + 0.5f) : 0.0f;
-    int k = int(kf);
-    int j = k & 63, e0 = k >> 6;
-    float c1 = cr32_f(CR32_EXP_C[0]), c2 = cr32_f(CR32_EXP_C[1]);
-    float c3 = cr32_f(CR32_EXP_C[2]), c4 = cr32_f(CR32_EXP_C[3]);
-    float ar = -s.x - kf * c1;  // exact, as in cr32_exp_reduce (x^2 < 102, |k| < 2^14)
+    int e = 0;
     if (big)
     {
-        float2 p2 = two_prod32(kf, c2);
-        float2 r = ff_add(two_sum32(ar, -p2.x), two_sum32(-s.y, -p2.y - kf * c3));
+        // e^(-x^2) = 2^(j/64 + e) e^r, -x^2 = -(s.x + s.y) = k ln2/64 + r
+        float2 s = two_prod32(x, x);
+        float kf = floor(-s.x * cr32_f(CR32_EXP_INV) + 0.5f);
+        int k = int(kf);
+        int j = k & 63;
+        e = k >> 6;
+        float ar = -s.x - kf * cr32_f(CR32_EXP_C[0]);  // exact, as in cr32_exp_reduce (x^2 < 102, |k| < 2^14)
+        float2 p2 = two_prod32(kf, cr32_f(CR32_EXP_C[1]));
+        float2 r = ff_add(two_sum32(ar, -p2.x), two_sum32(-s.y, -p2.y - kf * cr32_f(CR32_EXP_C[2])));
         float2 q = cr32_exp_q(r);
         // T (1 + q) = T + T q, T = 2^(j/64) to 2^-48, as in cr32_exp_tail
         float2 tj = cr32_f2(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1]);
@@ -775,24 +775,29 @@ float erfx_cr32(float x, bool comp)
     }
     else if (comp)
         y = ff_add(float2(1.0f, 0.0f), x < 0.0f ? y : -y);
-    int e = e0;
     bool ok;
     float r = cr32_round(cr32_norm(float3(y.x, y.y, 0.0f), e), e, 2.273736754e-13f, ok);  // 2^-42
     if (!ok)
     {
         float3 yt = cr32_erf_series3(b, t);
+        e = 0;
         if (big)
         {
-            float2 p2 = two_prod32(kf, c2), p3 = two_prod32(kf, c3);
+            float2 s = two_prod32(x, x);
+            float kf = floor(-s.x * cr32_f(CR32_EXP_INV) + 0.5f);
+            int k = int(kf);
+            int j = k & 63;
+            e = k >> 6;
+            float ar = -s.x - kf * cr32_f(CR32_EXP_C[0]);
+            float2 p2 = two_prod32(kf, cr32_f(CR32_EXP_C[1])), p3 = two_prod32(kf, cr32_f(CR32_EXP_C[2]));
             float3 rt = tf_add(float3(ar, 0.0f, 0.0f), float3(-p2.x, -p2.y, 0.0f));
-            rt = tf_add(rt, float3(-p3.x, -p3.y, -(kf * c4)));
+            rt = tf_add(rt, float3(-p3.x, -p3.y, -(kf * cr32_f(CR32_EXP_C[3]))));
             rt = tf_add(rt, float3(-s.y, 0.0f, 0.0f));
             float3 tt = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
             yt = tf_mul(yt, tf_mul(tt, cr32_exp_w(rt)));
         }
         else if (comp)
             yt = tf_add(float3(1.0f, 0.0f, 0.0f), x < 0.0f ? yt : -yt);
-        e = e0;
         r = cr32_round(cr32_norm(yt, e), e, 0.0f, ok);
     }
     return comp || x >= 0.0f ? r : -r;
