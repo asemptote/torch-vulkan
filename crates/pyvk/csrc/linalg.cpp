@@ -706,16 +706,15 @@ void split_k_finish(const at::Tensor& ws, int64_t splits, const at::Tensor& c, c
 }
 
 // PROTOTYPE (M247): a float32 2-D weight gradient gw [Co, C KH KW] on
-// shaders/gemmsgw.slang, g and x read in place (no im2col rows, no copy of
-// g); k = N L split as gemmsg's products are, summed by splitk.slang.
+// shaders/gemmsgw.slang (gw^T = rows @ g^T, the rows gathered from x as
+// they are loaded and g read in place: no im2col rows, no copy of g); k = N L split as gemmsg's products are, summed by splitk.slang.
 // TORCH_VK_GW_SG=1 only. False where it does not run.
 struct GemmsgwParams {
   uint64_t g, x, c;
   uint32_t m, n, k, kc;
   uint32_t L, OW, C, H, W;
   int32_t sh, sw, ph, pw, dh, dw;
-  int32_t c_sm, c_sb;
-  uint32_t pad_;
+  int32_t c_sm, c_sn, c_sb;
 };
 static_assert(sizeof(GemmsgwParams) == 96, "must match shaders/gemmsgw.slang");
 bool conv_weight_grad_sg(const at::Tensor& x, const at::Tensor& g, const at::Tensor& gw, int64_t kh, int64_t kw,
@@ -731,7 +730,7 @@ bool conv_weight_grad_sg(const at::Tensor& x, const at::Tensor& g, const at::Ten
     return false;
   }
   int64_t N = x.size(0), C = x.size(1), Co = g.size(1), L = g.size(2) * g.size(3);
-  int64_t m = Co, n = C * kh * kw, k = N * L;
+  int64_t m = C * kh * kw, n = Co, k = N * L;
   int64_t tile_m = kSgThreads / lanes * sg_rows(lanes), tile_n = lanes * 4;
   int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
   int64_t kc = 0;
@@ -741,7 +740,7 @@ bool conv_weight_grad_sg(const at::Tensor& x, const at::Tensor& g, const at::Ten
     splits = 1;
   }
   at::Tensor xc = x.contiguous(), gc = g.contiguous();
-  at::Tensor ws = at::empty({splits, m, n}, gw.options());
+  at::Tensor ws = at::empty({splits, n, m}, gw.options());  // (gw [Co, C K] each)
   GemmsgwParams p{};
   p.g = gpu_address(gc);
   p.x = gpu_address(xc);
@@ -761,14 +760,15 @@ bool conv_weight_grad_sg(const at::Tensor& x, const at::Tensor& g, const at::Ten
   p.pw = static_cast<int32_t>(pw);
   p.dh = static_cast<int32_t>(dilation[0]);
   p.dw = static_cast<int32_t>(dilation[1]);
-  p.c_sm = static_cast<int32_t>(n);
+  p.c_sm = 1;
+  p.c_sn = static_cast<int32_t>(m);
   p.c_sb = static_cast<int32_t>(m * n);
   VK_PER_DEVICE(uint32_t, prefetch,
                 static_cast<uint32_t>(env_int("TORCH_VK_GEMMSG_PREFETCH", vkt_vendor_id() != 0x8086 ? 1 : 0) != 0));
   dispatch("gemmsgw_f32",
            {static_cast<uint32_t>(kw), splits > 1 ? 1u : 0u, static_cast<uint32_t>(kh * kw), prefetch}, p,
            static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(splits));
-  split_k_finish(ws, splits, gw.view({1, m, n}), nullptr, 1.0, 0.0);
+  split_k_finish(ws, splits, gw.view({1, n, m}), nullptr, 1.0, 0.0);
   return true;
 }
 
