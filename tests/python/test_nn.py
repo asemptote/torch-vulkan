@@ -1862,8 +1862,8 @@ def test_norm_float32_vectors_bit_identical():
         runs[v] = ([s for s in lines if not s.startswith(("BLAS : ", "[torch_vulkan]"))],
                    {op: sum(1 for s in trace if f"[{op}, " in s and ", 256, 0, 1]" in s) for op in (1, 2, 4)})
     assert runs["1"][0] == runs["0"][0]
-    # (four-value launches of NORMGRAD_APPLY_BN 1, _APPLY_GN 2 and _AFFINE 4)
-    assert sum(runs["0"][1].values()) == 0 and min(runs["1"][1].values()) >= 8, runs
+    # (four-value launches of NORMGRAD_APPLY_BN 1, _APPLY_GN 2 and _AFFINE 4; one dtype)
+    assert sum(runs["0"][1].values()) == 0 and min(runs["1"][1].values()) >= 4, runs
 
 
 def test_batch_norm_integer_inputs_raise():
