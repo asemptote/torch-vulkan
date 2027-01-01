@@ -1354,7 +1354,8 @@ float cr32_frexp(float a, out int e)
 // - de <= -31, x < 0: +-pi as a float (pi - |y/x|, the float 8.74e-8 above pi,
 //   half an ulp 1.19e-7);
 // - de <= -31, x > 0: r = |y/x| < 2^-30, atan r = r - r^3/3 + ..., rounded by
-//   cr32_round from (m/n) 2^de, subnormals included. r^3/3 (under 2^-60 of r)
+//   cr32_round from (m/n) 2^de, subnormals included (+-0 from de <= -151: r
+//   < 2^-150, at most half the least subnormal). r^3/3 (under 2^-60 of r)
 //   never moves r across a halfway point: a quotient of 24-bit significands
 //   is either exactly such a point (possible for subnormal results only) or
 //   at least about 2^-49 of r from it. At one, atan r is just below it, so
@@ -1382,6 +1383,7 @@ float atan2_cr32(float y, float x)
     if (de <= -31)
     {
         if (xneg) return sy * 2.0f * pio2.x;
+        if (de <= -151) return sy * 0.0f;  // r < 2^-150, half the least subnormal (and cr32_round's range)
         bool ok;
         float2 q = ff_div(float2(m, 0.0f), float2(n, 0.0f));
         float res = cr32_round(float3(q.x, q.y, 0.0f), de, 4.547473509e-13f, ok);  // 2^-41 (atan2, tiny)
