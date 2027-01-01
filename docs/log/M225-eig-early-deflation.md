@@ -72,7 +72,8 @@ and 28 ms, CHASE 9 and 12 ms, QR 28 and 42 ms, HESSENBERG (the window's
 reduction) 6 and 3 ms, the products 21 and 84 ms. eig's longest is still
 M223's back substitution, 75 and 95 ms. The runtime's 500 ms warning did
 not appear. (A trace gap of about 2 s after one `cbinary` launch, in M224's
-trace too, is host time at the end of eig, not a dispatch.)
+trace too, is a first-use cost near eig's end, not a dispatch: after one
+eig in the same process, the largest gap at 512 rows is 40 ms.)
 
 ## Accuracy
 
