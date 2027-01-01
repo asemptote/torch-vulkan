@@ -113,7 +113,12 @@ float reduce_pio2_32(float x, out int n)
         return reduce_pio2_32_large(x, n);
     float k = round(x * 0.636619772367581f);
     n = int(k);
-    return ((x - k * 1.5703125f) - k * 4.837512969970703125e-4f) - k * 7.54978995489188216e-8f;  // (Cephes: k c1, k c2 exact)
+    // pi/2 in four parts, the first three of 8, 11 and 15 bits, so k c1,
+    // k c2 and k c3 are exact for |k| < 2^9 (Cephes' three, with c3 a full
+    // float, left up to about 2^-38 of k pi/2: 478 ulps of sin and cos
+    // within 10^-8 of a multiple of pi, M214); now under 2^-53
+    return (((x - k * 1.5703125f) - k * 4.837512969970703125e-4f) - k * 7.549897418357432e-08f)
+           - k * -1.074634630414406e-12f;
 }
 float m_sin(float x)
 {
