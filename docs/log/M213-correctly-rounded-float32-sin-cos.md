@@ -86,8 +86,8 @@ AMD Radeon 680M:
 |---|---|---|
 | sin | 0 wrong | 0 wrong |
 | cos | 0 wrong | 0 wrong |
-| sin, slow path forced | FORCED_SIN_TBD | 0 wrong |
-| cos, slow path forced | FORCED_COS_TBD | 0 wrong |
+| sin, slow path forced | 0 wrong | 0 wrong |
+| cos, slow path forced | 0 wrong | 0 wrong |
 
 mpmath decided 3,622 inputs for sin and 3,672 for cos. With the slow path
 replaced by a sentinel, 17,698 sin inputs and 17,832 cos inputs (4.1 per
