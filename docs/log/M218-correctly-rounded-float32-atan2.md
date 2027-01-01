@@ -27,8 +27,8 @@ ex:
 - de <= -31 and x < 0: +-pi as a float (the float nearest pi is 8.74e-8
   above it, half an ulp 1.19e-7);
 - de <= -31 and x > 0: r = |y/x| < 2^-30 and atan r = r - r^3/3 + ...,
-  rounded from (m/n) 2^de by `cr32_round` (the rounding with an exponent,
-  exp's, subnormal results included), the quotient by `ff_div` against a rounding
+  rounded from (m/n) 2^de by `cr32_round` (exp's rounding with an exponent,
+  subnormal results included), the quotient by `ff_div` against a rounding
   test at 2^-41, or `tf_div` if that fails. r^3/3 (under 2^-60 of r) never
   moves r across a rounding boundary: a quotient of 24-bit significands is
   either exactly on one (which can happen only for subnormal results, y/x =
@@ -50,8 +50,59 @@ complex tensor goes through the op, so it is correctly rounded too.
 
 ## Checks
 
-TODO
+`tools/dev/cr32_atan2_check.py` (new) runs seeded sets of pairs against the
+correctly rounded result: numpy's float64 arctan2 rounded to float32, with
+mpmath at 256 bits where the float64 value is within 2^-44 of a rounding
+boundary (and a value exactly on one rounded toward zero, as above). The sets:
+
+- bits: both operands random bit patterns;
+- core: exponents within 34 of each other (the core, and the switches at
+  31), random significands and signs;
+- steps: y/x at or within two ulps of the table's steps k/64, and x/y;
+- tiny: |y/x| under 2^-30 with x > 0, down to subnormal and zero results, a
+  quarter of them exactly halfway between two subnormals;
+- edges: |y/x| or |x/y| near 2^-31 (the switches to pi and pi/2);
+- special: every pair of +-0, +-inf, NaN, +-1, +-2^-149, +-FLT_MAX, +-pi.
+
+On the Intel HD 530, pairs wrong:
+
+| set | main (10^7 pairs) | this (pairs) | this, slow path forced |
+|---|--:|--:|--:|
+| bits | 3,241,957 | 0 of 2 10^7 | 0 of 2 10^6 |
+| core | 4,176,528 | 0 of 4 10^7 | 0 of 4 10^6 |
+| steps | 3,932,430 | 0 of 2 10^7 | 0 of 2 10^6 |
+| tiny | 2,069,629 | 0 of 10^7 | 0 of 10^6 |
+| edges | 2,501,402 | 0 of 10^7 | 0 of 10^6 |
+| special | 20 of 169 | 0 of 169 | 0 of 169 |
+
+That is 10^8 pairs and 10^7 with the slow path forced. As said above, they
+are evidence; the argument is the rounding test and the slow path. With the
+slow path replaced by a sentinel, 74 core pairs and 81 steps pairs in 10^7
+(7 to 8 per million) failed the fast path's rounding test, none of the edges
+pairs, and in the tiny set the exact halfway quotients (a quarter: the test
+cannot decide a value on a boundary) and 22 others.
+
+Also:
+
+- `tests/python/test_cr32.py`: 2^16 pairs of each set (another seed) and
+  float16 and bfloat16 through float32: pass on the HD 530, and with the
+  slow path forced.
+- PyTorch's `test_binary_ufuncs -k atan2` on the HD 530: 166 passed;
+  `test_cr32.py`, `test_elementwise.py` and `test_complex_math.py`: 456
+  passed.
+- The 680M (the sets, normal and forced; the tests with validation; timing)
+  waits until its block lifts.
 
 ## Speed
 
-TODO
+Element-wise over 2^22 float32 pairs on the HD 530 (alone, load 1.5), median
+ms of three runs alternated with main:
+
+| | main | this |
+|---|--:|--:|
+| atan2, y ~ N(0, 9), x ~ N(0, 1) | 3.225-3.239 | 7.557-7.569 (2.34x) |
+| atan2, y near 1, x ~ U(-1, 1) | 3.223-3.236 | 7.555-7.564 (2.34x) |
+
+The first run found results under half the least subnormal coming out as
++-inf (`cr32_round` outside its exponent range); the branch for de <= -151
+fixed it, and every check above is from the fixed code.
