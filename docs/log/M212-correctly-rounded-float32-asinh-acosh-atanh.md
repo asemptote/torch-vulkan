@@ -105,15 +105,17 @@ machine niced), 2^22 elements:
 AMD Radeon (Windows; no builds and little CPU load on the machine at the
 start), 2^24 elements:
 
-| | main | first version | ratio |
+| | main | this change | ratio |
 |---|--:|--:|--:|
-| asinh | 2.86-2.87 | 6.68-6.90 | 2.4 |
-| acosh | 2.87-2.89 | 6.18-6.46 | 2.2 |
-| atanh | 3.77-3.81 | 5.72-5.87 | 1.5 |
-| (log, correctly rounded) | 4.03-4.05 | | |
-| (x * w) | 3.20-3.22 | | |
+| asinh | 2.85-2.88 | 6.23-6.59 | 2.2 |
+| acosh | 2.87-2.88 | 5.71-6.03 | 2.0 |
+| atanh | 3.78-3.83 | 5.50-5.76 | 1.5 |
+| (log, correctly rounded) | 3.98-4.02 | | |
+| (x * w) | 3.19-3.20 | | |
 
-(The final code's AMD timing is to follow.)
+(The third round ran about 5% slower for every op of this change's build,
+log included.) The first version, which divided in the root and the log,
+took 6.68-6.90, 6.18-6.46 and 5.72-5.87.
 
 The cost is the correctly rounded log, which every one of them needs and
 which alone takes 1.8 times main's asinh on the HD 530, plus the root and
@@ -125,6 +127,7 @@ models, and float32 erf, correctly rounded since M149, costs more.
 
 Tried and not kept: for asinh of a >= 1/2, ln(a + sqrt(1 + a^2)) without
 the division took 45% longer on the HD 530 (17.4 ms): with inputs either
-side of 1/2 in a SIMD group, both sides run. The root from 1/sqrt and the
-log's one reciprocal took about 1% off acosh against the first version,
-which divided.
+side of 1/2 in a SIMD group, both sides run. Kept: the root from 1/sqrt
+and the log's one reciprocal, instead of the first version's divisions,
+took about 1% off asinh and acosh on the HD 530 and 5-8% on the AMD
+Radeon.
