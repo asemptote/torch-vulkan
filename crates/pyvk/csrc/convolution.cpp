@@ -1665,6 +1665,23 @@ at::Tensor conv_transpose_single_taps(const at::Tensor& x, const at::Tensor& w,
 
 std::vector<std::pair<int64_t, int64_t>> symmetric(at::IntArrayRef padding);
 
+// The route of strided depthwise input gradients (depthwise_input_grad):
+// TORCH_VK_DW_INPUT_GRAD=0: off (the transposed convolution by phases);
+// =elem: MODE 3, an invocation per element (M96); =block: MODE 4, an
+// invocation per block of stride-many elements (M191), the default on AMD
+// and Intel.
+int depthwise_input_grad_mode() {
+  static const int mode = [] {
+    const char* env = std::getenv("TORCH_VK_DW_INPUT_GRAD");
+    if (env != nullptr && std::strcmp(env, "0") == 0) return 0;
+    if (env != nullptr && std::strcmp(env, "elem") == 0) return 3;
+    if (env != nullptr && std::strcmp(env, "block") == 0) return 4;
+    uint32_t vendor = vkt_vendor_id();
+    return vendor == 0x1002 || vendor == 0x8086 ? 4 : 3;
+  }();
+  return mode;
+}
+
 // shaders/dw2dx.slang's Params.
 struct Dw2dxParams {
   uint64_t gy, w, gx;
@@ -1718,6 +1735,25 @@ at::Tensor dw2d_input_grad(const at::Tensor& g_in, const at::Tensor& w, at::IntA
   return gx;
 }
 
+// Whether the gradients of a 2-D depthwise convolution in float16 or
+// bfloat16 (x [N, C, H, W], w [C, 1, K, K]) are all taken by the dw2d
+// kernels where dw2d_wanted(): the stride-1 input gradient by dw2d.slang,
+// the stride-2 one by dw2dx.slang (MODE 4 the route), the weight's by
+// dw2dw.slang. They load 16-bit, sum in float32 and round once, as the
+// float32 kernels on widened tensors and a rounding cast would: so
+// convolution_backward runs them in 16-bit storage, without the widening
+// casts (M238). (Where a size limit then turns one down, the route it falls
+// to sums in float32 and rounds once too.)
+bool dw2d_backward16(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride, at::IntArrayRef padding,
+                     at::IntArrayRef dilation, int64_t groups) {
+  if (x.dim() != 4 || w.dim() != 4 || !dw2d_wanted()) return false;
+  auto one = [](at::IntArrayRef v, int64_t i) { return v.size() == 1 ? v[0] : v[i]; };
+  int64_t C = x.size(1), K = w.size(2), s0 = one(stride, 0), s1 = one(stride, 1);
+  return groups == C && w.size(0) == C && w.size(1) == 1 && w.size(3) == K && (K == 3 || K == 5 || K == 7) &&
+         one(dilation, 0) == 1 && one(dilation, 1) == 1 && s0 == s1 && (s0 == 1 || s0 == 2) &&
+         one(padding, 0) >= 0 && one(padding, 1) >= 0 && (s0 == 1 || depthwise_input_grad_mode() == 4);
+}
+
 // The input's gradient of a strided depthwise convolution (x [N, G, *S], w
 // [G M, 1, *K], g [N, G M, *O]) by shaders/dwconv.slang's MODE 3: one
 // launch, each input element gathering the outputs whose windows reach it,
@@ -1731,17 +1767,7 @@ at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at:
   // Measured on AMD's and Intel's GPUs (M191); elsewhere (the L40S pending)
   // M96's routes stay the default.
   static const uint32_t vendor = vkt_vendor_id();
-  // TORCH_VK_DW_INPUT_GRAD=0: off (the transposed convolution by phases);
-  // =elem: MODE 3, an invocation per element (M96); =block: MODE 4, an
-  // invocation per block of stride-many elements (M191), the default on
-  // AMD and Intel.
-  static const int mode = [] {
-    const char* env = std::getenv("TORCH_VK_DW_INPUT_GRAD");
-    if (env != nullptr && std::strcmp(env, "0") == 0) return 0;
-    if (env != nullptr && std::strcmp(env, "elem") == 0) return 3;
-    if (env != nullptr && std::strcmp(env, "block") == 0) return 4;
-    return vendor == 0x1002 || vendor == 0x8086 ? 4 : 3;
-  }();
+  const int mode = depthwise_input_grad_mode();
   // Grouped (more than one input channel a group): MODE 4 for up to
   // TORCH_VK_GRP_INPUT_GRAD input channels a group, by default 16 on AMD,
   // 4 on Intel (where 8 was slower than the phases), and none elsewhere.
@@ -2081,6 +2107,11 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
   at::ScalarType t = input.scalar_type();
   bool t16 = (t == at::kHalf || t == at::kBFloat16) && (coop_matmul16(t) || conv16_gemmsg(t)) &&
              grad_output.scalar_type() == t && conv_ok(input, weight, true);
+  // (depthwise ones the dw2d kernels take: 16-bit, with the widened route's
+  // bits, the bias's gradient summed in float32 as there; M238)
+  bool dw16 = !t16 && (t == at::kHalf || t == at::kBFloat16) && !transposed && grad_output.scalar_type() == t &&
+              conv_ok(input, weight, true) && dw2d_backward16(input, weight, stride_, padding_, dilation_, groups);
+  t16 = t16 || dw16;
   if (!(conv_ok(input, weight) || t16) || !is_vk(grad_output)) {
     std::vector<int64_t> bias_sizes = {transposed ? weight.size(1) * groups : weight.size(0)};
     auto stack = on_cpu("aten::convolution_backward", "", grad_output, input, weight, bias_sizes, stride_, padding_,
@@ -2130,7 +2161,7 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
   if (mask[2]) {
     std::vector<int64_t> dims = {0};
     for (int64_t d = 0; d < s; ++d) dims.push_back(2 + d);
-    grad_bias = g.sum(dims);
+    grad_bias = dw16 ? g.to(at::kFloat).sum(dims).to(t) : g.sum(dims);
   }
   return {grad_input, grad_weight, grad_bias};
 }
