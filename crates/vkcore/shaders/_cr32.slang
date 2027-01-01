@@ -1325,3 +1325,80 @@ float acs_cr32(float x, int kind)
     if (neg) yt = tf_add(2.0f * pio2, -yt);
     return sg * cr32_round3(yt.x, yt.y, yt.z);
 }
+
+// ---------------------------------------------------------------- atan2
+
+// a finite a > 0 as m 2^e, m in [1, 2) (subnormals normalised on the bits)
+float cr32_frexp(float a, out int e)
+{
+    uint u = bit_cast<uint>(a);
+    e = int(u >> 23);
+    uint mant = u & 0x7fffffu;
+    if (e == 0)
+    {
+        int shift = 23 - firstbithigh(mant);
+        mant = (mant << uint(shift)) & 0x7fffffu;
+        e = 1 - shift;
+    }
+    e -= 127;
+    return bit_cast<float>(mant | 0x3f800000u);
+}
+
+// atan2(y, x), correctly rounded (M218). The special values as IEEE 754 (and
+// m_atan2): NaN for a NaN; +-0 and +-pi for y = +-0; +-pi/2 for x = +-0 or y
+// = +-inf; +-0 and +-pi for x = +-inf, +-pi/4 and +-3pi/4 for both infinite.
+// Otherwise |y| = m 2^ey, |x| = n 2^ex (m, n in [1, 2)), de = ey - ex:
+//
+// - de >= 31: +-pi/2 as a float (|x/y| < 2^-30, and pi/2 +- that is within
+//   half an ulp of the float nearest pi/2, 4.37e-8 off, for either sign of x);
+// - de <= -31, x < 0: +-pi as a float (pi - |y/x|, the float 8.74e-8 above pi,
+//   half an ulp 1.19e-7);
+// - de <= -31, x > 0: r = |y/x| < 2^-30, atan r = r - r^3/3 + ..., rounded by
+//   cr32_round from (m/n) 2^de, subnormals included. r^3/3 (under 2^-60 of r)
+//   never moves r across a halfway point: a quotient of 24-bit significands
+//   is either exactly such a point (possible for subnormal results only) or
+//   at least about 2^-49 of r from it. At one, atan r is just below it, so
+//   the slow path takes away 2^-80 of r (the same side, and no more than the
+//   distance otherwise);
+// - otherwise cr32_atan2_ff(m 2^min(de, 0), n 2^min(-de, 0)) (exact floats from
+//   2^-30 up to 2, so its products neither overflow nor leave the normal
+//   range) in [0, pi/2], pi minus that for x < 0 (no cancellation), the sign
+//   of y, against a rounding test at 2^-41, and cr32_atan2_tf if that fails.
+//   atan of a non-zero rational is transcendental: no exact cases.
+float atan2_cr32(float y, float x)
+{
+    if (isnan(x) || isnan(y)) return x + y;
+    bool xneg = (bit_cast<uint>(x) >> 31) != 0u;
+    float sy = (bit_cast<uint>(y) >> 31) != 0u ? -1.0f : 1.0f;
+    float3 pio2 = cr32_pio2();
+    if (isinf(x) && isinf(y)) return sy * (xneg ? cr32_f(0x4016cbe4u) : 0.5f * pio2.x);  // 3pi/4, pi/4
+    if (y == 0.0f) return xneg ? sy * 2.0f * pio2.x : y;
+    if (x == 0.0f || isinf(y)) return sy * pio2.x;
+    if (isinf(x)) return xneg ? sy * 2.0f * pio2.x : sy * 0.0f;
+    int ey, ex;
+    float m = cr32_frexp(abs(y), ey), n = cr32_frexp(abs(x), ex);
+    int de = ey - ex;
+    if (de >= 31) return sy * pio2.x;
+    if (de <= -31)
+    {
+        if (xneg) return sy * 2.0f * pio2.x;
+        bool ok;
+        float2 q = ff_div(float2(m, 0.0f), float2(n, 0.0f));
+        float res = cr32_round(float3(q.x, q.y, 0.0f), de, 4.547473509e-13f, ok);  // 2^-41 (atan2, tiny)
+        if (ok) return sy * res;
+        float3 qt = tf_div(float3(m, 0.0f, 0.0f), float3(n, 0.0f, 0.0f));
+        qt = tf_add(qt, float3(-qt.x * 8.271806125530277e-25f, 0.0f, 0.0f));  // - 2^-80 r
+        return sy * cr32_round(qt, de, 0.0f, ok);
+    }
+    // 2^de as a float (|de| <= 30), for the smaller operand
+    float s = bit_cast<float>(uint(127 - abs(de)) << 23);
+    float p = de < 0 ? m * s : m, q = de > 0 ? n * s : n;
+    float2 th = cr32_atan2_ff(float2(p, 0.0f), float2(q, 0.0f));
+    if (xneg) th = ff_add_small(2.0f * pio2.xy, -th);
+    bool fine;
+    float res = cr32_round_any(th, 4.547473509e-13f, fine);  // 2^-41 (atan2)
+    if (fine) return sy * res;
+    float3 tt = cr32_atan2_tf(float3(p, 0.0f, 0.0f), float3(q, 0.0f, 0.0f));
+    if (xneg) tt = tf_add(2.0f * pio2, -tt);
+    return sy * cr32_round3(tt.x, tt.y, tt.z);
+}

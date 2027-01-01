@@ -1,9 +1,10 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos, atan, asin and acos
-(shaders/_cr32.slang, #54): a sample of inputs, the special values and the
-edges of the ranges, against the correctly rounded result (float64 rounded
-once, mpmath where float64 alone could round the wrong way).
-tools/dev/cr32_check.py checks every float32."""
+cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos, atan, asin, acos and
+atan2 (shaders/_cr32.slang, #54): a sample of inputs, the special values and
+the edges of the ranges, against the correctly rounded result (float64
+rounded once, mpmath where float64 alone could round the wrong way).
+tools/dev/cr32_check.py checks every float32, tools/dev/cr32_atan2_check.py
+larger sets of atan2's pairs."""
 
 import os
 import sys
@@ -17,6 +18,7 @@ from _util import on_gpu
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools", "dev"))
 cr32_check = pytest.importorskip("cr32_check")  # (needs mpmath)
+import cr32_atan2_check  # noqa: E402
 
 
 def sample(fn, n=1 << 20, seed=0):
@@ -205,4 +207,22 @@ def test_float16_bfloat16_through_float32(fn):
         with on_gpu():
             got = getattr(torch, fn)(x.to(dt).to("vk")).cpu()
         want = getattr(torch, fn)(x.to(dt).double()).to(dt)
+        assert (got.float() - want.float()).abs().le(want.float().abs() * torch.finfo(dt).eps).all()
+
+
+@pytest.mark.parametrize("name", cr32_atan2_check.SETS)
+def test_atan2_correctly_rounded(name):
+    # 2^16 pairs of each of the checker's sets (seeded), the special values among them
+    with on_gpu():
+        lines, bad, total, _ = cr32_atan2_check.check(name, 169 if name == "special" else 1 << 16, seed=1)
+    assert bad == 0, lines
+
+
+def test_atan2_float16_bfloat16_through_float32():
+    y = torch.linspace(-10, 10, 1000)
+    x = torch.linspace(-3, 7, 1000).flip(0)
+    for dt in (torch.float16, torch.bfloat16):
+        with on_gpu():
+            got = torch.atan2(y.to(dt).to("vk"), x.to(dt).to("vk")).cpu()
+        want = torch.atan2(y.to(dt).double(), x.to(dt).double()).to(dt)
         assert (got.float() - want.float()).abs().le(want.float().abs() * torch.finfo(dt).eps).all()
