@@ -1754,6 +1754,18 @@ def test_norm_16bit_statistics_in_fours(onepass):
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
+@pytest.mark.parametrize("onepass", [0, 1])
+def test_norm_float32_statistics_in_fours(onepass):
+    # test_norm_statistics_against_float64 with the float32 statistics' sums
+    # four values a step (TORCH_VK_VEC32=1: M264, on every GPU), the moments
+    # in one pass and in two, in a subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_norm_statistics_against_float64"],
+                         env=dict(os.environ, TORCH_VK_VEC32="1", TORCH_VK_NORM_ONEPASS=str(onepass)),
+                         capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 NORM16_VEC_SCRIPT = r"""
 import hashlib, sys, torch, torch.nn.functional as F, torch_vulkan as tv
 A = torch.ops.aten
@@ -1835,11 +1847,11 @@ def test_norm_16bit_vectors_bit_identical():
 
 
 def test_norm_float32_vectors_bit_identical():
-    # float32 batch norm's and group norm's output and input gradient, as
+    # float32 batch norm's output and input gradient, as
     # test_norm_16bit_vectors_bit_identical: four values a thread a step where
     # L is a multiple of 4 and the operands 16-byte aligned (M264; on by
-    # default on Intel, TORCH_VK_VEC32=1 turns it on on every GPU), with the
-    # bits of the one-value kernels (TORCH_VK_VEC32=0)
+    # default on Intel, TORCH_VK_VEC32=1 turns it on on every GPU), and
+    # evaluation's with the bits of the one-value kernels (TORCH_VK_VEC32=0)
     runs = {}
     for v in ("1", "0"):
         out = subprocess.run([sys.executable, "-c", NORM16_VEC_SCRIPT, "float32"], capture_output=True, text=True,

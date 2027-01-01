@@ -176,7 +176,7 @@ std::vector<uint32_t> with_vec(std::vector<uint32_t> spec, bool vec) {
 }
 
 // The element-wise launch's spec and workgroups: VEC (four values a thread
-// a step) where elementwise4 allows it.
+// a step) where four_values allows it.
 std::pair<std::vector<uint32_t>, int64_t> elementwise_launch(uint32_t op, bool center, bool train, bool vec,
                                                              int64_t total) {
   return {with_vec({op, center ? 1u : 0u, train ? 1u : 0u, 0u}, vec), elementwise_groups(vec ? total / 4 : total)};
