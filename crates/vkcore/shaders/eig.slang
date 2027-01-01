@@ -28,6 +28,8 @@
 //               column k written; Z (at z) set to I at k = 0
 //   LEFT        H <- P^H H on columns k+1.., a thread a column
 //   RIGHT       H <- H P and Z <- Z P on columns k+1.., a thread a row
+//   LEFT_SPREAD, RIGHT_SPREAD  LEFT and RIGHT, each column's (row's) sum
+//               over 16 (32) lanes of a workgroup (M226)
 //   NORMALISE   each column of the n x n matrix at aux scaled to unit norm,
 //               its largest component real (geev's), a thread a column
 //   VECTOR_ROWS VECTORS for rows p.k .. p.budget - 1 of every column, a
@@ -265,6 +267,67 @@ void right(uint t, uint zi, uint bx)
     w = cmul(w, tau);
     if (r0 < 2 * n)
         for (uint j = k + 1; j < n; j++)
+            row[j] -= cmul(w, cconj(v[j]));
+}
+
+// LEFT and RIGHT with each column's (row's) sum spread over lanes, so many
+// more workgroups share a column step (M226). LEFT_SPREAD: a workgroup 16
+// columns, each summed by 16 lanes over every 16th row, those 16 partial
+// sums then added in a fixed order (a tree in shared memory), the column
+// updated by the same lanes. RIGHT_SPREAD: a workgroup 8 rows, each summed
+// by 32 lanes over every 32nd column (the reads along a row, coalesced).
+// No sums cross workgroups: each result is the same from run to run.
+void left_spread(uint t, uint zi, uint bx)
+{
+    uint n = p.n, k = p.k;
+    T tau = p.aux2[zi];
+    if (tau.x == S(0) && tau.y == S(0))
+        return;
+    T* h = p.a + zi * n * n;
+    T* v = p.aux + zi * n;
+    uint c = t % 16, g = t / 16;
+    uint j0 = k + 1 + bx * 16 + c, j = min(j0, n - 1);
+    T w = czero();
+    for (uint i = k + 1 + g; i < n; i += 16)
+        w += cmul(cconj(v[i]), h[i * n + j]);
+    sval[t] = w;
+    barrier();
+    for (uint s = 8; s > 0; s >>= 1)
+    {
+        if (g < s)
+            sval[t] += sval[t + 16 * s];
+        barrier();
+    }
+    w = cmul(cconj(tau), sval[c]);
+    if (j0 < n)
+        for (uint i = k + 1 + g; i < n; i += 16)
+            h[i * n + j] -= cmul(v[i], w);
+}
+
+void right_spread(uint t, uint zi, uint bx)
+{
+    uint n = p.n, k = p.k;
+    T tau = p.aux2[zi];
+    if (tau.x == S(0) && tau.y == S(0))
+        return;
+    T* v = p.aux + zi * n;
+    uint l = t % 32, rr = t / 32;
+    uint r0 = bx * 8 + rr, r = min(r0, 2 * n - 1);
+    T* row = r < n ? p.a + zi * n * n + r * n : p.z + zi * n * n + (r - n) * n;
+    T w = czero();
+    for (uint j = k + 1 + l; j < n; j += 32)
+        w += cmul(row[j], v[j]);
+    sval[t] = w;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1)
+    {
+        if (l < s)
+            sval[t] += sval[t + s];
+        barrier();
+    }
+    w = cmul(sval[rr * 32], tau);
+    if (r0 < 2 * n)
+        for (uint j = k + 1 + l; j < n; j += 32)
             row[j] -= cmul(w, cconj(v[j]));
 }
 
@@ -726,6 +789,8 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case EIG_REFLECT: reflect(lid.x, gid.y); break;
     case EIG_LEFT: left(lid.x, gid.y, gid.x); break;
     case EIG_RIGHT: right(lid.x, gid.y, gid.x); break;
+    case EIG_LEFT_SPREAD: left_spread(lid.x, gid.y, gid.x); break;
+    case EIG_RIGHT_SPREAD: right_spread(lid.x, gid.y, gid.x); break;
     case EIG_NORMALISE: normalise(lid.x, gid.y, gid.x); break;
     case EIG_VECTOR_ROWS: vector_rows(lid.x, gid.y, gid.x); break;
     case EIG_SCAN: scan(lid.x, gid.x); break;
