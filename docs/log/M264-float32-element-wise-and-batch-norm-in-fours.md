@@ -100,6 +100,16 @@ HD 530, bfloat16, the same replays (best of three rounds per shape),
 (best of 3): 417.5 → 413.3 ms (−1.0 %). The rounds were noisy: the copy
 varied by 60 % between them.
 
+Compile time: with the eight values unrolled, each a copy of `apply`'s
+whole switch over the unary ops, slangc took 136 s and several gigabytes
+for `unary_bf16w` (as long again for `f16w`; 37 s for `unary_f32v`), and
+CI's parallel shader build was killed twice. The kernels now loop over the
+values with one `apply` (12 s, as the one-value kernel). The same replays
+on the HD 530, per-shape best of three rounds, ms: float32 ReLU6 forward
+12.9 and backward 20.7 (13.0 and 20.9 unrolled); bfloat16 with eights
+7.8 and 10.5 against fours 10.7 and 13.7 (7.3 and 10.0 against 10.4 and
+13.3 unrolled, with the copy 7 % slower in these rounds): no slower.
+
 ## Left
 
 - ReLU6's backward is at 1.6 times a copy (reading two tensors, writing
