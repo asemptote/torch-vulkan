@@ -512,7 +512,7 @@ def dw2d_backward16():
             args = ([c], [s, s], list(pad), [1, 1], False, [0, 0], c, [True, True, True])
             want = torch.ops.aten.convolution_backward(g.float(), x.float(), w.float(), *args)
             tv.synchronize()
-            print("backward", flush=True)
+            print("backward", c, flush=True)
             sys.stderr.write("=== backward\n")
             sys.stderr.flush()
             got = torch.ops.aten.convolution_backward(g, x, w, *args)
@@ -542,11 +542,16 @@ def test_conv_depthwise2d_backward_16bit():
     assert out.returncode == 0, out.stderr[-3000:]
     assert last_line(out.stdout) == "ok"
     runs = [r.split("=== end")[0] for r in out.stderr.split("=== backward")[1:]]
-    assert len(runs) == out.stdout.count("backward") > 0
-    for r in runs:
-        # (the dw2d kernels' 16-bit variants, none of their float32 ones)
+    channels = [int(line.split()[1]) for line in out.stdout.splitlines() if line.startswith("backward")]
+    assert len(runs) == len(channels) > 0
+    for r, c in zip(runs, channels, strict=True):
+        # (the dw2d kernels' 16-bit variants, none of their float32 ones; a
+        # single channel is also an ungrouped convolution, whose weight's
+        # gradient cooperative matrices take where there are any: convcmw,
+        # with float32 sums over its pieces and one rounding, reduce_f32 and
+        # cast_f32_*, not a widened route; the input's stays with dw2d)
         kernels = [line.split()[1] for line in r.splitlines() if line.startswith("[torch_vulkan] dw2d")]
-        assert len(kernels) >= 2 and not any("_f32_" in k for k in kernels), r
+        assert len(kernels) >= (2 if c > 1 else 1) and not any("_f32_" in k for k in kernels), r
 
 
 def test_subprocesses_reference_on_one_thread():
