@@ -7,8 +7,9 @@ element a row: RMSNorm's `+ eps` and `rsqrt`), and the run over the full
 shape that reads both broadcast (`x * r * w`). The middle launch does
 almost nothing, and the last one reads back what the first just read.
 `fused_row` runs all three as one program in three phases, one row a
-workgroup. It is on by default on Intel's GPUs, where it was timed, and
-off elsewhere until it is (`TORCH_VK_FUSED_ROW=1` or `0` either way).
+workgroup. It is on by default on Intel's and AMD's GPUs, where it was
+timed, and off elsewhere until it is (`TORCH_VK_FUSED_ROW=1` or `0`
+either way).
 
 ## Same bits as the three kernels
 
@@ -155,6 +156,27 @@ time is in what the row program joins. A second round of layer norm
 timings gave the same figures to within 1%; none of the 18 cases is
 slower with row programs.
 
-Nothing has been timed on AMD or NVIDIA yet (AMD's timings wait for a
-quiet CPU), so the default is Intel's only; the bits are the same on
-AMD.
+An AMD iGPU (680M, Windows), the same way, each process alone on the GPU
+with no builds running and the CPU nearly idle (0 to 12%, median 3%),
+three rounds:
+
+| | | float32 fwd | float32 fwd+bwd | bfloat16 fwd | bfloat16 fwd+bwd |
+|---|---|--:|--:|--:|--:|
+| RMSNorm | 4096 x 768 | 0.77 -> 0.53 | 3.78 -> 3.13 | 0.68 -> 0.42 | 2.74 -> 2.12 |
+| | 2048 x 2048 | 0.95 -> 0.91 | 4.98 -> 4.57 | 0.85 -> 0.55 | 3.52 -> 2.84 |
+| | 512 x 4096 | 0.58 -> 0.52 | 2.71 -> 2.49 | 0.53 -> 0.34 | 2.05 -> 1.74 |
+| layer norm | 4096 x 768 | 1.32 -> 1.04 | 5.16 -> 4.86 | 1.16 -> 0.96 | 3.70 -> 3.73 (a) |
+| | 2048 x 2048 | 1.68 -> 1.28 | 6.81 -> 6.51 | 1.38 -> 1.08 | 4.79 -> 4.71 |
+| | 512 x 4096 | 0.96 -> 0.74 | 3.67 -> 3.56 | 0.83 -> 0.67 | 2.71 -> 2.69 |
+| softmax | 4096 x 768 | 1.50 -> 1.26 | 6.54 -> 6.28 | 1.50 -> 1.26 | 5.32 -> 5.08 |
+| | 2048 x 2048 | 1.93 -> 1.59 | 8.52 -> 8.20 | 1.86 -> 1.50 | 6.76 -> 6.45 |
+| | 512 x 4096 | 1.09 -> 0.96 | 4.60 -> 4.45 | 1.08 -> 0.90 | 3.69 -> 3.56 |
+
+(a) The one case slower with row programs: 0.03 to 0.06 ms in each of
+four rounds (an earlier, partial round included), about 1%, in a
+training step whose forward share is 20% faster. Accepted: leaving out
+layer norm alone would need the pass to recognise it, which the row
+programs otherwise do not do.
+
+So the default is on for Intel and AMD; NVIDIA, Mali and lavapipe stay
+off until timed. The bits are the same either way on both GPUs timed.

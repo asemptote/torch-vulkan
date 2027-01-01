@@ -984,6 +984,25 @@ def test_eig_by_columns(dtype):
         assert (big.imag.abs() <= 10 * eps * big.abs()).all(), name
 
 
+@pytest.mark.parametrize("route", ["0", "1"], ids=["single_shift", "multishift"])
+def test_eig_qr_routes(route):
+    # (developer switch: the QR iteration by single shifts on one workgroup a
+    # matrix, or by chains of shifts in windows (M224), at every size; the
+    # eig tests above in a fresh process: at 260 rows, and the route's bits
+    # at 40 and 130)
+    import os
+    import subprocess
+    import sys
+
+    if "TORCH_VK_EIG_MULTISHIFT" in os.environ:
+        pytest.skip("the switch is set: the tests above take that route already")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_eig_by_columns"],
+                         env=dict(os.environ, TORCH_VK_EIG_MULTISHIFT=route), capture_output=True, text=True,
+                         timeout=1800)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 def test_factorisations_in_pieces_match(tmp_path):
     # eigh, svd, the QR family, LDL, lstsq and eig in pieces where a launch
     # (TORCH_VK_DENSE_ELEMENTS lowered) or the work bound (TORCH_VK_LU_WORK)
@@ -1025,3 +1044,9 @@ def test_factorisations_in_pieces_match(tmp_path):
         assert split.keys() == whole.keys() and split, (env, sorted(split))
         for k, x in split.items():
             assert x.numpy().tobytes() == whole[k].numpy().tobytes(), (env, k)
+    # (the multishift QR, whole and in pieces: one matrix at a time, M224)
+    whole = run("eig", TORCH_VK_EIG_MULTISHIFT="1")
+    split = run("eig", TORCH_VK_EIG_MULTISHIFT="1", TORCH_VK_LU_WORK="1")
+    assert split.keys() == whole.keys() and split
+    for k, x in split.items():
+        assert x.numpy().tobytes() == whole[k].numpy().tobytes(), ("multishift", k)

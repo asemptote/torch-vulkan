@@ -687,6 +687,156 @@ float tanh_cr32(float x)
     return x < 0.0f ? -r : r;
 }
 
+// ---------------------------------------------------------------- asinh, acosh, atanh
+
+// sqrt(w) for a double-float w > 0, about 2^-47 relative: w.x times the
+// GPU's 1/sqrt (Vulkan allows 2 ulps), then two Newton steps on exact
+// residuals (w.x - p.x is exact: p = s^2 is within a factor of 2 of w.x),
+// multiplying by that 1/sqrt halved rather than dividing by 2s
+float2 ff_sqrt(float2 w)
+{
+    float r = rsqrt(w.x);
+    float h = 0.5f * r;
+    float s = w.x * r;
+    float2 p = two_prod32(s, s);
+    s += (((w.x - p.x) - p.y) + w.y) * h;
+    p = two_prod32(s, s);
+    return cr32_fast_two_sum(s, (((w.x - p.x) - p.y) + w.y) * h);
+}
+
+// sqrt(w) for a triple-float w > 0, about 2^-66: one more step, on the
+// residual in triple-float
+float3 tf_sqrt(float3 w)
+{
+    float2 s = ff_sqrt(w.xy);
+    float3 st = tf_of(s);
+    float3 r = tf_add(w, -tf_mul(st, st));
+    return tf_add(st, float3(r.x / (s.x + s.x), 0.0f, 0.0f));
+}
+
+// ln(s + r) for a float s > 1 and a double-float r, |r| <= ulp(s): ln s +
+// ln(1 + d), d = r / s (|d| <= 2^-23) as a double-float from one reciprocal
+// and a correction on the exact residual, ln(1 + d) = d - d^2/2 (d^3/3 is
+// under 2^-70, against a result of at least 2^-13): about 2^-46 relative
+float2 cr32_ln_pair(float s, float2 r)
+{
+    float rs = 1.0f / s;
+    float q = r.x * rs;
+    float2 pq = two_prod32(q, s);
+    float q2 = (((r.x - pq.x) - pq.y) + r.y) * rs;  // (r.x - pq.x exact: pq.x is within a few ulps of r.x)
+    return ff_add(cr32_ln(s, false).xy, cr32_fast_two_sum(q, q2 - 0.5f * q * q));
+}
+
+// ln(1 + z) for a double-float z >= 2^-13 (|z.y| <= ulp(z.x) / 2): 1 + z =
+// s + r, s = 1 + z.x rounded, r its rounding error plus z.y (exact). As
+// log1p_cr32 with z exact.
+float2 cr32_ln1p_ff(float2 z)
+{
+    float2 s = two_sum32(1.0f, z.x);
+    return cr32_ln_pair(s.x, two_sum32(s.y, z.y));
+}
+
+// the same for a triple-float z, about 2^-65: d - d^2/2 + d^3/3 (d^4/4 is
+// under 2^-92)
+float3 cr32_ln1p_tf(float3 z)
+{
+    float2 s = two_sum32(1.0f, z.x);
+    float3 d = tf_div(tf_renorm(s.y, z.y, z.z), float3(s.x, 0.0f, 0.0f));
+    float2 d2 = ff_mul(d.xy, d.xy);
+    float3 c = tf_of(ff_add(d2 * -0.5f, float2(d.x * d2.x * 0.3333333433f, 0.0f)));
+    return tf_add(cr32_ln(s.x, true), tf_add(d, c));
+}
+
+// asinh (kind 0), acosh (1) or atanh (2), correctly rounded. Each is
+// ln(1 + z), atanh's halved, for a positive z formed in double-float on the
+// fast path (about 2^-44 in all) and in triple-float on the slow one:
+//   asinh a = ln(1 + z), z = a + a^2 / (1 + sqrt(1 + a^2)), a = |x|
+//   acosh x = ln(1 + z), z = t + sqrt(t (t + 2)), t = x - 1 (exact below 2^24)
+//   atanh a = ln(1 + z) / 2, z = 2a / (1 - a) (1 - a exact as a pair)
+// Every term is positive: no cancellation, and z's relative error carries
+// over to ln(1 + z) no larger. asinh and atanh of |x| < 2^-12 are x (a^3/6
+// and a^3/3 are under half an ulp); acosh's smallest result is 2^-11
+// (x = 1 + 2^-23). asinh and acosh of a >= 2^12 are ln a + ln 2 + 1/(4a^2)
+// - 3/(32a^4) and ln a + ln 2 - 1/(4a^2) - 3/(32a^4) (the next term is
+// under 2^-75). One call site for the three (M175).
+float ahyp_cr32(float x, int kind)
+{
+    float a = abs(x);
+    if (isnan(x)) return x + x;
+    if (kind == 1)
+    {
+        if (x < 1.0f) return f32_nan();
+        if (x == 1.0f) return 0.0f;
+    }
+    else if (a < 2.44140625e-4f) return x;  // |x| < 2^-12
+    if (kind == 2 && a >= 1.0f) return a == 1.0f ? (x > 0.0f ? f32_inf() : -f32_inf()) : f32_nan();
+    if (a == f32_inf()) return x;
+    float r;
+    bool ok;
+    if (a >= 4096.0f)  // asinh, acosh of a >= 2^12
+    {
+        float sg = kind == 0 ? 1.0f : -1.0f;
+        float i = 1.0f / a;
+        float2 s = ff_add(cr32_ln(a, false).xy, cr32_e_ln2(1.0f).xy);
+        r = cr32_round_any(ff_add(s, float2(sg * 0.25f * i * i, 0.0f)), 4.547473509e-13f, ok);  // 2^-41
+        if (!ok)
+        {
+            float3 c = float3(0.0f, 0.0f, 0.0f);  // (for a >= 2^40, 1/(4a^2) < 2^-82: none)
+            if (a < 1.099511627776e12f)  // (and ff_div's products would overflow near the largest float)
+            {
+                float2 inv = ff_div(float2(1.0f, 0.0f), float2(a, 0.0f));
+                float2 i2 = ff_mul(inv, inv) * 0.25f;  // 1/(4a^2)
+                c = tf_of(ff_add(i2 * sg, float2(-1.5f * i2.x * i2.x, 0.0f)));
+            }
+            float3 st = tf_add(tf_add(cr32_ln(a, true), cr32_e_ln2(1.0f)), c);
+            r = cr32_round3(st.x, st.y, st.z);
+        }
+    }
+    else
+    {
+        float2 one = float2(1.0f, 0.0f);
+        float2 s;
+        if (kind == 0)
+        {
+            // (one formula for every a: a branch to ln(a + sqrt(1 + a^2)) for
+            // a >= 1/2, without the division, took 45% longer on the HD 530,
+            // whose SIMD lanes then run both sides)
+            float2 a2 = two_prod32(a, a);
+            s = cr32_ln1p_ff(ff_add(float2(a, 0.0f), ff_div(a2, ff_add(one, ff_sqrt(ff_add(one, a2))))));
+        }
+        else if (kind == 1)
+        {
+            float2 t = float2(x - 1.0f, 0.0f);
+            s = cr32_ln1p_ff(ff_add(t, ff_sqrt(ff_mul(t, ff_add(t, float2(2.0f, 0.0f))))));
+        }
+        else
+            s = cr32_ln1p_ff(ff_div(float2(a + a, 0.0f), two_sum32(1.0f, -a)));
+        if (kind == 2) s *= 0.5f;
+        r = cr32_round_any(s, 4.547473509e-13f, ok);  // 2^-41
+        if (!ok)
+        {
+            float3 one3 = float3(1.0f, 0.0f, 0.0f);
+            float3 zt;
+            if (kind == 0)
+            {
+                float3 a2 = tf_of(two_prod32(a, a));
+                zt = tf_add(float3(a, 0.0f, 0.0f), tf_div(a2, tf_add(one3, tf_sqrt(tf_add(one3, a2)))));
+            }
+            else if (kind == 1)
+            {
+                float3 t = float3(x - 1.0f, 0.0f, 0.0f);
+                zt = tf_add(t, tf_sqrt(tf_mul(t, tf_add(t, float3(2.0f, 0.0f, 0.0f)))));
+            }
+            else
+                zt = tf_div(float3(a + a, 0.0f, 0.0f), tf_of(two_sum32(1.0f, -a)));
+            float3 st = cr32_ln1p_tf(zt);
+            if (kind == 2) st *= 0.5f;
+            r = cr32_round3(st.x, st.y, st.z);
+        }
+    }
+    return kind != 1 && x < 0.0f ? -r : r;
+}
+
 // ---------------------------------------------------------------- erf
 
 // erf a for 0 <= a <= 3.9192 by its Taylor series at c = i/8, the nearest

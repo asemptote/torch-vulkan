@@ -1,5 +1,5 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh, erf and erfc (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
+cosh, tanh, asinh, acosh, atanh, erf and erfc (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
 edges of the ranges, against the correctly rounded result (float64 rounded
 once, mpmath where float64 alone could round the wrong way).
 tools/dev/cr32_check.py checks every float32."""
@@ -35,6 +35,19 @@ def sample(fn, n=1 << 20, seed=0):
         # 17.5, and around 0 (the 2^-12 shortcut, expm1's series below 2^-5)
         x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(-90, 90, n // 4), unif(-20, 20, n // 8),
                             unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.07, 0.07, n // 8)])
+    elif fn == "asinh":
+        # around 0 (the 2^-12 shortcut), the switch to ln 2a at 2^12, and 2^40
+        # (where 1/(4a^2) is dropped on the slow path)
+        x = np.concatenate([x[np.isfinite(x)], unif(-10, 10, n // 4), unif(-2.0**-10, 2.0**-10, n // 8),
+                            unif(4000, 4200, n // 8), unif(-1.2e12, -1e12, n // 16)])
+    elif fn == "acosh":
+        # just above 1 (results from 2^-11), the switch at 2^12, and 2^40
+        x = np.concatenate([x[x >= 1], unif(1, 1.001, n // 4), unif(1, 10, n // 8), unif(4000, 4200, n // 8),
+                            unif(1e12, 1.2e12, n // 16)])
+    elif fn == "atanh":
+        # around 0 (the 2^-12 shortcut), 1/2 (where 1 - a becomes exact) and 1
+        x = np.concatenate([x[np.abs(x) <= 1], unif(-1, 1, n // 4), unif(0.99, 1, n // 8), unif(0.49, 0.51, n // 8),
+                            unif(-2.0**-10, 2.0**-10, n // 8)])
     elif fn == "erf":
         # around 0 (the 2^-13 shortcut), the 1/8 intervals, and where erf
         # reaches 1 (3.9192)
@@ -53,6 +66,7 @@ def sample(fn, n=1 << 20, seed=0):
         x = np.concatenate([np.abs(x[np.isfinite(x) & (x != 0)]), unif(0.98, 1.02, n // 4),
                             (u[: n // 8] & 0x007fffff).view(np.float32)])  # subnormals
     keep = np.isfinite(x) & (x > (-1 if fn == "log1p" else 0) if fn.startswith("log") else True)
+    keep &= x >= 1 if fn == "acosh" else (np.abs(x) <= 1 if fn == "atanh" else True)
     return x[keep]
 
 
@@ -95,6 +109,20 @@ EDGES = {
                                 0x4120ddfb, 0x4120ddfc, 0x41200000, 0x41131ce0, 0x41131cdf, 0x32800000, 0x00000001, 0x3f800000,
                                 0x40000000, 0x7f7fffff)
              for sign in (0, 0x80000000)],
+    # 2^-12 (the shortcut), 2^12 (the switch to ln 2a) and 2^40, around them,
+    # 1, 2, the extremes, either sign
+    "asinh": [b | sign for b in (0x39800000, 0x397fffff, 0x39800001, 0x45800000, 0x457fffff, 0x45800001, 0x53800000,
+                                 0x537fffff, 0x53800001, 0x3f800000, 0x40000000, 0x3f000000, 0x00000001, 0x7f7fffff)
+              for sign in (0, 0x80000000)],
+    # 1 and its next floats (results from 2^-11), 2, 2^12, 2^24 and 2^40 and
+    # around them, the largest float
+    "acosh": [0x3f800000, 0x3f800001, 0x3f800002, 0x3f800003, 0x40000000, 0x3fffffff, 0x45800000, 0x457fffff,
+              0x45800001, 0x4b800000, 0x53800000, 0x537fffff, 0x53800001, 0x7f7fffff],
+    # 2^-12 (the shortcut) and around it, 1/2 and around it, the largest below
+    # 1, and 1 (infinite), either sign
+    "atanh": [b | sign for b in (0x39800000, 0x397fffff, 0x39800001, 0x3f000000, 0x3effffff, 0x3f000001, 0x3f7fffff,
+                                 0x3f7ffffe, 0x3f800000, 0x3f400000, 0x00000001)
+              for sign in (0, 0x80000000)],
     "log": LOG_EDGES,
     "log2": LOG_EDGES,
     "log10": LOG_EDGES,
@@ -127,7 +155,8 @@ def test_special_values(fn):
 @pytest.mark.parametrize("fn", FNS)
 def test_float16_bfloat16_through_float32(fn):
     # the 16-bit ops evaluate the float32 function and round once more
-    x = torch.linspace(0.01, 10, 1000)
+    x = torch.linspace(1.01, 10, 1000) if fn == "acosh" else (
+        torch.linspace(-0.99, 0.99, 1000) if fn == "atanh" else torch.linspace(0.01, 10, 1000))
     for dt in (torch.float16, torch.bfloat16):
         with on_gpu():
             got = getattr(torch, fn)(x.to(dt).to("vk")).cpu()
