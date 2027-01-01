@@ -957,6 +957,42 @@ def test_eig_spread_repeatable(tmp_path):
         assert x.numpy().tobytes() == outs[1][k].numpy().tobytes(), k
 
 
+_EIG_PACKED = r"""
+import sys, torch, torch_vulkan
+wide = bool(torch_vulkan._native.capabilities() & 1)
+out = {}
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
+    for B, n in ((4, 2), (5, 7), (6, 33), (70, 64)):
+        g = torch.Generator().manual_seed(n)
+        a = torch.randn(B, n, n, generator=g, dtype=torch.float64).to(dt).to("vk")
+        w, v = torch.linalg.eig(a)
+        out[f"{dt} {n} w"], out[f"{dt} {n} v"] = w.cpu(), v.cpu()
+        out[f"{dt} {n} vals"] = torch.linalg.eigvals(a).cpu()
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_eig_packed_matches_one_kernel(tmp_path):
+    # HESSENBERG and QR four matrices a workgroup (M229), each matrix's
+    # arithmetic as on a workgroup of its own (the sweeps in lockstep): eig's
+    # and eigvals' results the same bits by either route, 2 to 64 rows, 70
+    # matrices over 18 workgroups
+    import os
+    import subprocess
+    import sys
+
+    outs = []
+    for route in ("0", "1"):
+        path = tmp_path / f"eig{route}.pt"
+        r = subprocess.run([sys.executable, "-c", _EIG_PACKED, str(path)], capture_output=True, text=True,
+                           env=dict(os.environ, TORCH_VK_EIG_PACKED=route), timeout=600)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        outs.append(torch.load(path))
+    assert outs[0].keys() == outs[1].keys() and outs[0]
+    for k, x in outs[0].items():
+        assert x.numpy().tobytes() == outs[1][k].numpy().tobytes(), k
+
+
 def _eig_cases(n, dtype):
     # Random; near-repeated eigenvalues (a cluster 1e-7 apart and an exact
     # repeat, similar by a well-conditioned X); defective-ish (a 4 x 4

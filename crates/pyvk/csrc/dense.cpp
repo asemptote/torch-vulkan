@@ -2974,6 +2974,19 @@ bool eig_multishift(int64_t n) {
   return force >= 0 ? force == 1 : n >= 512;
 }
 
+// HESSENBERG and QR four matrices a workgroup, 64 lanes each (eig.slang's
+// HESS_PACKED, QR_PACKED: the same results) for 2 to 64 rows and at least
+// four matrices (a single matrix was up to a third slower packed on the
+// HD 530: 64 lanes instead of 256, and more barriers a step), else a
+// workgroup a matrix (TORCH_VK_EIG_PACKED=0: always; M229).
+bool eig_packed(int64_t n, int64_t batch) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_EIG_PACKED");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n >= 2 && n <= 64 && batch >= 4;
+}
+
 // The shifts a chain takes on an unreduced block of N rows (even; at most
 // N / 4, so that the chain fits its windows; TORCH_VK_EIG_SHIFTS caps it).
 int64_t eig_shift_count(int64_t N) {
@@ -3208,7 +3221,12 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
     }
     p.aux2 = 0;
   } else if (B > 0 && n > 0) {
-    dispatch(kernel, {op::EIG_HESSENBERG}, p, static_cast<uint32_t>(B));
+    if (eig_packed(n, B)) {
+      p.pad = static_cast<uint32_t>(B);  // (the batch)
+      dispatch(kernel, {op::EIG_HESS_PACKED}, p, static_cast<uint32_t>((B + 3) / 4));
+    } else {
+      dispatch(kernel, {op::EIG_HESSENBERG}, p, static_cast<uint32_t>(B));
+    }
   }
   if (B > 0 && n > 0 && eig_multishift(n)) {
     // (one matrix at a time: each pass's windows sized by its own blocks)
@@ -3219,8 +3237,14 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
     // A few sweeps per dispatch keeps each dispatch short; QR needs ~2-3
     // sweeps per eigenvalue, 30 per eigenvalue at most.
     p.budget = 8;
+    const bool packed = eig_packed(n, B);
+    p.pad = static_cast<uint32_t>(B);  // (QR_PACKED's batch)
     for (int64_t round = 0; round < (30 * n) / 8 + 2; ++round) {
-      dispatch(kernel, {op::EIG_QR}, p, static_cast<uint32_t>(B));
+      if (packed) {
+        dispatch(kernel, {op::EIG_QR_PACKED}, p, static_cast<uint32_t>((B + 3) / 4));
+      } else {
+        dispatch(kernel, {op::EIG_QR}, p, static_cast<uint32_t>(B));
+      }
       if (at::lt(state.select(1, 0), 0).all().item<bool>()) {
         break;
       }
