@@ -62,6 +62,9 @@ float m_hyp_cr(float x, int kind)
     if (kind == 1) return m_cosh_cr(x);
     return m_tanh_cr(x);
 }
+// sin (kind 0) and cos (1): correctly rounded for the ops (M213); m_sin and
+// m_cos (about 1 ulp) stay for the backward, complex and special kernels
+[noinline] float m_trig_cr(float x, int kind) { return trig_cr32(x, kind); }
 float m_log2(float x) { return log2(x); }
 float m_log10(float x) { return m_log(x) * M_INV_LN10; }
 float m_log1p(float x) { return log1p32(x); }
@@ -475,6 +478,7 @@ double m_log10(double x) { return log10_64(x); }
 double m_log1p(double x) { return log1p64(x); }
 double m_sin(double x) { return sin64(x); }
 double m_cos(double x) { return cos64(x); }
+double m_trig_cr(double x, int kind) { return kind == 0 ? m_sin(x) : m_cos(x); }
 double m_tan(double x) { return tan64(x); }
 double m_asin(double x) { return asin64(x); }
 double m_acos(double x) { return acos64(x); }

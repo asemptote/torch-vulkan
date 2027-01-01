@@ -1,5 +1,5 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh, erf and erfc (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
+cosh, tanh, erf, erfc, sin and cos (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
 edges of the ranges, against the correctly rounded result (float64 rounded
 once, mpmath where float64 alone could round the wrong way).
 tools/dev/cr32_check.py checks every float32."""
@@ -35,6 +35,14 @@ def sample(fn, n=1 << 20, seed=0):
         # 17.5, and around 0 (the 2^-12 shortcut, expm1's series below 2^-5)
         x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(-90, 90, n // 4), unif(-20, 20, n // 8),
                             unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.07, 0.07, n // 8)])
+    elif fn in ("sin", "cos"):
+        # every magnitude (the reduction's 64/pi window moves with the
+        # exponent), the usual range, around 0 (the 2^-12 shortcut) and
+        # near multiples of pi/64 (the table's steps, and the small results)
+        k = rng.integers(-2000, 2000, n // 8)
+        near = (k * (np.pi / 64)).astype(np.float32)
+        x = np.concatenate([x[np.isfinite(x)], unif(-10, 10, n // 4), unif(-2.0**-10, 2.0**-10, n // 8),
+                            near, np.nextafter(near, np.float32(np.inf)), unif(-1e6, 1e6, n // 8)])
     elif fn == "erf":
         # around 0 (the 2^-13 shortcut), the 1/8 intervals, and where erf
         # reaches 1 (3.9192)
@@ -60,6 +68,9 @@ HYP_EDGES = [b | sign for b in (0x39800000, 0x397fffff, 0x39800001, 0x3d000000, 
                                   0x418c0001, 0x42b30000, 0x42b2d4fb, 0x42b2d4fc, 0x42b2d4fd, 0x41102cb3, 0x41102cb2,
                                   0x41102cb4, 0x4111999a, 0x7f7fffff, 0x00000001, 0x3f800000)
              for sign in (0, 0x80000000)]
+TRIG_EDGES = [b + d | sign for b in (0x39800000, 0x3cc90fdb, 0x3d490fdb, 0x3f490fdb, 0x3fc90fdb, 0x40490fdb,
+                                     0x437ce5f1, 0x43fce5f1, 0x6f79be45, 0x7f7fffff, 0x00000001, 0x007fffff)
+              for d in (-1, 0, 1) for sign in (0, 0x80000000) if not (b, d) in ((0x00000001, -1), (0x7f7fffff, 1))]
 LOG_EDGES = [0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x3f7fffff, 0x3f800001, 0x3f7c0000, 0x3f820000,
              0x3f7bffff, 0x3f820001, 0x402df854, 0x3fc00000, 0x3fbfffff, 0x41200000, 0x42c80000, 0x4e6e6b28,
              0x00400000, 0x40000000, 0x3f000000]
@@ -95,6 +106,12 @@ EDGES = {
                                 0x4120ddfb, 0x4120ddfc, 0x41200000, 0x41131ce0, 0x41131cdf, 0x32800000, 0x00000001, 0x3f800000,
                                 0x40000000, 0x7f7fffff)
              for sign in (0, 0x80000000)],
+    # 2^-12 (the shortcut) and around it, subnormals, pi/128, pi/64, pi/4,
+    # pi/2, pi and their neighbours, main's worst inputs (478 ulps: 252.898
+    # and 505.796, near multiples of pi), a large x near a multiple of pi/2
+    # (16367173 2^72), the extremes, either sign
+    "sin": TRIG_EDGES,
+    "cos": TRIG_EDGES,
     "log": LOG_EDGES,
     "log2": LOG_EDGES,
     "log10": LOG_EDGES,

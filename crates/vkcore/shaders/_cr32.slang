@@ -874,3 +874,179 @@ float erfc_cr32(float x)
     }
     return r;
 }
+
+// ---------------------------------------------------------------- sin, cos
+
+// a + b as double-floats for |b.x| <= |a.x| (or a == 0): one two-sum fewer
+// than ff_add, about 2^-47 relative while b does not cancel much of a
+float2 ff_add_small(float2 a, float2 b)
+{
+    float2 s = cr32_fast_two_sum(a.x, b.x);
+    return cr32_fast_two_sum(s.x, s.y + (a.y + b.y));
+}
+
+// |x| = j pi/64 + f pi/64 for a finite |x| >= 2^-12 (Payne-Hanek, M213):
+// |x| 64/pi mod 128 in fixed point, from the 160 bits of 64/pi that x's
+// exponent picks (those of weight 2^7 and over in the product are multiples
+// of 128), as 128 bits with 121 after the point, exact but for the 64/pi bits
+// left out (under 2^-120). j = the nearest integer (mod 128); f in [-1/2,
+// 1/2] as three floats of 24 bits each (not renormalised; their sum is f to
+// 2^-71 relative, whatever f's size: x can come within about 2^-32 of a
+// multiple of pi/64). In 32-bit words: no 64-bit integers, which Mali GPUs
+// lack.
+float3 cr32_trig_reduce(float a, out int j)
+{
+    uint b = bit_cast<uint>(a);
+    uint e = max(b >> 23, 115u);
+    uint m = (b & 0x7fffffu) | 0x800000u;  // |x| = m 2^(e - 150)
+    uint p = e - 92u, i = p >> 5, s = p & 31u;  // the window's first bit: weight 2^(156 - e)
+    uint t0 = CR32_64PI[i], t1 = CR32_64PI[i + 1], t2 = CR32_64PI[i + 2];
+    uint t3 = CR32_64PI[i + 3], t4 = CR32_64PI[i + 4], t5 = CR32_64PI[i + 5];
+    uint w4 = s == 0u ? t0 : (t0 << s) | (t1 >> (32u - s));
+    uint w3 = s == 0u ? t1 : (t1 << s) | (t2 >> (32u - s));
+    uint w2 = s == 0u ? t2 : (t2 << s) | (t3 >> (32u - s));
+    uint w1 = s == 0u ? t3 : (t3 << s) | (t4 >> (32u - s));
+    uint w0 = s == 0u ? t4 : (t4 << s) | (t5 >> (32u - s));
+    // R = floor(m W / 2^32) mod 2^128 (words r3..r0): |x| 64/pi = R 2^-121
+    // mod 128, R's top 7 bits the integer part
+    uint2 p0 = mul_wide32(m, w0), p1 = mul_wide32(m, w1), p2 = mul_wide32(m, w2), p3 = mul_wide32(m, w3);
+    uint r0 = p1.x + p0.y;
+    uint h = p1.y + (r0 < p0.y ? 1u : 0u);  // (m < 2^24: no overflow)
+    uint r1 = p2.x + h;
+    h = p2.y + (r1 < h ? 1u : 0u);
+    uint r2 = p3.x + h;
+    h = p3.y + (r2 < h ? 1u : 0u);
+    uint r3 = m * w4 + h;
+    // the nearest integer: a fraction F of 1/2 or more rounds up, leaving
+    // f = -(2^121 - F) 2^-121 (~R + 1, mod 2^121)
+    uint up = (r3 >> 24) & 1u;
+    j = int(((r3 >> 25) + up) & 127u);
+    uint mask = 0u - up;
+    uint m0 = (r0 ^ mask) + up;
+    uint c = m0 < up ? 1u : 0u;
+    uint m1 = (r1 ^ mask) + c;
+    c = m1 < c ? 1u : 0u;
+    uint m2 = (r2 ^ mask) + c;
+    c = m2 < c ? 1u : 0u;
+    uint m3 = ((r3 ^ mask) + c) & 0x1ffffffu;  // |f| 2^121 = m3..m0 (<= 2^120)
+    // normalised: whole words, then bits, to f's top bit at bit 127
+    bool z3 = m3 == 0u, z2 = z3 && m2 == 0u;
+    uint s3 = z2 ? m1 : z3 ? m2 : m3;
+    uint s2 = z2 ? m0 : z3 ? m1 : m2;
+    uint s1 = z2 ? 0u : z3 ? m0 : m1;
+    uint s0 = z3 ? 0u : m0;
+    uint sh = 31u - firstbithigh(s3 | 1u);
+    uint u3 = sh == 0u ? s3 : (s3 << sh) | (s2 >> (32u - sh));
+    uint u2 = sh == 0u ? s2 : (s2 << sh) | (s1 >> (32u - sh));
+    uint u1 = sh == 0u ? s1 : (s1 << sh) | (s0 >> (32u - sh));
+    int lz = (z2 ? 64 : z3 ? 32 : 0) + int(sh);
+    // f = u 2^(-121 - lz): its bits 127..104, 103..80 and 79..56, exact as
+    // floats, times 2^(-17 - lz), 2^(-41 - lz) and 2^(-65 - lz)
+    float sc = bit_cast<float>(uint(110 - lz) << 23);
+    sc = up != 0u ? -sc : sc;
+    float c0 = float(u3 >> 8) * sc;
+    float c1 = float(((u3 & 0xffu) << 16) | (u2 >> 16)) * (sc * 5.9604644775390625e-8f);  // 2^-24
+    float c2 = float(((u2 & 0xffffu) << 8) | (u1 >> 24)) * (sc * 3.5527136788005009e-15f);  // 2^-48
+    return float3(c0, c1, c2);
+}
+
+// sin(q pi/2 + i pi/64 + r) = +-(A cos r + B sin r) for j = 32 q + i (mod
+// 128): (A, B) = (S_i, C_i) for even q and (C_i, -S_i) for odd q, S_i =
+// sin(i pi/64) and C_i = cos(i pi/64) = S_(32 - i) from the table (rows ia
+// and ib, B's sign bs), the whole negated for q >= 2 (sg, with sin's odd
+// symmetry folded in)
+void cr32_trig_rows(int j, int kind, float x, out int ia, out int ib, out float bs, out float sg)
+{
+    bool odd = (j & 32) != 0;
+    int i = j & 31;
+    ia = odd ? 32 - i : i;
+    ib = odd ? i : 32 - i;
+    bs = odd ? -1.0f : 1.0f;
+    sg = ((j & 64) != 0) != (kind == 0 && x < 0.0f) ? -1.0f : 1.0f;
+}
+
+// the slow path of trig_cr32, in triple-floats (about 2^-66), from
+// Payne-Hanek's reduction whichever the fast path took
+float cr32_trig_slow(float x, int kind)
+{
+    int j;
+    float3 c = cr32_trig_reduce(abs(x), j);
+    j += 32 * kind;
+    int ia, ib;
+    float bs, sg;
+    cr32_trig_rows(j, kind, x, ia, ib, bs, sg);
+    float3 rt = tf_mul(tf_renorm(c.x, c.y, c.z), cr32_f3(CR32_PI64[0], CR32_PI64[1], CR32_PI64[2]));
+    float3 zt = tf_mul(rt, rt);
+    float2 h = ff_add_small(cr32_f2(CR32_INV_FACT[15], CR32_INV_FACT[16]),
+                            float2(zt.x * (zt.x * cr32_f(CR32_INV_FACT[27]) - cr32_f(CR32_INV_FACT[21])), 0.0f));
+    float3 q = tf_add(-cr32_inv_fact(3), tf_of(ff_mul(zt.xy, h)));  // w / z
+    float3 st = tf_add(rt, tf_mul(rt, tf_mul(zt, q)));
+    float2 h2 = ff_add_small(cr32_f2(CR32_INV_FACT[18], CR32_INV_FACT[19]), float2(-zt.x * cr32_f(CR32_INV_FACT[24]), 0.0f));
+    h2 = ff_add_small(cr32_f2(CR32_INV_FACT[12], CR32_INV_FACT[13]), -ff_mul(zt.xy, h2));
+    float3 vt = tf_mul(zt, tf_add(float3(-0.5f, 0.0f, 0.0f), tf_of(ff_mul(zt.xy, h2))));
+    float3 At = cr32_f3(CR32_SINPI64[3 * ia], CR32_SINPI64[3 * ia + 1], CR32_SINPI64[3 * ia + 2]);
+    float3 Bt = bs * cr32_f3(CR32_SINPI64[3 * ib], CR32_SINPI64[3 * ib + 1], CR32_SINPI64[3 * ib + 2]);
+    float3 yt = tf_add(At, tf_add(tf_mul(Bt, st), tf_mul(At, vt)));
+    return sg * cr32_round3(yt.x, yt.y, yt.z);
+}
+
+// sin x (kind 0) or cos x (kind 1), correctly rounded (M213). |x| = j pi/64
+// + r (cos: j + 32, as cos x = sin(x + pi/2)), |r| <= pi/128 (a little over
+// where k below rounds the other way), and cr32_trig_rows' reconstruction.
+// The reduction: below 2^14, k = |x| 64/pi rounded (< 2^19) and r = |x| -
+// k pi/64 with pi/64 in four floats (96 bits), each product exact (Dekker)
+// and summed in double-floats (|x| - k P1 exact, by Sterbenz): r to 2^-47
+// relative plus 2^-81 absolute, so r under 2^-32 (never seen) goes to the
+// slow path; Payne-Hanek (cr32_trig_reduce) above 2^14 and on the slow path.
+// cos r = 1 + v, v = -r^2/2 + r^4/4! - r^6/6!, and sin r = r + r w, w =
+// -r^2/3! + r^4/5! - r^6/7! (to 2^-47; the slow path adds r^8/8! and
+// r^8/9!). A cos r + B sin r = A + (B sin r + A v), each sum with its larger
+// term first: A = 0 (the sin r of i = 0, the only results under
+// sin(pi/128), so accurate relative to themselves) or A >= sin(pi/64) >
+// |B sin r + A v|, and |A v| <= |B sin r| / 4 where B != 0.
+float trig_cr32(float x, int kind)
+{
+    float a = abs(x);
+    if (isnan(x)) return x + x;
+    if (isinf(x)) return f32_nan();
+    if (a < 2.44140625e-4f) return kind == 0 ? x : 1.0f;  // |x| < 2^-12: x - x^3/6 rounds to x, 1 - x^2/2 to 1
+    int j;
+    float2 r;
+    bool ok = true;
+    if (a < 16384.0f)
+    {
+        float kf = round(a * 20.371832715762604f);  // 64/pi
+        j = int(kf) & 127;
+        float2 p1 = two_prod32(kf, cr32_f(CR32_PI64[0]));
+        float2 p2 = two_prod32(kf, cr32_f(CR32_PI64[1]));
+        float2 p3 = two_prod32(kf, cr32_f(CR32_PI64[2]));
+        r = ff_add(ff_add(two_sum32(a - p1.x, -p1.y), -p2), -p3);
+        r = cr32_fast_two_sum(r.x, r.y - kf * cr32_f(CR32_PI64[3]));
+        ok = abs(r.x) >= 2.3283064365386963e-10f;  // 2^-32
+    }
+    else
+    {
+        float3 c = cr32_trig_reduce(a, j);
+        float2 f = cr32_fast_two_sum(c.x, c.y);
+        f.y += c.z;
+        r = ff_mul(f, cr32_f2(CR32_PI64[0], CR32_PI64[1]));
+    }
+    j += 32 * kind;
+    int ia, ib;
+    float bs, sg;
+    cr32_trig_rows(j, kind, x, ia, ib, bs, sg);
+    // the fast path, in double-floats
+    float2 z = ff_mul(r, r);
+    float zz = z.x * z.x;
+    float2 w = ff_mul(z, cr32_f2(CR32_INV_FACT[9], CR32_INV_FACT[10]));  // z/3!
+    w = cr32_fast_two_sum(-w.x, zz * (cr32_f(CR32_INV_FACT[15]) - z.x * cr32_f(CR32_INV_FACT[21])) - w.y);
+    float2 sr = ff_add_small(r, ff_mul(r, w));
+    float2 v = cr32_fast_two_sum(-0.5f * z.x, zz * (cr32_f(CR32_INV_FACT[12]) - z.x * cr32_f(CR32_INV_FACT[18])) - 0.5f * z.y);
+    float2 A = cr32_f2(CR32_SINPI64[3 * ia], CR32_SINPI64[3 * ia + 1]);
+    float2 B = bs * cr32_f2(CR32_SINPI64[3 * ib], CR32_SINPI64[3 * ib + 1]);
+    float2 y = ff_add_small(A, ff_add_small(ff_mul(B, sr), ff_mul(A, v)));
+    bool fine;
+    float res = cr32_round_any(y, 4.547473509e-13f, fine);  // 2^-41
+    if (ok && fine) return sg * res;
+    return cr32_trig_slow(x, kind);
+}
