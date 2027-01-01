@@ -1663,6 +1663,59 @@ at::Tensor conv_transpose_single_taps(const at::Tensor& x, const at::Tensor& w,
 
 std::vector<std::pair<int64_t, int64_t>> symmetric(at::IntArrayRef padding);
 
+// shaders/dw2dx.slang's Params.
+struct Dw2dxParams {
+  uint64_t gy, w, gx;
+  uint32_t C, H, W, Ho, Wo, ph, pw, bw, per;
+  float rbw;
+};
+static_assert(sizeof(Dw2dxParams) == 64, "must match shaders/dw2dx.slang");
+
+// The input's gradient (xsize [N, C, H, W]) of a stride-2 depthwise
+// convolution that dw2d_forward takes, with padding >= 0, by
+// shaders/dw2dx.slang: a lane per block of 8 x 2 input elements, each
+// element's taps summed in MODE 4's order, so the bits are MODE 4's (M237).
+// Where dw2d_wanted(). Undefined where it does not apply.
+at::Tensor dw2d_input_grad(const at::Tensor& g_in, const at::Tensor& w, at::IntArrayRef xsize,
+                           at::IntArrayRef stride, at::IntArrayRef padding, at::IntArrayRef dilation,
+                           int64_t groups) {
+  at::ScalarType t = g_in.scalar_type();
+  if (g_in.dim() != 4 || (t != at::kFloat && t != at::kHalf && t != at::kBFloat16) || w.scalar_type() != t ||
+      dwconv_label(t) == nullptr || !dw2d_wanted()) {
+    return {};
+  }
+  int64_t N = xsize[0], C = xsize[1], H = xsize[2], W = xsize[3], K = w.size(2);
+  if (w.size(0) != C || w.size(1) != 1 || groups != C || w.size(3) != K || (K != 3 && K != 5 && K != 7) ||
+      stride[0] != 2 || stride[1] != 2 || dilation[0] != 1 || dilation[1] != 1 || padding[0] < 0 ||
+      padding[1] < 0 || g_in.size(1) != C || C > 65535 || N > 65535 || N * C * H * W >= (int64_t(1) << 31) ||
+      g_in.numel() >= (int64_t(1) << 31)) {
+    return {};
+  }
+  int64_t bw = ceil_div(W + padding[1] % 2, int64_t{2});
+  int64_t per = bw * ceil_div(H + padding[0] % 2, 2 * kDw2dStrip), groups_x = ceil_div(per, int64_t{64});
+  if (per >= (int64_t(1) << 22) || groups_x > 65535) return {};
+  at::Tensor gx = at::empty(xsize, g_in.options());
+  if (gx.numel() == 0) return gx;
+  at::Tensor g = g_in.contiguous(), wc = w.contiguous();
+  Dw2dxParams p{};
+  p.gy = gpu_address(g);
+  p.w = gpu_address(wc);
+  p.gx = gpu_address_out(gx);
+  p.C = static_cast<uint32_t>(C);
+  p.H = static_cast<uint32_t>(H);
+  p.W = static_cast<uint32_t>(W);
+  p.Ho = static_cast<uint32_t>(g.size(2));
+  p.Wo = static_cast<uint32_t>(g.size(3));
+  p.ph = static_cast<uint32_t>(padding[0]);
+  p.pw = static_cast<uint32_t>(padding[1]);
+  p.bw = static_cast<uint32_t>(bw);
+  p.per = static_cast<uint32_t>(per);
+  p.rbw = 1.0f / static_cast<float>(bw);
+  dispatch(std::string("dw2dx_") + dwconv_label(t) + "_k" + std::to_string(K), {}, p,
+           static_cast<uint32_t>(groups_x), static_cast<uint32_t>(C), static_cast<uint32_t>(N));
+  return gx;
+}
+
 // The input's gradient of a strided depthwise convolution (x [N, G, *S], w
 // [G M, 1, *K], g [N, G M, *O]) by shaders/dwconv.slang's MODE 3: one
 // launch, each input element gathering the outputs whose windows reach it,
@@ -1706,6 +1759,9 @@ at::Tensor depthwise_input_grad(const at::Tensor& g_in, const at::Tensor& w, at:
       w.size(0) % groups != 0 || numel >= (int64_t(1) << 31) || g_in.numel() >= (int64_t(1) << 31) ||
       w.numel() >= (int64_t(1) << 31)) {
     return {};
+  }
+  if (CG == 1 && mode == 4) {  // MODE 4's bits, in blocks (M237)
+    if (at::Tensor gx = dw2d_input_grad(g_in, w, xsize, stride, padding, dilation, groups); gx.defined()) return gx;
   }
   at::Tensor gx = at::empty(xsize, g_in.options());
   if (numel == 0) {
