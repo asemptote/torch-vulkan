@@ -3087,7 +3087,7 @@ void eig_multishift_qr(const std::string& kernel, const at::Tensor& h, const at:
           // (V applied to H's rows of the window right of it, its columns
           // above it, and Z's columns)
           u.narrow(0, 0, nw * nw).copy_(v.reshape({nw * nw}));
-          int64_t ts = f32 ? 16 : 8;
+          int64_t ts = eig_apply_tile(h.scalar_type());
           int64_t right = (n - kw - nw + ts - 1) / ts, above = (kw + ts - 1) / ts, zr = (n + ts - 1) / ts;
           p.l = static_cast<uint32_t>(kw);
           p.w0 = 0;
