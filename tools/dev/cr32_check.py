@@ -87,11 +87,15 @@ def inputs(fn, c):
     return x[keep]
 
 
-def vk_bits(fn, x):
+def vk_bits(fn, x, split=CHUNK):
+    """vk's results for x, at most `split` inputs a dispatch (--split: keeps each
+    dispatch short on a slow GPU, or with a slow path forced)"""
     import torch  # (only here: --compare's workers never touch the GPU)
 
     import torch_vulkan  # noqa: F401
-    return getattr(torch, fn)(torch.from_numpy(x).to("vk")).cpu().numpy().view(np.uint32)
+    f = getattr(torch, fn)
+    return np.concatenate([f(torch.from_numpy(x[i:i + split]).to("vk")).cpu().numpy().view(np.uint32)
+                           for i in range(0, x.size, split)])
 
 
 def compare(fn, x, got):
@@ -119,6 +123,7 @@ def main():
     ap.add_argument("--dump", metavar="DIR", help="only save vk's results, one .npy a chunk")
     ap.add_argument("--compare", metavar="DIR", help="check saved results (no GPU)")
     ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--split", type=int, default=24, metavar="N", help="at most 2^N inputs a dispatch (default 24)")
     a = ap.parse_args()
     c0, c1 = (int(v) for v in a.chunks.split(":"))
     if a.dump:
@@ -126,7 +131,7 @@ def main():
         for c in range(c0, c1):
             x = inputs(a.fn, c)
             if x.size:
-                np.save(os.path.join(a.dump, f"{a.fn}-{c:03d}.npy"), vk_bits(a.fn, x))
+                np.save(os.path.join(a.dump, f"{a.fn}-{c:03d}.npy"), vk_bits(a.fn, x, 1 << a.split))
         print(f"{a.fn} chunks {c0}:{c1}: saved")
         return
     if a.compare:
@@ -140,7 +145,7 @@ def main():
         for c in range(c0, c1):
             x = inputs(a.fn, c)
             if x.size:
-                results.append((c, compare(a.fn, x, vk_bits(a.fn, x))))
+                results.append((c, compare(a.fn, x, vk_bits(a.fn, x, 1 << a.split))))
         done = list(range(c0, c1))
     bad = sum(r[1][1] for r in results)
     risky = sum(r[1][2] for r in results)

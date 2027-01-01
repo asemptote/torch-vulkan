@@ -93,3 +93,17 @@ module's now, like tanh's in M148. With the slow path unrolled as well it
 was 2.7 s and the module 1.30 MB; as loops, the slow path runs at the same
 speed (71.1 ms above).
 
+
+Leaving the fast path's loops rolled too was tried afterwards and is not
+done: it gains nothing measurable. Builds A (the double-double loop,
+k = 7..0, rolled) and B (both of the fast path's loops rolled) against
+the unrolled loops above:
+
+| | unrolled | A | B |
+|---|--:|--:|--:|
+| Intel HD 530: erf's first use, s | 1.59 | 1.61 | 1.55 |
+| Intel HD 530: erf, 2^20, ms | 11.01 | 10.92 | 10.92 |
+| AMD Radeon: erf, 2^22, ms (three rounds) | 15.01-15.03 | 15.03-15.06 | 15.05-15.06 |
+
+(AMD: medians of 15 rounds of 10, the builds alternated in each round,
+with no builds and under 2% CPU load on the machine at the start.)
