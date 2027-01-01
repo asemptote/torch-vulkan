@@ -114,6 +114,7 @@ Results (main 9da250d plus this change):
 |---|---|---|
 | llvmpipe (lab), `TORCH_VK_DEVICE=1` | plain; `TORCH_VK_VALIDATE=1` twice | 4 passed each, no validation messages, no segments left in `/dev/shm` |
 | Intel HD 530 (lab) | `TORCH_VK_VALIDATE=1` | 4 passed |
+| AMD Radeon 680M (Windows: a named file mapping for shm, Gloo over libuv) | plain; `TORCH_VK_VALIDATE=1` | 4 passed each |
 
 Also by hand on llvmpipe: `torchrun --nproc-per-node 2` (separate
 processes, a TCP store, one resource tracker each) with 20 chained 4 MiB

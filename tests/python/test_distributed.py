@@ -241,7 +241,7 @@ def _check_ddp(rank, fail):
         fail.append("ddp with batch norm and join: parameters differ between ranks")
 
 
-def _worker(rank, world, store_path, transport, result_dir):
+def _worker(rank, world, store_uri, transport, result_dir):
     global WORLD
     WORLD = world  # (read by the checks)
     os.environ["TORCH_VK_DIST_TRANSPORT"] = transport
@@ -249,7 +249,7 @@ def _worker(rank, world, store_path, transport, result_dir):
     try:
         import torch_vulkan  # noqa: F401
 
-        dist.init_process_group("vk", init_method=f"file://{store_path}",
+        dist.init_process_group("vk", init_method=store_uri,
                                 rank=rank, world_size=world)
         pg = dist.distributed_c10d._get_default_group()
         if pg.transport != transport:
@@ -269,7 +269,7 @@ def test_processes(transport, world, tmp_path):
     if transport == "gloo" and not dist.is_gloo_available():
         pytest.skip("PyTorch built without Gloo")
     store = tmp_path / "store"
-    mp.spawn(_worker, args=(world, str(store).replace("\\", "/"), transport, str(tmp_path)),
+    mp.spawn(_worker, args=(world, store.as_uri(), transport, str(tmp_path)),
              nprocs=world)
     fails = [(tmp_path / f"rank{r}.txt").read_text() for r in range(world)]
     assert fails == [""] * world, "\n".join(f"rank {r}: {f}" for r, f in enumerate(fails) if f)
