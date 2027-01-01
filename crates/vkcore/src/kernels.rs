@@ -171,6 +171,20 @@ impl KernelCache {
         let (name_static, spirv) = *SPIRV.iter().find(|(n, _)| *n == name).ok_or_else(|| format!("unknown kernel {name}"))?;
         let mut words = ash::util::read_spv(&mut std::io::Cursor::new(spirv))?;
         let caps = self.ctx.caps;
+        // (a kernel past the device's shared memory is undefined behaviour
+        // there: said once per kernel, not refused, M207)
+        let shared = workgroup_bytes(&words);
+        if shared > u64::from(caps.max_shared_memory) {
+            static WARNED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+            let mut warned = WARNED.lock().unwrap();
+            if !warned.contains(&name_static) {
+                warned.push(name_static);
+                eprintln!(
+                    "torch_vulkan: {name} uses {shared} bytes of shared memory, over this device's limit of {}",
+                    caps.max_shared_memory
+                );
+            }
+        }
         let declared = declared_capabilities(&words);
         let required = [
             (CAP_FLOAT64, caps.shader_float64, "shaderFloat64"),
@@ -375,6 +389,70 @@ pub fn has_spec_id(words: &[u32], id: u32) -> bool {
         i += count.max(1);
     }
     false
+}
+
+/// The bytes of shared memory a SPIR-V module declares: the sizes of its
+/// `Workgroup` variables, summed (scalars, vectors, matrices, arrays with
+/// constant or default spec-constant lengths, and structs without their
+/// padding, so at most the driver's count). Compared with the device's
+/// `maxComputeSharedMemorySize`: a kernel past it is invalid there (the
+/// cooperative-matrix products' large tiles, 35-38 KiB, on GPUs with 32
+/// KiB, which csrc selects only with kFeatureShared38K: M207).
+pub fn workgroup_bytes(words: &[u32]) -> u64 {
+    const OP_TYPE_BOOL: u32 = 20;
+    const OP_TYPE_INT: u32 = 21;
+    const OP_TYPE_FLOAT: u32 = 22;
+    const OP_TYPE_VECTOR: u32 = 23;
+    const OP_TYPE_MATRIX: u32 = 24;
+    const OP_TYPE_ARRAY: u32 = 28;
+    const OP_TYPE_STRUCT: u32 = 30;
+    const OP_TYPE_POINTER: u32 = 32;
+    const OP_CONSTANT: u32 = 43;
+    const OP_SPEC_CONSTANT: u32 = 50;
+    const OP_VARIABLE: u32 = 59;
+    const WORKGROUP: u32 = 4;
+    let mut size: HashMap<u32, u64> = HashMap::new();
+    let mut constant: HashMap<u32, u64> = HashMap::new();
+    let mut pointee: HashMap<u32, u32> = HashMap::new();
+    let mut total = 0u64;
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        if count == 0 || i + count > words.len() {
+            break;
+        }
+        let inst = &words[i..i + count];
+        let get = |m: &HashMap<u32, u64>, id: u32| m.get(&id).copied().unwrap_or(0);
+        match inst[0] & 0xffff {
+            OP_TYPE_BOOL if count >= 2 => {
+                size.insert(inst[1], 4);
+            }
+            OP_TYPE_INT | OP_TYPE_FLOAT if count >= 3 => {
+                size.insert(inst[1], u64::from(inst[2]) / 8);
+            }
+            OP_TYPE_VECTOR | OP_TYPE_MATRIX if count >= 4 => {
+                size.insert(inst[1], get(&size, inst[2]) * u64::from(inst[3]));
+            }
+            OP_TYPE_ARRAY if count >= 4 => {
+                size.insert(inst[1], get(&size, inst[2]) * get(&constant, inst[3]));
+            }
+            OP_TYPE_STRUCT if count >= 2 => {
+                size.insert(inst[1], inst[2..].iter().map(|&m| get(&size, m)).sum());
+            }
+            OP_TYPE_POINTER if count >= 4 => {
+                pointee.insert(inst[1], inst[3]);
+            }
+            OP_CONSTANT | OP_SPEC_CONSTANT if count >= 4 => {
+                constant.insert(inst[2], u64::from(inst[3]));
+            }
+            OP_VARIABLE if count >= 4 && inst[3] == WORKGROUP => {
+                total += pointee.get(&inst[1]).map_or(0, |&t| get(&size, t));
+            }
+            _ => {}
+        }
+        i += count;
+    }
+    total
 }
 
 /// The capabilities a SPIR-V module declares (its `OpCapability` operands).

@@ -406,18 +406,29 @@ fn small_pointers() -> Result<()> {
     Ok(())
 }
 
-/// Every kernel this device can run (those whose capabilities it has) builds
-/// a pipeline, with default specialization constants, and again with 64-bit
-/// addresses (docs/log/M56): the first check on a new GPU or driver.
+/// Every kernel this device can run (those whose capabilities it has, and
+/// whose shared memory fits in its limit) builds a pipeline, with default
+/// specialization constants, and again with 64-bit addresses (docs/log/M56):
+/// the first check on a new GPU or driver. Kernels past the shared-memory
+/// limit are not built (that would be invalid, and the validation layer
+/// says so); the runtime selects them only where they fit (M207).
 /// `cargo test -p vkcore --release every_kernel_builds -- --nocapture` lists
 /// the failures.
 #[test]
 fn every_kernel_builds() -> Result<()> {
     let rt = Runtime::new()?;
+    let limit = u64::from(rt.ctx.caps.max_shared_memory);
     let mut cache = rt.kernels.lock().unwrap();
     let mut failed = Vec::new();
     let mut refused = 0;
-    for name in vkcore::kernels::KernelCache::names() {
+    let mut too_large = Vec::new();
+    for (name, spirv) in vkcore::kernels::SPIRV.iter() {
+        let words = ash::util::read_spv(&mut std::io::Cursor::new(*spirv))?;
+        let bytes = vkcore::kernels::workgroup_bytes(&words);
+        if bytes > limit {
+            too_large.push(format!("{name} ({bytes} bytes)"));
+            continue;
+        }
         for wide in [false, true] {
             match cache.get(name, &[], wide) {
                 Ok(_) => {}
@@ -428,10 +439,24 @@ fn every_kernel_builds() -> Result<()> {
     }
     drop(cache);
     eprintln!("{refused} kernels need features this device lacks");
+    eprintln!("{} kernels need more than its {limit} bytes of shared memory: {}", too_large.len(), too_large.join(", "));
     assert!(failed.is_empty(), "kernels that did not build:
 {}", failed.join("
 "));
     assert_clean();
+    Ok(())
+}
+
+/// workgroup_bytes counts what the validation layer counts: the
+/// cooperative-matrix products' large tiles (M207), as the layer reported
+/// them on a 32 KiB GPU (the Radeon 680M).
+#[test]
+fn workgroup_bytes_of_large_tiles() -> Result<()> {
+    for (name, want) in [("gemmcm_f16_l", 38912), ("convcm_f16_l", 38912), ("convcmw_f16_l", 35328)] {
+        let (_, spirv) = vkcore::kernels::SPIRV.iter().find(|(n, _)| *n == name).expect("kernel");
+        let words = ash::util::read_spv(&mut std::io::Cursor::new(*spirv))?;
+        assert_eq!(vkcore::kernels::workgroup_bytes(&words), want, "{name}");
+    }
     Ok(())
 }
 

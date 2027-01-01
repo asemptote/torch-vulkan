@@ -2915,8 +2915,10 @@ at::Tensor& ldl_solve_out(const at::Tensor& LD, const at::Tensor& pivots, const 
 struct EigParams {
   uint64_t a, z, aux, aux2, state;
   uint32_t n, budget, k, pad;
+  uint64_t shifts;
+  uint32_t l, nact, m, t0, adv, w0, wc, pad2;
 };
-static_assert(sizeof(EigParams) == 56, "must match shaders/eig.slang");
+static_assert(sizeof(EigParams) == 96, "must match shaders/eig.slang");
 
 // The Hessenberg reduction by columns (EIG_REFLECT, LEFT, RIGHT: gehd2's
 // steps over workgroups) from this many rows up, else in one kernel a
@@ -2943,6 +2945,124 @@ int64_t eig_vector_rows(int64_t n) {
 // M223).
 int64_t eig_work(int64_t n) {
   return 4 * (eig_by_columns(n) ? std::max(eig_vector_rows(n) * n * n / 2, 24 * n * n) : 10 * n * n * n / 3);
+}
+
+// The multishift QR (M224) from 512 rows, else the single-shift QR, a
+// workgroup a matrix (TORCH_VK_EIG_MULTISHIFT: 0 never, 1 always). By size
+// alone, so that a matrix's results are those it gets alone: the
+// multishift QR takes one matrix at a time, so at 384 rows it is faster for
+// one matrix but slower for four than the single-shift QR's batch (HD 530).
+bool eig_multishift(int64_t n) {
+  static const int force = [] {
+    const char* e = std::getenv("TORCH_VK_EIG_MULTISHIFT");
+    if (e == nullptr || *e == '\0') return -1;
+    return std::string(e) == "0" ? 0 : 1;
+  }();
+  return force >= 0 ? force == 1 : n >= 512;
+}
+
+// The shifts a chain takes on an unreduced block of N rows (even; at most
+// N / 4, so that the chain fits its windows; TORCH_VK_EIG_SHIFTS caps it).
+int64_t eig_shift_count(int64_t N) {
+  static const int64_t cap = [] {
+    const char* e = std::getenv("TORCH_VK_EIG_SHIFTS");
+    // (at most 32: APPLY's tile holds a window of 4 m + 4 = 132 rows)
+    return e == nullptr || *e == '\0' ? int64_t(32) : std::clamp<int64_t>(std::atoll(e), 2, 32);
+  }();
+  int64_t m = std::min<int64_t>({cap, N / 4, std::max<int64_t>(N / 16, 4)});
+  return std::max<int64_t>(m - m % 2, 2);
+}
+
+// APPLY's tile (columns or rows a workgroup): eig.slang's TS, 16 (8 for
+// complex128) in its V=w kernels, for devices with 32 KiB of shared memory
+// or more, and half that in its V=n kernels.
+int64_t eig_apply_tile(at::ScalarType t) {
+  return (t == at::kComplexFloat ? 16 : 8) / (has_feature(kFeatureShared32K) ? 1 : 2);
+}
+
+// The multishift QR on one matrix (h, z: n x n; state: its 4 ints, hi
+// set): passes until H is triangular, each from SCAN's bottom block
+// [l, hi]. Small blocks (under 48 rows) take QR's single-shift sweeps (8 a
+// dispatch); larger ones a chain of m shifts, the eigenvalues of the
+// block's trailing m x m (by QR on a copy) or, after 6 passes without
+// deflation, ad hoc ones (as zlaqr0's). The chain moves down in windows of
+// 4 m + 4 rows (CHASE, one workgroup), each window's accumulated rotations
+// U then applied to H's rows right of it, its columns above it and Z's
+// columns by matrix products over the whole GPU (M224).
+void eig_multishift_qr(const std::string& kernel, const at::Tensor& h, const at::Tensor& z, const at::Tensor& state) {
+  int64_t n = h.size(0);
+  EigParams p{};
+  p.a = gpu_address(h);
+  p.z = gpu_address(z);
+  p.state = gpu_address(state);
+  p.n = static_cast<uint32_t>(n);
+  at::Tensor u = at::empty({(4 * 64 + 4) * (4 * 64 + 4)}, h.options());
+  p.aux = gpu_address(u);
+  int64_t last = -1, still = 0;
+  for (int64_t pass = 0; pass < 30 * n + 10; ++pass) {
+    dispatch(kernel, {op::EIG_SCAN}, p, 1);
+    at::Tensor st = state.cpu();
+    int64_t hi = st[0].item<int>(), l = st[2].item<int>();
+    if (hi < 0) return;
+    int64_t N = hi - l + 1;
+    still = hi == last ? still + 1 : 0;
+    last = hi;
+    if (N < 48) {
+      p.budget = 8;
+      dispatch(kernel, {op::EIG_QR}, p, 1);
+      continue;
+    }
+    int64_t m = eig_shift_count(N);
+    at::Tensor mu;
+    if (still > 0 && still % 6 == 0) {
+      // (ad hoc shifts: a diagonal entry plus 3/4 of its subdiagonal's size)
+      at::Tensor d = h.diagonal().narrow(0, hi - m + 1, m);
+      at::Tensor sub = at::abs(h.diagonal(-1).narrow(0, hi - m, m));
+      mu = (d + sub.to(h.scalar_type()) * 0.75).contiguous();
+    } else {
+      // (the trailing block's eigenvalues: QR on a copy, 4 m sweeps a dispatch)
+      at::Tensor sm = h.narrow(0, hi - m + 1, m).narrow(1, hi - m + 1, m).clone(at::MemoryFormat::Contiguous);
+      at::Tensor sz = at::zeros({m, m}, h.options());
+      at::Tensor ss = at::zeros({4}, state.options());
+      ss.fill_(static_cast<int>(m - 1));
+      ss.narrow(0, 1, 3).zero_();
+      EigParams q{};
+      q.a = gpu_address(sm);
+      q.z = gpu_address(sz);
+      q.state = gpu_address(ss);
+      q.n = static_cast<uint32_t>(m);
+      q.budget = static_cast<uint32_t>(4 * m);
+      for (int r = 0; r < 8; ++r) {
+        dispatch(kernel, {op::EIG_QR}, q, 1);
+        if (ss[0].item<int>() < 0) break;
+      }
+      mu = sm.diagonal().clone();
+      // (largest first, as zlaqr0 sorts them)
+      at::Tensor order = std::get<1>(at::sort(at::abs(mu), 0, true));
+      mu = mu.index_select(0, order).contiguous();
+    }
+    p.shifts = gpu_address(mu);
+    p.l = static_cast<uint32_t>(l);
+    p.nact = static_cast<uint32_t>(N);
+    p.m = static_cast<uint32_t>(m);
+    int64_t W = std::min<int64_t>(4 * m + 4, N), adv = W - 2 * m - 1, tend = N - 2 + 2 * (m - 1);
+    TORCH_CHECK(adv >= 1, "eig: internal error: multishift window");
+    for (int64_t t0 = 0; t0 <= tend; t0 += adv) {
+      int64_t kw = std::max<int64_t>(t0 - 2 * m + 1, 0), wc = std::min<int64_t>(W, N - kw);
+      p.t0 = static_cast<uint32_t>(t0);
+      p.adv = static_cast<uint32_t>(std::min(adv, tend - t0 + 1));
+      p.w0 = static_cast<uint32_t>(kw);
+      p.wc = static_cast<uint32_t>(wc);
+      dispatch(kernel, {op::EIG_CHASE}, p, 1);
+      // (U applied to the rest of H and Z: tiles of columns right of the
+      // window, then rows above it, then Z's rows)
+      int64_t w0 = l + kw, ts = eig_apply_tile(h.scalar_type());
+      int64_t right = (n - w0 - wc + ts - 1) / ts, above = (w0 + ts - 1) / ts, zr = (n + ts - 1) / ts;
+      p.k = static_cast<uint32_t>(right);
+      p.budget = static_cast<uint32_t>(above);
+      dispatch(kernel, {op::EIG_APPLY}, p, static_cast<uint32_t>(right + above + zr));
+    }
+  }
 }
 
 at::ScalarType complex_of(at::ScalarType t) {
@@ -2975,9 +3095,10 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   int64_t B = h.size(0), n = h.size(1);
   at::Tensor z = at::empty({B, n, n}, h.options());
   at::Tensor aux = at::empty({B, std::max<int64_t>(n * n, 1)}, h.options());
-  at::Tensor state = at::zeros({B, 2}, h.options().dtype(at::kInt));
+  at::Tensor state = at::zeros({B, 4}, h.options().dtype(at::kInt));
   state.select(1, 0).fill_(n - 1);
-  std::string kernel = std::string("eig_") + dtype_label(ct);
+  // (APPLY's larger tile where the device has 32 KiB of shared memory)
+  std::string kernel = std::string("eig_") + dtype_label(ct) + (has_feature(kFeatureShared32K) ? "_w" : "_n");
   EigParams p{};
   p.a = gpu_address(h);
   p.z = gpu_address(z);
@@ -3001,7 +3122,12 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   } else if (B > 0 && n > 0) {
     dispatch(kernel, {op::EIG_HESSENBERG}, p, static_cast<uint32_t>(B));
   }
-  if (B > 0 && n > 0) {
+  if (B > 0 && n > 0 && eig_multishift(n)) {
+    // (one matrix at a time: each pass's windows sized by its own blocks)
+    for (int64_t i = 0; i < B; ++i) {
+      eig_multishift_qr(kernel, h.select(0, i), z.select(0, i), state.select(0, i));
+    }
+  } else if (B > 0 && n > 0) {
     // A few sweeps per dispatch keeps each dispatch short; QR needs ~2-3
     // sweeps per eigenvalue, 30 per eigenvalue at most.
     p.budget = 8;

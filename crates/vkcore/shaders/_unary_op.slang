@@ -69,9 +69,9 @@ T unary_op(int op, T x)
     case UNARY_ASIN: return m_asin(x);
     case UNARY_ACOS: return m_acos(x);
     case UNARY_ATAN: return m_atan(x);
-    case UNARY_ASINH: return m_asinh(x);
-    case UNARY_ACOSH: return m_acosh(x);
-    case UNARY_ATANH: return m_atanh(x);
+    case UNARY_ASINH: return m_ahyp_cr(x, 0);  // (float32 correctly rounded, M212)
+    case UNARY_ACOSH: return m_ahyp_cr(x, 1);
+    case UNARY_ATANH: return m_ahyp_cr(x, 2);
     case UNARY_LOG10: return m_log10_cr(x);
     case UNARY_LOG1P: return m_log1p_cr(x);
     case UNARY_EXPM1: return m_expm1_cr(x);

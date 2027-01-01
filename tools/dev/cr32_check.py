@@ -1,6 +1,7 @@
 """Checks torch.exp, log, exp2, log2, log10, expm1, log1p, sinh, cosh, tanh,
-asinh, acosh, atanh, erf and erfc on device "vk" (float32) against the correctly rounded result
-for every float32 input (#54, shaders/_cr32.slang).
+asinh, acosh, atanh, erf, erfc, sin and cos on device "vk" (float32) against
+the correctly rounded result for every float32 input (#54,
+shaders/_cr32.slang).
 
     python tools/dev/cr32_check.py exp [--chunks 0:256]
     python tools/dev/cr32_check.py exp --chunks 0:16 --dump DIR

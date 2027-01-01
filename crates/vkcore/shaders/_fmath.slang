@@ -65,6 +65,9 @@ float m_hyp_cr(float x, int kind)
 // sin (kind 0) and cos (1): correctly rounded for the ops (M213); m_sin and
 // m_cos (about 1 ulp) stay for the backward, complex and special kernels
 [noinline] float m_trig_cr(float x, int kind) { return trig_cr32(x, kind); }
+// asinh (kind 0), acosh (1) and atanh (2): correctly rounded (M212), one
+// call for the three (M175); m_asinh, m_acosh and m_atanh stay
+[noinline] float m_ahyp_cr(float x, int kind) { return ahyp_cr32(x, kind); }
 float m_log2(float x) { return log2(x); }
 float m_log10(float x) { return m_log(x) * M_INV_LN10; }
 float m_log1p(float x) { return log1p32(x); }
@@ -490,6 +493,8 @@ double m_cosh(double x) { return cosh64(x); }
 double m_asinh(double x) { return asinh64(x); }
 double m_acosh(double x) { return acosh64(x); }
 double m_atanh(double x) { return atanh64(x); }
+// (float64's are not correctly rounded yet: unchanged)
+double m_ahyp_cr(double x, int kind) { return kind == 0 ? m_asinh(x) : kind == 1 ? m_acosh(x) : m_atanh(x); }
 double m_erf(double x) { return erf64(x); }
 // (correctly rounded, M210; m_erf stays for the backward kernels)
 [noinline] double m_erf_cr(double x) { return erf_cr64(x); }
