@@ -11,6 +11,8 @@ import torch
 import torch_vulkan  # noqa: F401
 from _util import on_gpu
 
+pytestmark = pytest.mark.float64  # skipped on GPUs without float64 arithmetic
+
 RNG = np.random.default_rng(0)
 SMALL = 10.0 ** RNG.uniform(-8.4, -3, 1000) * RNG.choice([-1.0, 1.0], 1000)
 NEAR_ONE = 1.0 + 10.0 ** RNG.uniform(-15.6, -4, 1000)
