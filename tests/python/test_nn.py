@@ -371,6 +371,18 @@ DW2D_CASES = [
 ]
 
 
+# (N, C, H, W, K, padding, dtype) for the input's gradient at stride 2
+DW2DX_CASES = [
+    (2, 3, 12, 13, 3, (1, 1), "float32"), (1, 2, 11, 10, 3, (0, 0), "float32"),
+    (2, 3, 15, 14, 3, (1, 0), "float32"), (1, 3, 9, 17, 3, (2, 3), "float32"),
+    (2, 3, 16, 16, 5, (2, 2), "float32"), (1, 2, 13, 11, 5, (1, 3), "float32"),
+    (2, 3, 17, 16, 7, (3, 3), "float32"), (1, 2, 12, 15, 7, (0, 2), "float32"),
+    (1, 2, 4, 3, 3, (3, 3), "float32"), (2, 2, 33, 29, 3, (1, 1), "float32"),
+    (2, 3, 14, 11, 3, (1, 1), "float16"), (2, 3, 13, 15, 3, (1, 0), "bfloat16"),
+    (1, 3, 12, 12, 5, (2, 1), "bfloat16"), (1, 3, 11, 10, 7, (3, 3), "float16"),
+]
+
+
 def dw2d_outputs():
     """For each of the DW2D_CASES' outputs on vk, the inputs' gradients of
     stride-1 cases (depthwise convolutions of the output's gradient by the
@@ -396,6 +408,20 @@ def dw2d_outputs():
     w[1, 0, 0, 0] = float("inf")
     w[2, 0, 2, 1] = float("nan")
     outs.append(F.conv2d(x.to("vk"), w.to("vk"), None, 1, 1, 1, 4).cpu())
+    # The input's gradient at stride 2 (dw2dx.slang, M237): odd and even
+    # sizes, padding 0 to 3 (both parities, each axis), the three K, 16-bit,
+    # many blocks a plane, and an infinite and a NaN weight.
+    for n, c, h, w_, k, (ph, pw), dt in DW2DX_CASES:
+        dtype = getattr(torch, dt)
+        x = torch.empty((n, c, h, w_), dtype=dtype, device="vk")
+        w = make((c, 1, k, k), torch.float32, 1)
+        if dt == "float32" and k == 3 and (ph, pw) == (1, 1):
+            w[0, 0, 1, 2] = float("inf")
+            w[1, 0, 2, 0] = float("nan")
+        ho, wo = (h + 2 * ph - k) // 2 + 1, (w_ + 2 * pw - k) // 2 + 1
+        g = make((n, c, ho, wo), torch.float32, 2).to(dtype).to("vk")
+        args = (None, [2, 2], [ph, pw], [1, 1], False, [0, 0], c, [True, False, False])
+        outs.append(torch.ops.aten.convolution_backward(g, x, w.to(dtype).to("vk"), *args)[0].cpu())
     for t in outs:
         data = t.contiguous().view(torch.uint8).numpy().tobytes()
         print(t.dtype, tuple(t.shape), hashlib.sha256(data).hexdigest())
@@ -403,24 +429,30 @@ def dw2d_outputs():
 
 def test_conv_depthwise2d_bit_identical():
     # 2-D depthwise convolutions in strips (shaders/dw2d.slang, M235; on
-    # Intel GPUs by default) give dwconv.slang MODE 0's results bit for bit,
+    # Intel and AMD GPUs by default, M262) give dwconv.slang MODE 0's results bit for bit,
     # forward and the stride-1 input's gradient, whatever the dtype, sizes,
-    # padding (negative included) or bias; and dw2d.slang does run with
+    # padding (negative included) or bias; dw2dx.slang (M237) gives MODE 4's
+    # stride-2 input's gradient bit for bit; and both do run with
     # TORCH_VK_DW2D=1. Each route in a subprocess.
     script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
               "import test_nn as t\n"
               "t.dw2d_outputs()\n"
               "print('ok')\n")
     got = []
+    lines = len(DW2D_CASES) + 6 + len(DW2DX_CASES)
     for on in ("0", "1"):
+        # MODE 4 for the input's gradient at stride 2 (the default on AMD and
+        # Intel), so that dw2dx.slang is checked against it everywhere.
         out = subprocess.run([sys.executable, "-c", script],
-                             env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_TRACE="1"),
+                             env=dict(os.environ, TORCH_VK_DW2D=on, TORCH_VK_TRACE="1",
+                                      TORCH_VK_DW_INPUT_GRAD="block"),
                              capture_output=True, text=True, timeout=600)
         assert out.returncode == 0, out.stderr[-2000:]
         assert last_line(out.stdout) == "ok"
-        launches = out.stderr.count("[torch_vulkan] dw2d_")
-        assert (launches > 0) == (on == "1"), out.stderr[-2000:]
-        got.append(out.stdout.splitlines()[-len(DW2D_CASES) - 6:-1])
+        for kernel in ("dw2d_", "dw2dx_"):
+            launches = out.stderr.count("[torch_vulkan] " + kernel)
+            assert (launches > 0) == (on == "1"), (kernel, out.stderr[-2000:])
+        got.append(out.stdout.splitlines()[-lines - 1:-1])
     for other in got[1:]:
         for i, (a, b) in enumerate(zip(got[0], other, strict=True)):
             assert a == b, (i, a, b)
@@ -450,7 +482,7 @@ def dw2d_weight_grads():
 
 def test_conv_depthwise2d_weight_grad():
     # the weight's gradient of 2-D depthwise convolutions by
-    # shaders/dw2dw.slang (M235; on Intel GPUs by default), every tap summed
+    # shaders/dw2dw.slang (M236; on Intel and AMD GPUs by default), every tap summed
     # in one pass over x and g, in float32, against float64; in a
     # subprocess with TORCH_VK_DW2D=1 (and checked to have run there)
     script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
@@ -462,6 +494,59 @@ def test_conv_depthwise2d_weight_grad():
     assert out.returncode == 0, out.stderr[-3000:]
     assert last_line(out.stdout) == "ok"
     assert "[torch_vulkan] dw2dw_" in out.stderr
+
+
+def dw2d_backward16():
+    """For 16-bit cases of DW2D_CASES and DW2DX_CASES, all three gradients on
+    vk against the float32 route's on the widened tensors, rounded once:
+    equal (for test_conv_depthwise2d_backward_16bit). Each 16-bit backward
+    between "=== backward" and "=== end" lines on stderr, for the trace."""
+    cases = [(n, c, h, w_, k, s, (pad, pad), dt) for n, c, h, w_, k, s, pad, _, dt in DW2D_CASES]
+    cases += [(n, c, h, w_, k, 2, pad, dt) for n, c, h, w_, k, pad, dt in DW2DX_CASES]
+    for n, c, h, w_, k, s, pad, dt in cases:
+        for dtype in (torch.float16, torch.bfloat16):
+            x = make((n, c, h, w_), torch.float32).to(dtype).to("vk")
+            w = make((c, 1, k, k), torch.float32, 1).to(dtype).to("vk")
+            ho, wo = (h + 2 * pad[0] - k) // s + 1, (w_ + 2 * pad[1] - k) // s + 1
+            g = make((n, c, ho, wo), torch.float32, 2).to(dtype).to("vk")
+            args = ([c], [s, s], list(pad), [1, 1], False, [0, 0], c, [True, True, True])
+            want = torch.ops.aten.convolution_backward(g.float(), x.float(), w.float(), *args)
+            tv.synchronize()
+            print("backward", flush=True)
+            sys.stderr.write("=== backward\n")
+            sys.stderr.flush()
+            got = torch.ops.aten.convolution_backward(g, x, w, *args)
+            tv.synchronize()
+            sys.stderr.write("=== end\n")
+            sys.stderr.flush()
+            for a, b in zip(got, want, strict=True):
+                assert a.dtype == dtype
+                same = torch.equal(a.cpu().view(torch.int16), b.to(dtype).cpu().view(torch.int16))
+                assert same, (n, c, h, w_, k, s, pad, dtype)
+
+
+def test_conv_depthwise2d_backward_16bit():
+    # convolution_backward of 2-D depthwise convolutions in float16 and
+    # bfloat16 that the dw2d kernels take runs them in 16-bit storage (M238),
+    # not the float32 kernels on widened tensors: with the same bits as
+    # those and a rounding cast, on the kernels' 16-bit variants; in a
+    # subprocess with TORCH_VK_DW2D=1 and MODE 4 the strided input gradient's
+    # route
+    script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
+              "import test_nn as t\n"
+              "t.dw2d_backward16()\n"
+              "print('ok')\n")
+    out = subprocess.run([sys.executable, "-c", script],
+                         env=dict(os.environ, TORCH_VK_DW2D="1", TORCH_VK_TRACE="1", TORCH_VK_DW_INPUT_GRAD="block"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-3000:]
+    assert last_line(out.stdout) == "ok"
+    runs = [r.split("=== end")[0] for r in out.stderr.split("=== backward")[1:]]
+    assert len(runs) == out.stdout.count("backward") > 0
+    for r in runs:
+        # (the dw2d kernels' 16-bit variants, none of their float32 ones)
+        kernels = [line.split()[1] for line in r.splitlines() if line.startswith("[torch_vulkan] dw2d")]
+        assert len(kernels) >= 2 and not any("_f32_" in k for k in kernels), r
 
 
 def test_subprocesses_reference_on_one_thread():
@@ -724,10 +809,9 @@ def test_conv_pointwise_weight_grad_float64():
 def _conv_coop(dtype):
     # whether 16-bit convolutions of dtype run as convcm.slang and
     # convcmw.slang: the dtype's cooperative matrices (16 float16, 32
-    # bfloat16) and the 38 KiB of shared memory their tiles need (2048; with
-    # less, their columns' products run on gemmcm.slang: M207)
-    caps = tv._native.capabilities()
-    return bool(caps & (16 if dtype == torch.float16 else 32)) and bool(caps & 2048)
+    # bfloat16); with less than 38 KiB of shared memory (no 2048), on the
+    # medium tile instead of the large one (M241)
+    return bool(tv._native.capabilities() & (16 if dtype == torch.float16 else 32))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
@@ -1290,6 +1374,13 @@ _NORMS_16 = {
 }
 
 
+# Whether 16-bit kernels take four values per access (TORCH_VK_VEC16, on by
+# default on Intel; M243, M260, M261).
+def _vec16():
+    env = os.environ.get("TORCH_VK_VEC16", "")
+    return env != "0" if env else tv._native.vendor_id() == 0x8086
+
+
 @pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
 @pytest.mark.parametrize("name", list(_NORMS_16))
 def test_16bit_norms_read_16_bits(dtype, name):
@@ -1318,6 +1409,14 @@ def test_16bit_norms_read_16_bits(dtype, name):
     got, n16 = launches(lambda: f(xv, gyv, p))
     want, nwide = launches(lambda: f(xv.float(), gyv.float(), p).to(dtype))
     assert n16 < nwide, (n16, nwide)
+    if _vec16() and name.startswith(("batch_norm train", "batch_norm backward", "group_norm")):
+        # (four values a step in the 16-bit statistics' sums, M261: another
+        # order than the float32 kernels' before the one rounding, so
+        # within one unit in the last place)
+        g32, w32 = got.cpu().float(), want.cpu().float()
+        ulp = torch.finfo(dtype).eps * torch.maximum(w32.abs(), torch.tensor(torch.finfo(dtype).tiny))
+        assert ((g32 - w32).abs() <= ulp).all(), name
+        return
     assert torch.equal(got.cpu().view(torch.int16), want.cpu().view(torch.int16)), name
 
 
@@ -1626,6 +1725,165 @@ def test_batch_norm_channels_last(shape, dtype, wdtype, training):
         for gt, wt in zip(got, (ref, xc.grad, wc.grad, bc.grad, rm, rv)):
             scale = wt.abs().max().item() + 1
             torch.testing.assert_close(gt / scale, wt.detach() / scale, atol=1e-4, rtol=0)
+
+
+@pytest.mark.parametrize("shape", [(4, 64, 14, 14), (4, 37, 7, 7), (8, 4, 120, 100), (2, 6, 1, 16), (3, 9, 2, 2),
+                                   (8, 20, 7, 8)], ids=str)
+@pytest.mark.parametrize("offset", [5, 1000])
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_norm_16bit_statistics_against_float64(shape, offset, dtype):
+    # float16 and bfloat16 batch norm's training statistics, outputs and
+    # gradients, and group norm's, against float64 on the CPU from the same
+    # 16-bit values: the statistics and float32 parameter gradients within a
+    # few times the CPU's own float32 error (plus a small floor), the 16-bit
+    # outputs within one unit in the last place of their largest value.
+    # Where L is a multiple of 4, the statistics' sums read four values a
+    # step on Intel (M261); test_norm_16bit_statistics_in_fours runs this on
+    # every GPU with them on
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    x = (make(shape, torch.float64, 11) * (2 if offset == 5 else 0.5) + offset).to(dtype).double()
+    gy = make(shape, torch.float64, 12).to(dtype).double()
+    c = shape[1]
+    # (parameters that dtype holds exactly, for group norm's 16-bit ones)
+    w, b = make((c,), torch.float64, 13).to(dtype).double(), make((c,), torch.float64, 14).to(dtype).double()
+    eps16 = torch.finfo(dtype).eps
+
+    def no_worse(got, want, cpu32, floor):
+        err = (got.detach().cpu().double() - want).abs().max().item()
+        ref = (cpu32.detach().double() - want).abs().max().item()
+        assert err <= 4 * ref + floor, (err, ref)
+
+    def close16(got, want, extra=0.0):
+        big = want.abs().max().item()
+        err = (got.detach().cpu().double() - want).abs().max().item()
+        assert err <= eps16 * big + extra + 1e-30, (err, big, extra)
+
+    def run(f, device, xdtype, pdtype, *args):
+        xs = x.to(xdtype).to(device).detach().clone().requires_grad_()
+        ps = [t.to(pdtype).to(device).detach().clone().requires_grad_() for t in args]
+        outs = f(xs, *ps)
+        outs[0].backward(gy.to(xdtype).to(device))
+        return list(outs) + [xs.grad] + [t.grad for t in ps]
+
+    f = lambda xs, ws, bs: torch.ops.aten.native_batch_norm(xs, ws, bs, None, None, True, 0.1, 1e-5)
+    want = run(f, "cpu", torch.float64, torch.float64, w, b)
+    cpu32 = run(f, "cpu", torch.float32, torch.float32, w, b)
+    with on_gpu():
+        got = run(f, "vk", dtype, torch.float32, w, b)
+    n = x.numel() // c
+    # (save_mean, save_invstd; grad_weight, grad_bias in float32)
+    for g, r, q, floor in zip(got[1:3] + got[4:], want[1:3] + want[4:], cpu32[1:3] + cpu32[4:],
+                              [1e-6, 1e-6, 1e-5 * n ** 0.5, 1e-5 * n ** 0.5]):
+        no_worse(g, r, q, floor * max(1.0, r.abs().max().item()))
+    # (the output as x scale + shift, to within the rounding of x scale in
+    # float32, as in test_norm_statistics_against_float64)
+    big = (x.abs().amax((0, 2, 3)) * want[2] * w.abs()).max().item()
+    close16(got[0], want[0], 8 * torch.finfo(torch.float32).eps * big)
+    close16(got[3], want[3])
+    if c % 2 == 0 and c * shape[2] * shape[3] >= 32 and offset == 5:
+        # (group norm with 16-bit parameters normalises with its mean and
+        # 1 / std rounded to the input's dtype, as the CPU does: to within
+        # that rounding)
+        f = lambda xs, ws, bs: (F.group_norm(xs, 2, ws, bs),)
+        want = run(f, "cpu", torch.float64, torch.float64, w, b)
+        with on_gpu():
+            got = run(f, "vk", dtype, dtype, w, b)
+        xg = x.reshape(shape[0], 2, -1)
+        rounding = eps16 * ((xg.mean(-1).abs() + 1) / xg.std(-1, unbiased=False)).max().item() * w.abs().max().item()
+        close16(got[0], want[0], 2 * rounding)
+
+
+@pytest.mark.parametrize("onepass", [0, 1])
+def test_norm_16bit_statistics_in_fours(onepass):
+    # the test above with the 16-bit statistics' sums four values a step
+    # (TORCH_VK_VEC16=1: M261, on every GPU), the moments in one pass and in
+    # two, in a subprocess
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_norm_16bit_statistics_against_float64"],
+                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_NORM_ONEPASS=str(onepass)),
+                         capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+NORM16_VEC_SCRIPT = r"""
+import hashlib, sys, torch, torch.nn.functional as F, torch_vulkan as tv
+A = torch.ops.aten
+g = torch.Generator().manual_seed(260)
+special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 6e-8, 1e-40, 3e4])
+def make(shape, scale=3.0, shift=0.0):
+    n = 1
+    for s in shape:
+        n *= s
+    return (torch.randn(n, generator=g) * scale + shift).view(shape)
+def h(*ts):
+    d = hashlib.sha256()
+    for t in ts:
+        # (every value's bits, but any NaN as one NaN: which NaN operand a
+        # sum or product passes on, and so a float16 NaN's sign, is the
+        # compiler's choice)
+        t = t.detach().cpu().float().contiguous()
+        t[t.isnan()] = float("nan")
+        d.update(t.view(torch.int32).numpy().tobytes())
+    return d.hexdigest()[:16]
+for dtype in (torch.float16, torch.bfloat16):
+    for shape in [(2, 3, 4, 5), (3, 5, 7, 7), (2, 6, 14, 14), (4, 8, 8, 8), (1, 4, 2, 2), (5, 2, 1, 12), (2, 3, 6, 10)]:
+        c = shape[1]
+        for pdtype in (dtype, torch.float32):
+            x = make(shape, 3, 2)
+            x.view(-1)[:4] = special[:4] if shape == (2, 6, 14, 14) else x.view(-1)[:4]
+            gy = make(shape)
+            xv, gv = x.to(dtype).to("vk"), gy.to(dtype).to("vk")
+            w, b = make((c,)).to(pdtype).to("vk"), make((c,)).to(pdtype).to("vk")
+            rm, rv = make((c,)).to(pdtype).to("vk"), (make((c,)).abs() + 0.5).to(pdtype).to("vk")
+            for off in (0, 1):  # (1: x and g 2 bytes past an 8-byte boundary: the one-value kernels)
+                xo = torch.empty(xv.numel() + 1, dtype=dtype, device="vk")[off:off + xv.numel()].view(shape).copy_(xv)
+                go = torch.empty(gv.numel() + 1, dtype=dtype, device="vk")[off:off + gv.numel()].view(shape).copy_(gv)
+                y, sm, si = A.native_batch_norm(xo, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5)
+                bt = A.native_batch_norm_backward(go, xo, w, rm, rv, sm, si, True, 1e-5, [True, True, True])
+                ye = A.native_batch_norm(xo, w, b, rm, rv, False, 0.1, 1e-5)[0]
+                be = A.native_batch_norm_backward(go, xo, w, rm, rv, sm, si, False, 1e-5, [True, True, True])
+                # (the evaluation output and input gradient: element-wise
+                # launches from the same coefficients either way; the
+                # training ones' coefficients come from sums four values a
+                # step with VEC, in another order: M261, checked against
+                # float64 in test_norm_16bit_statistics_against_float64)
+                print(dtype, shape, pdtype, off, "bn", h(ye, be[0]), flush=True)
+        if c % 2 == 0:
+            xg = make(shape, 3, 2).to(dtype).to("vk")
+            wg, bg = make((c,)).to(dtype).to("vk"), make((c,)).to(dtype).to("vk")
+            yg, mg, rg = A.native_group_norm(xg, wg, bg, shape[0], c, shape[2] * shape[3], 2, 1e-5)
+            gg = A.native_group_norm_backward(gv, xg, mg, rg, wg, shape[0], c, shape[2] * shape[3], 2,
+                                              [True, True, True])
+            assert yg.isfinite().all() and gg[0].isfinite().all()
+print("ok")
+"""
+
+
+def test_norm_16bit_vectors_bit_identical():
+    # float16 and bfloat16 batch norm's output and input gradient (train and
+    # eval) and group norm's, where L is a multiple of 4 and the operands are
+    # 8-byte aligned: four values a thread a step (normgrad.slang's VEC,
+    # M260; TORCH_VK_VEC16=1 turns it on on every GPU). Evaluation's output
+    # and input gradient have the bits of the one-value kernels
+    # (TORCH_VK_VEC16=0), infinities included and NaN where they give NaN;
+    # L not a multiple of 4 and unaligned x take the one-value kernels either
+    # way. (Training's take coefficients from the statistics' sums, which
+    # VEC adds in another order, M261.)
+    if not tv._native.capabilities() & 6 == 6:
+        pytest.skip("no 16-bit storage kernels on this device")
+    runs = {}
+    for v in ("1", "0"):
+        out = subprocess.run([sys.executable, "-c", NORM16_VEC_SCRIPT], capture_output=True, text=True,
+                             env=dict(os.environ, TORCH_VK_VEC16=v, TORCH_VK_TRACE="1"), timeout=900)
+        assert out.returncode == 0 and last_line(out.stdout) == "ok", out.stdout[-2000:] + out.stderr[-3000:]
+        lines = out.stdout.splitlines()
+        trace = [s for s in lines + out.stderr.splitlines() if s.startswith("[torch_vulkan] normgrad_")]
+        runs[v] = ([s for s in lines if not s.startswith(("BLAS : ", "[torch_vulkan]"))],
+                   {op: sum(1 for s in trace if f"[{op}, " in s and ", 256, 0, 1]" in s) for op in (1, 2, 4)})
+    assert runs["1"][0] == runs["0"][0]
+    # (four-value launches of NORMGRAD_APPLY_BN 1, _APPLY_GN 2 and _AFFINE 4)
+    assert sum(runs["0"][1].values()) == 0 and min(runs["1"][1].values()) >= 8, runs
 
 
 def test_batch_norm_integer_inputs_raise():
@@ -2220,16 +2478,21 @@ def test_conv16_bits_of_the_float32_route(dtype, case):
             assert a.dtype == dtype and torch.equal(a.cpu(), e.to(dtype).cpu())
 
 
-def test_conv16_gemmsg_switched_on():
-    # TORCH_VK_CONV16=gemmsg: the route above where it is not the default
-    # (off but on AMD, M190), the same bits, in a subprocess
+@pytest.mark.parametrize("route", ["gemmsg", "gemmsg1x1"])
+def test_conv16_gemmsg_switched_on(route):
+    # TORCH_VK_CONV16=gemmsg (every convolution) and gemmsg1x1 (1 x 1 ones
+    # only): the route above where it is not the default (gemmsg on AMD,
+    # M190; gemmsg1x1 on Intel, M239), the same bits, in a subprocess
     if tv._native.capabilities() & (16 | 32) or "Mali" in tv._native.device_name():
         pytest.skip("16-bit products on cooperative matrices or gemm4s")
-    if any(s in tv._native.device_name() for s in ("AMD", "Radeon")):
+    name = tv._native.device_name()
+    if route == "gemmsg" and any(s in name for s in ("AMD", "Radeon")):
         pytest.skip("the default on AMD")
+    if route == "gemmsg1x1" and "Intel" in name:
+        pytest.skip("the default on Intel")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           "test_conv16_bits_of_the_float32_route"],
-                         env=dict(os.environ, TORCH_VK_CONV16="gemmsg"), capture_output=True, text=True, timeout=600)
+                         env=dict(os.environ, TORCH_VK_CONV16=route), capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 

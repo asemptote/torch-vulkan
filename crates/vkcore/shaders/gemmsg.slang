@@ -13,7 +13,10 @@
 // values of B's row kk from shared memory and takes A[row, k0 + kk] from
 // lane kk by a broadcast (WaveReadLaneAt with a constant lane once the loop
 // is unrolled): MR NR multiply-adds per NR shared-memory loads, against
-// gemm.slang's 16 per 8.
+// gemm.slang's 16 per 8. MR is 8, or 4 with 16 lanes: on Intel's HD 530 the
+// 32 x 64 tile ran 4-13 % faster than 64 x 64 on large products and 1.5-2
+// times on short k (1 x 1 convolutions), M245; a lane's 32 accumulators
+// already press its registers there (64 spill).
 //
 // vkcore creates the pipeline with a required subgroup size (kernels.rs
 // SUBGROUP_KERNELS: 16 lanes for float32, 8 for float64, whose lanes then
@@ -106,7 +109,6 @@ T param(slot64 bits)
 [vk::constant_id(3)] const int PREFETCH = 1;  // the next block's loads during this one's multiply-adds (M240)
 
 #define WG 128
-#define MR 8
 // B's S x S NR block, within Vulkan's guaranteed 16 KiB of shared memory
 // (float64 with 32 lanes takes NR = 2; csrc/linalg.cpp mirrors the tile shapes).
 #if defined(T_f64)
@@ -246,7 +248,7 @@ void stage_store<let S : int, let NR : int, let KM : int>(Stage g, uint t, T pre
     }
 }
 
-void run<let S : int, let NR : int, let KM : int>(uint t, uint lane, uint2 grp, uint z)
+void run<let S : int, let NR : int, let MR : int, let KM : int>(uint t, uint lane, uint2 grp, uint z)
 {
     // split k: z = batch * splits + s sums k in [klo, khi)
     uint splits = SPLIT != 0 ? (p.k + p.kc - 1) / p.kc : 1u;
@@ -340,29 +342,29 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     if (p.b_sk == 1 && p.b_sn != 1)
     {
         if (S == 8)
-            run<8, 4, 1>(tid.x, lane, gid.xy, z);
+            run<8, 4, 8, 1>(tid.x, lane, gid.xy, z);
         else if (S == 16)
-            run<16, 4, 1>(tid.x, lane, gid.xy, z);
+            run<16, 4, 4, 1>(tid.x, lane, gid.xy, z);
 #if defined(T_f64)
         else
-            run<32, 2, 1>(tid.x, lane, gid.xy, z);
+            run<32, 2, 8, 1>(tid.x, lane, gid.xy, z);
 #else
         else
-            run<32, 4, 1>(tid.x, lane, gid.xy, z);
+            run<32, 4, 8, 1>(tid.x, lane, gid.xy, z);
 #endif
     }
     else
     {
         if (S == 8)
-            run<8, 4, 0>(tid.x, lane, gid.xy, z);
+            run<8, 4, 8, 0>(tid.x, lane, gid.xy, z);
         else if (S == 16)
-            run<16, 4, 0>(tid.x, lane, gid.xy, z);
+            run<16, 4, 4, 0>(tid.x, lane, gid.xy, z);
 #if defined(T_f64)
         else
-            run<32, 2, 0>(tid.x, lane, gid.xy, z);
+            run<32, 2, 8, 0>(tid.x, lane, gid.xy, z);
 #else
         else
-            run<32, 4, 0>(tid.x, lane, gid.xy, z);
+            run<32, 4, 8, 0>(tid.x, lane, gid.xy, z);
 #endif
     }
 }
