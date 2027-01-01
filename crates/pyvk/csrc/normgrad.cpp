@@ -145,18 +145,21 @@ int64_t elementwise_groups(int64_t total) {
   return std::clamp<int64_t>((total + 256 * per - 1) / (256 * per), 1, kMaxGroups);
 }
 
-// Whether the launches over x [K, O, L] (and g, out) can take four 16-bit
-// values per access (normgrad.slang's VEC: the element-wise launches, M260,
-// and the statistics', M261): x 16-bit with the f16 or bf16 kernel, L a
-// multiple of 4 (each four in one slice), the operands 8-byte aligned, and
-// vector16_enabled (on by default on Intel).
+// Whether the launches over x [K, O, L] (and g, out) can take four values
+// per access (normgrad.slang's VEC: the element-wise launches, M260, and the
+// statistics', M261): L a multiple of 4 (each four in one slice) and the
+// operands aligned to the four; x 16-bit with the f16 or bf16 kernel where
+// vector16_enabled, or float32 where vector32_enabled (M264), both on by
+// default on Intel.
 bool four_values(const at::Tensor& x, std::initializer_list<uint64_t> addresses, int64_t L) {
-  if (!at::isReducedFloatingType(x.scalar_type()) || storage_label(x.scalar_type()) == nullptr || L % 4 != 0 ||
-      !vector16_enabled()) {
+  bool wide = x.scalar_type() == at::kFloat;
+  if (L % 4 != 0 || !(wide ? vector32_enabled()
+                           : at::isReducedFloatingType(x.scalar_type()) &&
+                                 storage_label(x.scalar_type()) != nullptr && vector16_enabled())) {
     return false;
   }
   for (uint64_t a : addresses) {
-    if (a % 8 != 0) return false;
+    if (a % (wide ? 16 : 8) != 0) return false;
   }
   return true;
 }
@@ -173,7 +176,7 @@ std::vector<uint32_t> with_vec(std::vector<uint32_t> spec, bool vec) {
 }
 
 // The element-wise launch's spec and workgroups: VEC (four values a thread
-// a step) where elementwise4 allows it.
+// a step) where four_values allows it.
 std::pair<std::vector<uint32_t>, int64_t> elementwise_launch(uint32_t op, bool center, bool train, bool vec,
                                                              int64_t total) {
   return {with_vec({op, center ? 1u : 0u, train ? 1u : 0u, 0u}, vec), elementwise_groups(vec ? total / 4 : total)};

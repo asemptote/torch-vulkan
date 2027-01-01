@@ -89,13 +89,13 @@ struct Params
 // update per thread, the threads' results combined by Chan et al.'s
 // formula) rather than two (M230)
 [vk::constant_id(5)] const int ONEPASS = 0;
-// NORMGRAD_AFFINE, _APPLY_BN and _APPLY_GN on f16 and bf16: each thread
-// takes four contiguous values a step, as vectors of four (L a multiple of
-// 4, so that the four share a slice; x, g and out 8-byte aligned): the
-// same arithmetic per value, a quarter of the accesses (M260).
-// NORMGRAD_MOMENTS, _STATS and their _PART launches: each thread takes
-// groups of four contiguous values (FOR_X, FOR_XG), so its sums add the
-// values in another order (M261)
+// NORMGRAD_AFFINE, _APPLY_BN and _APPLY_GN on f16, bf16 (M260) and f32
+// (M264): each thread takes four contiguous values a step, as vectors of
+// four (L a multiple of 4, so that the four share a slice; x, g and out
+// aligned to the four): the same arithmetic per value, a quarter of the
+// accesses. NORMGRAD_MOMENTS, _STATS and their _PART launches: each thread
+// takes groups of four contiguous values (FOR_X, FOR_XG), so its sums add
+// the values in another order (M261, M264)
 [vk::constant_id(6)] const int VEC = 0;
 
 T scalar(uint2 w)
@@ -238,8 +238,8 @@ void finish(uint o, T sg, T sgx)
     }
 }
 
-#if defined(T_f16) || defined(T_bf16)
-typedef vector<S16, 4> X4;
+#if defined(T_f16) || defined(T_bf16) || defined(T_f32)
+typedef vector<X, 4> X4;
 
 // The element-wise ops on values 4 i to 4 i + 3, all of slice o (VEC), each
 // value as the one-value loop computes it.
@@ -295,7 +295,7 @@ void elementwise4(uint i, uint o)
 // The statistics loops' walk over slice o: a thread takes value LANE_ and
 // every STEP_-th after it (SliceWalk's order), at BASE_ plus the walk's
 // offset, N_ values in all; BODY_ sees each as xv (FOR_X) or as xv and gv
-// (FOR_XG). With VEC (16-bit, L a multiple of 4), groups of four
+// (FOR_XG). With VEC (16-bit or f32, L a multiple of 4), groups of four
 // contiguous values instead: group LANE_ and every STEP_-th after it, each
 // group's four in order, as one vector access (M261).
 #define FOR_X1(LANE_, O_, BASE_, N_, STEP_, BODY_) \
@@ -317,7 +317,7 @@ void elementwise4(uint i, uint o)
             BODY_ \
         } \
     }
-#if defined(T_f16) || defined(T_bf16)
+#if defined(T_f16) || defined(T_bf16) || defined(T_f32)
 #define FOR_X(LANE_, O_, BASE_, N_, STEP_, BODY_) \
     if (VEC != 0) \
     { \
@@ -658,7 +658,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             o += dout + c;
             o -= select(o >= O, O, 0u);
         }
-#if defined(T_f16) || defined(T_bf16)
+#if defined(T_f16) || defined(T_bf16) || defined(T_f32)
         if (VEC != 0)
         {
             elementwise4(i, o);
