@@ -740,7 +740,7 @@ def test_conv1x1_bmm_same_bits():
     # route. The same sums in the same order: the same bits, in every dtype.
     # (TORCH_VK_BCAST_BMM=0 in both, so that Intel's broadcast product in
     # place does not take them first.) A trace of the forward with 1 must
-    # show no copies.
+    # show no copies of x or y: one move (the weight repeated), no im2col.
     runs = {}
     for mode in ("0", "1"):
         env = dict(os.environ, TORCH_VK_CONV1X1_BMM=mode, TORCH_VK_BCAST_BMM="0")
@@ -759,7 +759,8 @@ def test_conv1x1_bmm_same_bits():
                          capture_output=True, text=True, timeout=600)
     assert out.returncode == 0, out.stderr[-2000:]
     launches = [s for s in out.stderr.split("--\n", 1)[-1].splitlines() if s.startswith("[torch_vulkan] ")]
-    assert launches and not any("im2col" in s or " move_" in s for s in launches), launches
+    moves = [s for s in launches if " move_" in s]
+    assert launches and not any("im2col" in s for s in launches) and len(moves) <= 1, launches
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16,
