@@ -33,6 +33,17 @@ case of M235's and M237's tests, in float16 and bfloat16, against the
 float32 route on the widened tensors and a rounding cast: equal. It also
 checks from the trace that the dw2d kernels' 16-bit variants ran.
 
+(Later, from a run on the 680M: the trace check asked for two dw2d
+kernels in every case, and the case of one channel has only one there. One
+channel in one group is an ungrouped convolution too, and where the GPU
+has cooperative matrices (the 680M, the L40S; not the HD 530, where this
+was measured) the 16-bit backward takes that route's weight gradient:
+`convcmw`, whose pieces' float32 sums are added in float32 (`reduce_f32`)
+and rounded once (`cast_f32_f16`). That is the usual accumulation, not a
+widened route, and the gradients are still equal to the widened ones. The
+test now asks for one dw2d kernel (the input's gradient) in that case, two
+elsewhere, and still for none of their float32 variants.)
+
 ## Measured
 
 HD 530 (Mesa 26.0.8), `TORCH_VK_DW2D=1` both ways: M237's branch built
