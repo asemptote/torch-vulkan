@@ -429,7 +429,7 @@ def dw2d_outputs():
 
 def test_conv_depthwise2d_bit_identical():
     # 2-D depthwise convolutions in strips (shaders/dw2d.slang, M235; on
-    # Intel GPUs by default) give dwconv.slang MODE 0's results bit for bit,
+    # Intel and AMD GPUs by default, M262) give dwconv.slang MODE 0's results bit for bit,
     # forward and the stride-1 input's gradient, whatever the dtype, sizes,
     # padding (negative included) or bias; dw2dx.slang (M237) gives MODE 4's
     # stride-2 input's gradient bit for bit; and both do run with
@@ -482,7 +482,7 @@ def dw2d_weight_grads():
 
 def test_conv_depthwise2d_weight_grad():
     # the weight's gradient of 2-D depthwise convolutions by
-    # shaders/dw2dw.slang (M235; on Intel GPUs by default), every tap summed
+    # shaders/dw2dw.slang (M236; on Intel and AMD GPUs by default), every tap summed
     # in one pass over x and g, in float32, against float64; in a
     # subprocess with TORCH_VK_DW2D=1 (and checked to have run there)
     script = ("import sys; sys.path.insert(0, %r)\n" % os.path.dirname(__file__) +
