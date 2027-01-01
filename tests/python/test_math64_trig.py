@@ -10,6 +10,8 @@ import torch
 import torch_vulkan  # noqa: F401
 from _util import on_gpu
 
+pytestmark = pytest.mark.float64  # skipped on GPUs without float64 arithmetic
+
 # from the survey: up to 1e6 ulps on main
 SURVEY = [732430.9112579244, 871790.3905748408, -368533.95100731147]
 
