@@ -179,31 +179,30 @@ const char* dwconv_label(at::ScalarType t);
 // gemm4s; a device without 16-bit storage) they are widened to float32 as
 // before. TORCH_VK_CONV16=widen: always widened, for comparisons.
 // one_by_one: whether the convolution is 1 x 1 with one group (its
-// kernel's every dim 1), where TORCH_VK_CONV16=gemmsg1x1 keeps it 16-bit and
-// widens the rest (M239).
+// kernel's every dim 1), the only ones it holds for on Intel (M239).
 bool conv16_gemmsg(at::ScalarType t, bool one_by_one) {
   // TORCH_VK_CONV16=widen turns it off, =gemmsg on where it runs, =gemmsg1x1
-  // on for 1 x 1 convolutions only; by default on AMD only, the GPU where it
-  // was measured faster (docs/log/M190: on Intel's HD 530 two backward
-  // shapes were 12-14% slower).
+  // on for 1 x 1 convolutions only. By default on AMD (M190), and on Intel
+  // for 1 x 1 convolutions only: on the HD 530 its 3 x 3 gradients made
+  // ResNet-18's training step slower (M190, M239).
   static const int env = [] {
     const char* e = std::getenv("TORCH_VK_CONV16");
-    return e == nullptr                         ? 0
-           : std::strcmp(e, "widen") == 0       ? 1
-           : std::strcmp(e, "gemmsg") == 0      ? 2
-           : std::strcmp(e, "gemmsg1x1") == 0   ? 3
-                                                : 0;
+    if (e == nullptr) return 0;
+    if (std::strcmp(e, "widen") == 0) return 1;
+    if (std::strcmp(e, "gemmsg") == 0) return 2;
+    return std::strcmp(e, "gemmsg1x1") == 0 ? 3 : 0;
   }();
   auto runs = [](at::ScalarType u) {
     uint32_t lanes = gemmsg_lanes();
     const char* label = storage_label(u);
-    bool on = env == 2 || env == 3 || (env == 0 && vkt_vendor_id() == 0x1002);
+    bool on = env == 2 || env == 3 || (env == 0 && (vkt_vendor_id() == 0x1002 || vkt_vendor_id() == 0x8086));
     return on && lanes != 0 && label != nullptr && !coop_matmul16(u) && dwconv_label(u) != nullptr &&
            vkt_kernel_subgroup_size((std::string("gemmsg_") + label).c_str()) == lanes;
   };
   VK_PER_DEVICE(bool, f16, runs(at::kHalf));
   VK_PER_DEVICE(bool, bf16, runs(at::kBFloat16));
-  if (env == 3 && !one_by_one) return false;
+  VK_PER_DEVICE(bool, all, env == 2 || (env == 0 && vkt_vendor_id() == 0x1002));
+  if (!all && !one_by_one) return false;
   return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
 }
 
@@ -2095,7 +2094,8 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> convolution_backward_compute(
   // 16-bit storage, accumulated in float32 and rounded once, as the
   // forward's; elsewhere half_via_float widens them to float32)
   at::ScalarType t = input.scalar_type();
-  bool t16 = (t == at::kHalf || t == at::kBFloat16) && (coop_matmul16(t) || conv16_gemmsg(t, one_by_one(weight, groups))) &&
+  bool t16 = (t == at::kHalf || t == at::kBFloat16) &&
+             (coop_matmul16(t) || conv16_gemmsg(t, one_by_one(weight, groups))) &&
              grad_output.scalar_type() == t && conv_ok(input, weight, true);
   if (!(conv_ok(input, weight) || t16) || !is_vk(grad_output)) {
     std::vector<int64_t> bias_sizes = {transposed ? weight.size(1) * groups : weight.size(0)};
