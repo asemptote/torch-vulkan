@@ -1253,6 +1253,71 @@ bool conv16_columns(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef st
   return !pointwise_shape(x, w, stride, pad, groups);
 }
 
+// shaders/convsg.slang's Params.
+struct ConvsgParams {
+  uint64_t x, w, y;
+  uint32_t C, H, W, Co, Ho, Wo, L, NL;
+  int32_t ph, pw;
+  uint32_t nr, wp, lw;
+};
+
+// PROTOTYPE (M271): a 3 x 3 stride-1 2-D convolution, ungrouped, without
+// bias, with a multiple of 16 input channels, as shaders/convsg.slang's
+// implicit product (x's patch staged in shared memory instead of im2col
+// columns), only with TORCH_VK_CONV=implicit. Returns an undefined tensor
+// where it does not apply.
+at::Tensor conv_implicit_sg(const at::Tensor& x_in, const at::Tensor& w, const std::optional<at::Tensor>& bias,
+                            at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
+                            at::IntArrayRef dilation, int64_t groups, at::IntArrayRef out) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_CONV");
+    return e != nullptr && std::strcmp(e, "implicit") == 0;
+  }();
+  at::ScalarType t = x_in.scalar_type();
+  const char* label = t == at::kFloat ? "f32" : t == at::kHalf ? "f16" : t == at::kBFloat16 ? "bf16" : nullptr;
+  if (!on || label == nullptr || x_in.dim() != 4 || groups != 1 || w.scalar_type() != t ||
+      (bias.has_value() && bias->defined()) || w.size(2) != 3 || w.size(3) != 3 || stride[0] != 1 ||
+      stride[1] != 1 || dilation[0] != 1 || dilation[1] != 1 || pad[0].first != pad[0].second ||
+      pad[1].first != pad[1].second || pad[0].first < 0 || pad[1].first < 0) {
+    return {};
+  }
+  int64_t N = x_in.size(0), C = x_in.size(1), H = x_in.size(2), W = x_in.size(3), Co = w.size(0);
+  int64_t Ho = out[0], Wo = out[1], L = Ho * Wo, Wp = Wo + 2;
+  int64_t nr = (63 + Wo - 1) / Wo + 1;
+  int64_t lw = 0;
+  while ((int64_t(1) << lw) < Wp) ++lw;
+  if (C % 16 != 0 || nr > 16 || (16 * nr << lw) > 24 * 128 || 16 * nr * Wp > 2816 || N * C * H * W >= (int64_t(1) << 31) ||
+      N * Co * L >= (int64_t(1) << 31) || ceil_div(N * L, 64) > 65535 || ceil_div(Co, 32) > 65535 ||
+      vkt_kernel_subgroup_size((std::string("convsg_") + label).c_str()) != 16) {
+    return {};
+  }
+  at::Tensor x = x_in.contiguous();
+  // w [Co, C, 3, 3] as [Co, C / 16, 3, 3, 16]
+  at::Tensor a = w.reshape({Co, C / 16, 16, 3, 3}).permute({0, 1, 3, 4, 2}).contiguous();
+  at::Tensor y = at::empty({N, Co, Ho, Wo}, x.options());
+  ConvsgParams p{};
+  p.x = gpu_address(x);
+  p.w = gpu_address(a);
+  p.y = gpu_address_out(y);
+  p.C = static_cast<uint32_t>(C);
+  p.H = static_cast<uint32_t>(H);
+  p.W = static_cast<uint32_t>(W);
+  p.Co = static_cast<uint32_t>(Co);
+  p.Ho = static_cast<uint32_t>(Ho);
+  p.Wo = static_cast<uint32_t>(Wo);
+  p.L = static_cast<uint32_t>(L);
+  p.NL = static_cast<uint32_t>(N * L);
+  p.ph = static_cast<int32_t>(pad[0].first);
+  p.pw = static_cast<int32_t>(pad[1].first);
+  p.nr = static_cast<uint32_t>(nr);
+  p.wp = static_cast<uint32_t>(Wp);
+  p.lw = static_cast<uint32_t>(lw);
+  static const uint32_t abl = [] { const char* e = std::getenv("TORCH_VK_CONVSG_ABL"); return e ? uint32_t(std::atoi(e)) : 0u; }();
+  dispatch(std::string("convsg_") + label, {abl}, p, static_cast<uint32_t>(ceil_div(N * L, 64)),
+           static_cast<uint32_t>(ceil_div(Co, 32)), 1);
+  return y;
+}
+
 // Plain convolution: x [N, C, *S], w [Co, C/G, *K], symmetric or asymmetric
 // zero padding pad[d] = (lo, hi).
 at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
@@ -1271,6 +1336,9 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
     return at::zeros(out_shape, x.options());
   }
   if (at::Tensor y = conv_depthwise(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
+    return y;
+  }
+  if (at::Tensor y = conv_implicit_sg(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
     return y;
   }
   if (at::Tensor y = conv_direct(x, w, bias, stride, pad, dilation, groups, out); y.defined()) {
