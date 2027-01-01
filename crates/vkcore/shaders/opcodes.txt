@@ -271,6 +271,7 @@ GEQRF DOT 0
 GEQRF UPD 1
 GEQRF START 2
 GEQRF STEP 3
+GEQRF SMALL 4
 
 # shaders/special.slang (unary first; ZETA and later take a second operand)
 SPECIAL I0 0

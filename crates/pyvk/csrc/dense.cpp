@@ -1081,6 +1081,18 @@ int64_t qr_groups(int64_t batch) {
   return env > 0 ? env : default_panel_groups(batch);
 }
 
+// The whole QR of matrices of at most 64 rows and 64 columns in one dispatch
+// (geqrf.slang's SMALL: unblocked, as geqr2; 64 lanes a matrix, four
+// matrices a workgroup), else panels over many workgroups and products
+// (TORCH_VK_QR_SMALL=0: never; M228).
+bool qr_small(int64_t m, int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_QR_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && m <= 64 && n <= 64;
+}
+
 // In-place geqrf of a3 [B, m, n]; returns tau [B, min(m, n)]. Each panel is
 // factored over many workgroups, two dispatches per column
 // (shaders/geqrf.slang); the rest of the matrix is updated by block
@@ -1090,6 +1102,27 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   int64_t B = a3.size(0), m = a3.size(1), n = a3.size(2), kmax = std::min(m, n);
   at::Tensor tau = at::zeros({B, kmax}, a3.options());
   if (B == 0 || kmax == 0) {
+    return tau;
+  }
+  std::string kernel = std::string("geqrf_") + dtype_label(a3.scalar_type());
+  if (qr_small(m, n)) {
+    // every column in one dispatch, 64 lanes a matrix, 4 matrices a
+    // workgroup, at most about 2^26 / (m n^2) matrices a dispatch (256 of
+    // 64 x 64; M228)
+    GeqrfParams g{};
+    g.rows = static_cast<uint32_t>(m);
+    g.ld = static_cast<uint32_t>(a3.stride(1));
+    g.sa = static_cast<uint32_t>(a3.stride(0));
+    g.b = static_cast<uint32_t>(n);
+    g.ntau = static_cast<uint32_t>(kmax);
+    int64_t per = std::max<int64_t>(4, (int64_t(1) << 26) / (m * n * n)) / 4 * 4;
+    size_t esize = c10::elementSize(a3.scalar_type());
+    for (int64_t z0 = 0; z0 < B; z0 += per) {
+      g.a = gpu_address(a3) + static_cast<uint64_t>(z0 * a3.stride(0) * esize);
+      g.tau = gpu_address(tau) + static_cast<uint64_t>(z0 * kmax * esize);
+      g.groups = static_cast<uint32_t>(std::min(per, B - z0));
+      dispatch(kernel, {op::GEQRF_SMALL}, g, static_cast<uint32_t>((g.groups + 3) / 4));
+    }
     return tau;
   }
   int64_t groups = std::min((m + kGeqrfRows - 1) / kGeqrfRows, qr_groups(B));
@@ -1109,7 +1142,6 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   g.sa = static_cast<uint32_t>(a3.stride(0));
   g.groups = static_cast<uint32_t>(groups);
   g.ntau = static_cast<uint32_t>(kmax);
-  std::string kernel = std::string("geqrf_") + dtype_label(a3.scalar_type());
   uint32_t bz = static_cast<uint32_t>(B);
   for (int64_t k = 0; k < kmax; k += kBlock) {
     int64_t b = std::min(kBlock, kmax - k);

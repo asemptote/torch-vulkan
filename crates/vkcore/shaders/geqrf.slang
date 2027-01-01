@@ -33,6 +33,13 @@
 //        a[i, c] -= v_i conj(tau) (v^H a[:, c]) for its rows i and the
 //        panel's later columns c, then stores v (x scaled; beta at the
 //        diagonal) in column j.
+//   SMALL the whole factorisation of matrices of at most 64 rows and 64
+//        columns in one dispatch, unblocked as LAPACK's geqr2: for each
+//        column j, the reflector (zlarfg, DOT's arithmetic) from a lane a
+//        row, then w_c = conj(tau) v^H a[:, c] and a[:, c] -= v w_c, a lane a
+//        column. SL = 64 lanes a matrix, SM = WG / SL matrices a workgroup;
+//        b = the columns, groups = the matrices of this dispatch. Grid
+//        (groups / SM) (M228)
 
 #include "opcodes.slang"
 
@@ -431,6 +438,97 @@ void fstep(uint t, uint gx, uint z)
         leave_sums(t, gx, z, j + 1, b0, b1, 1 - par);
 }
 
+// ---------------------------------------------------------------- SMALL
+
+#define SL 64          // SMALL: lanes a matrix
+#define SM (WG / SL)   // SMALL: matrices a workgroup
+groupshared T s_v[WG]; // SMALL: each matrix's v
+
+// The sum (max) of the SL lanes' values of each matrix, in a fixed order
+// (rval: SM segments of SL)
+R seg_sum_real(uint t, uint l, R x)
+{
+    rval[t] = x;
+    barrier();
+    for (uint s = SL / 2; s > 0; s >>= 1)
+    {
+        if (l < s)
+            rval[t] += rval[t + s];
+        barrier();
+    }
+    R r = rval[t - l];
+    barrier();
+    return r;
+}
+
+R seg_max_real(uint t, uint l, R x)
+{
+    rval[t] = x;
+    barrier();
+    for (uint s = SL / 2; s > 0; s >>= 1)
+    {
+        if (l < s)
+            rval[t] = max(rval[t], rval[t + s]);
+        barrier();
+    }
+    R r = rval[t - l];
+    barrier();
+    return r;
+}
+
+void small(uint t, uint g)
+{
+    uint l = t % SL, z = g * SM + t / SL, base = t - l;
+    bool live = z < p.groups;
+    uint m = p.rows, n = p.b, ld = p.ld, kmax = min(m, n);
+    T* a = p.a + (live ? z : 0) * p.sa;
+    for (uint j = 0; j < kmax; j++)
+    {
+        // zlarfg on alpha = a[j, j], x = a[j+1:m, j], lane l holding row j + l
+        // (DOT's arithmetic; the same in every lane of a matrix)
+        bool mine = live && j + l < m;
+        T xl = mine ? a[(j + l) * ld + j] : ZERO;
+        T alpha = live ? a[j * ld + j] : ZERO;
+        R amax = max(seg_max_real(t, l, l >= 1 ? mag1(xl) : R(0)), mag1(alpha));
+        R xnorm2 = seg_sum_real(t, l, (l >= 1 && amax >= min_normal()) ? norm2(scale(xl, R(1) / amax)) : R(0));
+        R alphr = re(alpha);
+        T tj = ZERO, sc = ZERO;
+        R beta = alphr;
+        if (amax >= min_normal() && (xnorm2 != R(0) || !is_zero(alpha - fromr(alphr))))
+        {
+            beta = -sign_of(alphr) * amax * sqrt(norm2(scale(alpha, R(1) / amax)) + xnorm2);
+#ifdef IS_COMPLEX
+            tj = T((beta - alphr) / beta, -alpha.y / beta);
+#else
+            tj = (beta - alpha) / beta;
+#endif
+            sc = dv(ONE, alpha - fromr(beta));
+        }
+        bool h = !is_zero(tj);  // (else H = I: the column stays as it is)
+        T vl = mine ? (l == 0 ? ONE : mul(xl, sc)) : ZERO;
+        s_v[t] = vl;
+        if (live && l == 0)
+            p.tau[z * p.ntau + j] = tj;
+        barrier();
+        // a lane a later column c: w_c = conj(tau) v^H a[j:, c], a[j:, c] -= v w_c
+        uint c = j + 1 + l;
+        if (live && h && c < n)
+        {
+            T s = a[j * ld + c];
+            for (uint i = 1; j + i < m; i++)
+                s += mul(cj(s_v[base + i]), a[(j + i) * ld + c]);
+            T w = mul(cj(tj), s);
+            a[j * ld + c] = a[j * ld + c] - w;
+            for (uint i = 1; j + i < m; i++)
+                a[(j + i) * ld + c] = a[(j + i) * ld + c] - mul(s_v[base + i], w);
+        }
+        // column j: beta on the diagonal, v's tail below
+        if (h && mine)
+            a[(j + l) * ld + j] = l == 0 ? fromr(beta) : vl;
+        AllMemoryBarrierWithGroupSync();  // (column j + 1 written before the next step reads it)
+    }
+}
+
 [shader("compute")]
 [numthreads(WG, 1, 1)]
 void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
@@ -441,5 +539,6 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case GEQRF_UPD: upd(lid.x, gid.x, gid.y); break;
     case GEQRF_START: fstart(lid.x, gid.x, gid.y); break;
     case GEQRF_STEP: fstep(lid.x, gid.x, gid.y); break;
+    case GEQRF_SMALL: small(lid.x, gid.x); break;
     }
 }
