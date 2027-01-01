@@ -116,7 +116,12 @@ float reduce_pio2_32(float x, out int n)
         return reduce_pio2_32_large(x, n);
     float k = round(x * 0.636619772367581f);
     n = int(k);
-    return ((x - k * 1.5703125f) - k * 4.837512969970703125e-4f) - k * 7.54978995489188216e-8f;  // (Cephes: k c1, k c2 exact)
+    // pi/2 in four parts, the first three of 8, 11 and 15 bits, so k c1,
+    // k c2 and k c3 are exact for |k| < 2^9 (Cephes' three, with c3 a full
+    // float, left up to about 2^-38 of k pi/2: 478 ulps of sin and cos
+    // within 10^-8 of a multiple of pi, M214); now under 2^-53
+    return (((x - k * 1.5703125f) - k * 4.837512969970703125e-4f) - k * 7.549897418357432e-08f)
+           - k * -1.074634630414406e-12f;
 }
 float m_sin(float x)
 {
@@ -124,7 +129,8 @@ float m_sin(float x)
     int n;
     float r = reduce_pio2_32(x, n);
     float v = (n & 1) == 0 ? sin_poly32(r) : cos_poly32(r);
-    return (n & 2) == 0 ? v : -v;
+    v = (n & 2) == 0 ? v : -v;
+    return x == 0.0f ? x : v;  // (sin -0 = -0: the reduction's x - 0 k loses the sign)
 }
 float m_cos(float x)
 {
@@ -140,7 +146,8 @@ float m_tan(float x)
     int n;
     float r = reduce_pio2_32(x, n);
     float s = sin_poly32(r), c = cos_poly32(r);
-    return (n & 1) == 0 ? m_div32(s, c) : -m_div32(c, s);  // (correctly rounded quotients: #54)
+    float t = (n & 1) == 0 ? m_div32(s, c) : -m_div32(c, s);  // (correctly rounded quotients: #54)
+    return x == 0.0f ? x : t;  // (tan -0 = -0)
 }
 float m_asin(float x) { return abs(x) <= 1.0f ? asin32(x) : m_nan(); }
 // acos via asin, keeping relative accuracy near x = 1 (as Cephes' acosf).

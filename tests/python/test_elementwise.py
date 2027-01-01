@@ -54,6 +54,31 @@ def f32_tolerance(name, dtype):
     return dict(rtol=2e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("name", ["sin", "cos", "tan"])
+def test_trig_signed_zero(name, dtype):
+    """sin(-0) = tan(-0) = -0, as IEEE and the CPU (the reduction's x - 0 pi/2 was +0, M214)."""
+    x = torch.tensor([0.0, -0.0], dtype=dtype)
+    op = getattr(torch, name)
+    with on_gpu():
+        got = op(x.to("vk")).cpu()
+    want = op(x)
+    assert torch.equal(got, want) and torch.equal(got.signbit(), want.signbit()), (got, want)
+
+
+@pytest.mark.parametrize("name", ["sin", "cos", "tan"])
+def test_trig_signed_zero_backward(name):
+    """The gradients at +-0 carry the CPU's signs too (cos' is -sin, M214)."""
+    def grad(device):
+        x = torch.tensor([0.0, -0.0, 0.0, -0.0], device=device, requires_grad=True)
+        getattr(torch, name)(x).backward(torch.tensor([1.0, 1.0, -1.0, -1.0], device=device))
+        return x.grad.cpu()
+    with on_gpu():
+        got = grad("vk")
+    want = grad("cpu")
+    assert torch.equal(got, want) and torch.equal(got.signbit(), want.signbit()), (got, want)
+
+
 @pytest.mark.parametrize("name", ["neg", "abs", "sqrt", "exp"])
 def test_unary_inplace_on_view(name):
     x = make((8, 8), torch.float32, positive=True)

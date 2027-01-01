@@ -31,6 +31,20 @@ def test_complex_unary(dtype, name):
 
 
 @pytest.mark.parametrize("dtype", COMPLEX)
+@pytest.mark.parametrize("name", ["sin", "cos", "tan", "sinh", "cosh", "tanh", "exp", "expm1"])
+def test_complex_signed_zeros(dtype, name):
+    """The four signed zeros (+-0 +-0i) give the CPU's result, the sign of each zero part included (M214)."""
+    re = torch.tensor([0.0, 0.0, -0.0, -0.0], dtype=dtype.to_real())
+    im = torch.tensor([0.0, -0.0, 0.0, -0.0], dtype=dtype.to_real())
+    z = torch.complex(re, im)
+    fn = getattr(torch, name)
+    with on_gpu():
+        got = torch.view_as_real(fn(z.to("vk")).cpu())
+    want = torch.view_as_real(fn(z))
+    assert torch.equal(got, want) and torch.equal(got.signbit(), want.signbit()), (got, want)
+
+
+@pytest.mark.parametrize("dtype", COMPLEX)
 def test_complex_pow(dtype):
     a, b = make_complex((6, 7), dtype, 1), make_complex((7,), dtype, 2)
     with on_gpu():

@@ -178,7 +178,7 @@ def main():
             print(line)
     print(f"{a.fn} chunks {c0}:{c1}: {len(done)} checked, {bad} wrong, {risky} decided by mpmath")
     if a.ulps and bad:
-        u, xi = max(r[1][3] for r in results)
+        u, xi = max((r[1][3] for r in results), key=lambda w: w[0])  # (by ulps: a chunk with none wrong has no x)
         print(f"{a.fn} chunks {c0}:{c1}: worst {u} ulps from the correctly rounded result, at x = {xi!r}")
     sys.exit(1 if bad else 0)
 
