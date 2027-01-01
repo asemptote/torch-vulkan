@@ -95,7 +95,14 @@ run the direct kernel, and the gain is smaller):
 |---|---|---|---|
 | ResNet-18, float32 | 785.6 ms | 739.7 ms | -5.8% |
 | ResNet-18, bfloat16 | 803.8 ms | 755.2 ms | -6.0% |
-| MobileNetV2, float32 | 1821.7 ms | 1758.3 ms | -3.5% |
+| ResNet-50, float32 | 1821.7 ms | 1758.3 ms | -3.5% |
+| MobileNetV2, float32 | 326.9 ms | 326.9 ms | level |
+| MobileNetV2, bfloat16 | 285.3 ms | 285.6 ms | level |
+
+(MobileNetV2: best of two or three rounds each. Its 3 x 3 convolutions
+are depthwise except the stem, whose columns are small. One round in four,
+in either build, ran about 330 ms in bfloat16: something else on the
+machine, not the build.)
 
 M270's rule (C >= 64 for im2col over the direct kernel on Intel) was
 measured with M90's kernel. At 32 channels, 56 x 56 the two were 5.7 and
