@@ -2932,6 +2932,19 @@ bool eig_by_columns(int64_t n) {
   return n >= from;
 }
 
+// The reduction by columns with each column step's sums spread over lanes
+// (EIG_LEFT_SPREAD, RIGHT_SPREAD: many more workgroups a step) from this
+// many rows up, else a thread a column and a row (EIG_LEFT, RIGHT)
+// (TORCH_VK_EIG_SPREAD: 0 never, 1 always; M226).
+bool eig_spread(int64_t n) {
+  static const int64_t from = [] {
+    const char* e = std::getenv("TORCH_VK_EIG_SPREAD");
+    if (e == nullptr || *e == '\0') return int64_t(0);
+    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
+  }();
+  return n >= from;
+}
+
 // The rows a VECTOR_ROWS dispatch takes for n x n matrices: at most about
 // 2^17 steps a thread (M223).
 int64_t eig_vector_rows(int64_t n) {
@@ -3180,11 +3193,18 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
     at::Tensor taus = at::empty({B}, h.options());
     p.aux2 = gpu_address(taus);
     uint32_t b = static_cast<uint32_t>(B), rows = static_cast<uint32_t>((2 * n + 255) / 256);
+    const bool spread = eig_spread(n);
     for (int64_t k = 0; k + 2 < n; ++k) {
       p.k = static_cast<uint32_t>(k);
       dispatch(kernel, {op::EIG_REFLECT}, p, 1, b);
-      dispatch(kernel, {op::EIG_LEFT}, p, static_cast<uint32_t>((n - k - 1 + 255) / 256), b);
-      dispatch(kernel, {op::EIG_RIGHT}, p, rows, b);
+      if (spread) {
+        // (16 columns, 8 rows a workgroup)
+        dispatch(kernel, {op::EIG_LEFT_SPREAD}, p, static_cast<uint32_t>((n - k - 1 + 15) / 16), b);
+        dispatch(kernel, {op::EIG_RIGHT_SPREAD}, p, static_cast<uint32_t>((2 * n + 7) / 8), b);
+      } else {
+        dispatch(kernel, {op::EIG_LEFT}, p, static_cast<uint32_t>((n - k - 1 + 255) / 256), b);
+        dispatch(kernel, {op::EIG_RIGHT}, p, rows, b);
+      }
     }
     p.aux2 = 0;
   } else if (B > 0 && n > 0) {

@@ -915,9 +915,11 @@ torch.save(out, sys.argv[1])
 
 
 def test_eig_by_columns_matches_one_kernel(tmp_path):
-    # The Hessenberg reduction by columns over workgroups (M222) does one
-    # kernel's arithmetic: eig's and eigvals' results the same bits by
-    # either route (each forced; one kernel only up to 130 rows here)
+    # The Hessenberg reduction by columns over workgroups (M222), a thread a
+    # column and a row, does one kernel's arithmetic: eig's and eigvals'
+    # results the same bits by either route (each forced; one kernel only up
+    # to 130 rows here; the sums spread over lanes, M226, add in another
+    # order: the next test)
     import os
     import subprocess
     import sys
@@ -926,7 +928,28 @@ def test_eig_by_columns_matches_one_kernel(tmp_path):
     for route in ("0", "1"):
         path = tmp_path / f"eig{route}.pt"
         r = subprocess.run([sys.executable, "-c", _EIG_ROUTE, str(path)], capture_output=True, text=True,
-                           env=dict(os.environ, TORCH_VK_EIG_COLUMNS=route), timeout=600)
+                           env=dict(os.environ, TORCH_VK_EIG_COLUMNS=route, TORCH_VK_EIG_SPREAD="0"), timeout=600)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        outs.append(torch.load(path))
+    assert outs[0].keys() == outs[1].keys() and outs[0]
+    for k, x in outs[0].items():
+        assert x.numpy().tobytes() == outs[1][k].numpy().tobytes(), k
+
+
+def test_eig_spread_repeatable(tmp_path):
+    # The reduction by columns with its sums spread over lanes (M226) adds
+    # each sum within one workgroup in a fixed order: the same bits from run
+    # to run (two processes); its accuracy is test_eig_by_columns's (260
+    # rows, the route by default)
+    import os
+    import subprocess
+    import sys
+
+    outs = []
+    for i in range(2):
+        path = tmp_path / f"eig{i}.pt"
+        r = subprocess.run([sys.executable, "-c", _EIG_ROUTE, str(path)], capture_output=True, text=True,
+                           env=dict(os.environ, TORCH_VK_EIG_COLUMNS="1", TORCH_VK_EIG_SPREAD="1"), timeout=600)
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         outs.append(torch.load(path))
     assert outs[0].keys() == outs[1].keys() and outs[0]
@@ -1026,8 +1049,9 @@ def test_factorisations_in_pieces_match(tmp_path):
     # (pieces of 7 and 8 matrices; then of 11 and 12 by launch, as many
     # elements as 12 of each case's largest matrices)
     runs = [(cases, {"TORCH_VK_LU_WORK": "1"})]
-    # (eig by columns at 130 rows too: the same bits as one kernel's, M222)
-    runs += [("eig", {"TORCH_VK_LU_WORK": "1", "TORCH_VK_EIG_COLUMNS": "1"})]
+    # (eig by columns at 130 rows too, a thread a column and a row: the same
+    # bits as one kernel's, M222)
+    runs += [("eig", {"TORCH_VK_LU_WORK": "1", "TORCH_VK_EIG_COLUMNS": "1", "TORCH_VK_EIG_SPREAD": "0"})]
     runs += [(c, {"TORCH_VK_DENSE_ELEMENTS": str(12 * e)})
              for c, e in (("eigh", 80 * 80), ("svd", 90 * 70), ("qr", 300 * 40), ("ldl", 24 * 24), ("lstsq", 30 * 20),
                                      ("eig", 130 * 130))]
@@ -1050,3 +1074,11 @@ def test_factorisations_in_pieces_match(tmp_path):
     assert split.keys() == whole.keys() and split
     for k, x in split.items():
         assert x.numpy().tobytes() == whole[k].numpy().tobytes(), ("multishift", k)
+    # (the reduction by columns with its sums spread over lanes, whole and in
+    # pieces: each matrix in its own workgroups, M226)
+    spread = {"TORCH_VK_EIG_COLUMNS": "1", "TORCH_VK_EIG_SPREAD": "1"}
+    whole = run("eig", **spread)
+    split = run("eig", **spread, TORCH_VK_LU_WORK="1")
+    assert split.keys() == whole.keys() and split
+    for k, x in split.items():
+        assert x.numpy().tobytes() == whole[k].numpy().tobytes(), ("spread", k)
