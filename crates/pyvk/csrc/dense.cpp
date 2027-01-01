@@ -2973,6 +2973,13 @@ int64_t eig_shift_count(int64_t N) {
   return std::max<int64_t>(m - m % 2, 2);
 }
 
+// APPLY's tile (columns or rows a workgroup): eig.slang's TS, 16 (8 for
+// complex128) in its V=w kernels, for devices with 32 KiB of shared memory
+// or more, and half that in its V=n kernels.
+int64_t eig_apply_tile(at::ScalarType t) {
+  return (t == at::kComplexFloat ? 16 : 8) / (has_feature(kFeatureShared32K) ? 1 : 2);
+}
+
 // The multishift QR on one matrix (h, z: n x n; state: its 4 ints, hi
 // set): passes until H is triangular, each from SCAN's bottom block
 // [l, hi]. Small blocks (under 48 rows) take QR's single-shift sweeps (8 a
@@ -3115,10 +3122,9 @@ void eig_multishift_qr(const std::string& kernel, const at::Tensor& h, const at:
       p.w0 = static_cast<uint32_t>(kw);
       p.wc = static_cast<uint32_t>(wc);
       dispatch(kernel, {op::EIG_CHASE}, p, 1);
-      // (U applied to the rest of H and Z: tiles of 16 (8 for complex128)
-      // columns right of the window, then rows above it, then Z's rows; half
-      // that in the kernel for devices under 32 KiB of shared memory)
-      int64_t w0 = l + kw, ts = (h.scalar_type() == at::kComplexFloat ? 16 : 8) / (has_feature(kFeatureShared32K) ? 1 : 2);
+      // (U applied to the rest of H and Z: tiles of columns right of the
+      // window, then rows above it, then Z's rows)
+      int64_t w0 = l + kw, ts = eig_apply_tile(h.scalar_type());
       int64_t right = (n - w0 - wc + ts - 1) / ts, above = (w0 + ts - 1) / ts, zr = (n + ts - 1) / ts;
       p.k = static_cast<uint32_t>(right);
       p.budget = static_cast<uint32_t>(above);
