@@ -89,6 +89,14 @@ struct Params
 // update per thread, the threads' results combined by Chan et al.'s
 // formula) rather than two (M230)
 [vk::constant_id(5)] const int ONEPASS = 0;
+// NORMGRAD_AFFINE, _APPLY_BN and _APPLY_GN on f16 and bf16: each thread
+// takes four contiguous values a step, as vectors of four (L a multiple of
+// 4, so that the four share a slice; x, g and out 8-byte aligned): the
+// same arithmetic per value, a quarter of the accesses (M260).
+// NORMGRAD_MOMENTS, _STATS and their _PART launches: each thread takes
+// groups of four contiguous values (FOR_X, FOR_XG), so its sums add the
+// values in another order (M261)
+[vk::constant_id(6)] const int VEC = 0;
 
 T scalar(uint2 w)
 {
@@ -230,6 +238,127 @@ void finish(uint o, T sg, T sgx)
     }
 }
 
+#if defined(T_f16) || defined(T_bf16)
+typedef vector<S16, 4> X4;
+
+// The element-wise ops on values 4 i to 4 i + 3, all of slice o (VEC), each
+// value as the one-value loop computes it.
+void elementwise4(uint i, uint o)
+{
+    float4 xv = float4(0), gv = float4(0);
+    if (OP != NORMGRAD_APPLY_BN || TRAIN != 0)
+    {
+        X4 v = ((X4*)p.x)[i];
+        xv = float4(LOAD(v.x), LOAD(v.y), LOAD(v.z), LOAD(v.w));
+    }
+    if (OP != NORMGRAD_AFFINE)
+    {
+        X4 v = ((X4*)p.g)[i];
+        gv = float4(LOAD(v.x), LOAD(v.y), LOAD(v.z), LOAD(v.w));
+    }
+    float4 r;
+    if (OP == NORMGRAD_AFFINE)
+    {
+        float a = p.a[o], c = p.c[o];
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            r[k] = xv[k] * a + c;
+    }
+    else if (OP == NORMGRAD_APPLY_BN)
+    {
+        float a = p.a[o];
+        if (TRAIN != 0)
+        {
+            float ctr = HAS_CENTER != 0 ? p.center[o] : 0.0f, b = p.b[o], c = p.c[o];
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                r[k] = ((gv[k] - (xv[k] - ctr) * b) - c) * a;
+        }
+        else
+        {
+            [ForceUnroll]
+            for (int k = 0; k < 4; k++)
+                r[k] = gv[k] * a;
+        }
+    }
+    else
+    {
+        float a = p.a[o], b = p.b[o], c = p.c[o];
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            r[k] = a * gv[k] + b * xv[k] + c;
+    }
+    ((X4*)p.out)[i] = X4(STORE(r.x), STORE(r.y), STORE(r.z), STORE(r.w));
+}
+#endif
+
+// The statistics loops' walk over slice o: a thread takes value LANE_ and
+// every STEP_-th after it (SliceWalk's order), at BASE_ plus the walk's
+// offset, N_ values in all; BODY_ sees each as xv (FOR_X) or as xv and gv
+// (FOR_XG). With VEC (16-bit, L a multiple of 4), groups of four
+// contiguous values instead: group LANE_ and every STEP_-th after it, each
+// group's four in order, as one vector access (M261).
+#define FOR_X1(LANE_, O_, BASE_, N_, STEP_, BODY_) \
+    { \
+        SliceWalk w1_ = SliceWalk(LANE_, O_, O, L, STEP_); \
+        for (uint i_ = LANE_; i_ < (N_); i_ += (STEP_), w1_.next()) \
+        { \
+            T xv = LOAD(p.x[(BASE_) + w1_.off]); \
+            BODY_ \
+        } \
+    }
+#define FOR_XG1(LANE_, O_, BASE_, N_, STEP_, BODY_) \
+    { \
+        SliceWalk w1_ = SliceWalk(LANE_, O_, O, L, STEP_); \
+        for (uint i_ = LANE_; i_ < (N_); i_ += (STEP_), w1_.next()) \
+        { \
+            T gv = LOAD(p.g[(BASE_) + w1_.off]); \
+            T xv = LOAD(p.x[(BASE_) + w1_.off]); \
+            BODY_ \
+        } \
+    }
+#if defined(T_f16) || defined(T_bf16)
+#define FOR_X(LANE_, O_, BASE_, N_, STEP_, BODY_) \
+    if (VEC != 0) \
+    { \
+        SliceWalk w4_ = SliceWalk(LANE_, O_, O, L / 4u, STEP_); \
+        for (uint i_ = LANE_; i_ < (N_) / 4u; i_ += (STEP_), w4_.next()) \
+        { \
+            X4 xq_ = ((X4*)p.x)[(BASE_) / 4u + w4_.off]; \
+            [ForceUnroll] \
+            for (int e_ = 0; e_ < 4; e_++) \
+            { \
+                T xv = LOAD(xq_[e_]); \
+                BODY_ \
+            } \
+        } \
+    } \
+    else \
+        FOR_X1(LANE_, O_, BASE_, N_, STEP_, BODY_)
+#define FOR_XG(LANE_, O_, BASE_, N_, STEP_, BODY_) \
+    if (VEC != 0) \
+    { \
+        SliceWalk w4_ = SliceWalk(LANE_, O_, O, L / 4u, STEP_); \
+        for (uint i_ = LANE_; i_ < (N_) / 4u; i_ += (STEP_), w4_.next()) \
+        { \
+            X4 gq_ = ((X4*)p.g)[(BASE_) / 4u + w4_.off]; \
+            X4 xq_ = ((X4*)p.x)[(BASE_) / 4u + w4_.off]; \
+            [ForceUnroll] \
+            for (int e_ = 0; e_ < 4; e_++) \
+            { \
+                T gv = LOAD(gq_[e_]); \
+                T xv = LOAD(xq_[e_]); \
+                BODY_ \
+            } \
+        } \
+    } \
+    else \
+        FOR_XG1(LANE_, O_, BASE_, N_, STEP_, BODY_)
+#else
+#define FOR_X(LANE_, O_, BASE_, N_, STEP_, BODY_) FOR_X1(LANE_, O_, BASE_, N_, STEP_, BODY_)
+#define FOR_XG(LANE_, O_, BASE_, N_, STEP_, BODY_) FOR_XG1(LANE_, O_, BASE_, N_, STEP_, BODY_)
+#endif
+
 [shader("compute")]
 [numthreads(G, 1, 1)]
 void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
@@ -252,15 +381,13 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             {
                 uint k = 0;
                 T m = T(0), q = T(0);
-                SliceWalk w = SliceWalk(lane, o, O, L, uint(LANES));
-                for (uint i = lane; i < n; i += uint(LANES), w.next())
-                {
-                    T v = LOAD(p.x[w.off]) - c;
+                FOR_X(lane, o, 0u, n, uint(LANES), {
+                    T v = xv - c;
                     k++;
                     T d = v - m;
                     m += d / T(k);
                     q += d * (v - m);
-                }
+                })
                 m = reduce_welford(k, m, q, tid);
                 if (lane == 0 && o < O)
                 {
@@ -270,17 +397,13 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 continue;
             }
             T s = T(0);
-            SliceWalk w = SliceWalk(lane, o, O, L, uint(LANES));
-            for (uint i = lane; i < n; i += uint(LANES), w.next())
-                s += LOAD(p.x[w.off]) - c;
+            FOR_X(lane, o, 0u, n, uint(LANES), { s += xv - c; })
             T mean = c + reduce_lanes(s, tid) / T(count);
             T q = T(0);
-            w = SliceWalk(lane, o, O, L, uint(LANES));
-            for (uint i = lane; i < n; i += uint(LANES), w.next())
-            {
-                T d = LOAD(p.x[w.off]) - mean;
+            FOR_X(lane, o, 0u, n, uint(LANES), {
+                T d = xv - mean;
                 q += d * d;
-            }
+            })
             T var = reduce_lanes(q, tid) / T(count);
             if (lane == 0 && o < O)
             {
@@ -309,15 +432,13 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 // (with LANES = G here)
                 uint k = 0;
                 T m = T(0), q = T(0);
-                SliceWalk sw = SliceWalk(tid, o, O, L);
-                for (uint i = tid; i < count; i += G, sw.next())
-                {
-                    T v = LOAD(p.x[base + sw.off]) - c;
+                FOR_X(tid, o, base, count, G, {
+                    T v = xv - c;
                     k++;
                     T d = v - m;
                     m += d / T(k);
                     q += d * (v - m);
-                }
+                })
                 m = reduce_welford(k, m, q, tid);
                 if (tid == 0)
                 {
@@ -327,17 +448,13 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 continue;
             }
             T s = T(0);
-            SliceWalk sw = SliceWalk(tid, o, O, L);
-            for (uint i = tid; i < count; i += G, sw.next())
-                s += LOAD(p.x[base + sw.off]) - c;
+            FOR_X(tid, o, base, count, G, { s += xv - c; })
             T mean = c + reduce_sum(s, tid) / T(max(count, 1u));
             T q = T(0);
-            sw = SliceWalk(tid, o, O, L);
-            for (uint i = tid; i < count; i += G, sw.next())
-            {
-                T d = LOAD(p.x[base + sw.off]) - mean;
+            FOR_X(tid, o, base, count, G, {
+                T d = xv - mean;
                 q += d * d;
-            }
+            })
             q = reduce_sum(q, tid);
             if (tid == 0)
             {
@@ -459,13 +576,10 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             uint count = k1 > k0 ? (k1 - k0) * L : 0u, base = k0 * O * L;
             T ctr = HAS_CENTER != 0 ? p.center[o] : T(0);
             T sg = T(0), sgx = T(0);
-            SliceWalk sw = SliceWalk(tid, o, O, L);
-            for (uint i = tid; i < count; i += G, sw.next())
-            {
-                T gv = LOAD(p.g[base + sw.off]);
+            FOR_XG(tid, o, base, count, G, {
                 sg += gv;
-                sgx += gv * (LOAD(p.x[base + sw.off]) - ctr);
-            }
+                sgx += gv * (xv - ctr);
+            })
             sg = reduce_sum(sg, tid);
             sgx = reduce_sum(sgx, tid);
             if (tid == 0)
@@ -510,13 +624,10 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             uint n = o < O ? count : 0u;
             T ctr = HAS_CENTER != 0 && o < O ? p.center[o] : T(0);
             T sg = T(0), sgx = T(0);
-            SliceWalk w = SliceWalk(lane, o, O, L, uint(LANES));
-            for (uint i = lane; i < n; i += uint(LANES), w.next())
-            {
-                T gv = LOAD(p.g[w.off]);
+            FOR_XG(lane, o, 0u, n, uint(LANES), {
                 sg += gv;
-                sgx += gv * (LOAD(p.x[w.off]) - ctr);
-            }
+                sgx += gv * (xv - ctr);
+            })
             sg = reduce_lanes(sg, tid);
             sgx = reduce_lanes(sgx, tid);
             if (lane == 0 && o < O && FINISH != 0)
@@ -529,6 +640,9 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
         }
         return;
     }
+    // (VEC: i counts groups of four values, and L is in fours)
+    if (VEC != 0)
+        L /= 4u;
     uint total = p.outer * O * L;
     uint i0 = gid.x * G + tid, stride = p.ngroups * G;
     uint q0 = i0 / L, sq = stride / L;
@@ -544,6 +658,13 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
             o += dout + c;
             o -= select(o >= O, O, 0u);
         }
+#if defined(T_f16) || defined(T_bf16)
+        if (VEC != 0)
+        {
+            elementwise4(i, o);
+            continue;
+        }
+#endif
         if (OP == NORMGRAD_AFFINE)
         {
             p.out[i] = STORE(LOAD(p.x[i]) * p.a[o] + p.c[o]);
