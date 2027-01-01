@@ -165,26 +165,47 @@ bool vector32_on() {
   return on;
 }
 
+// 16-bit ones eight values per 16-byte access where their operands allow
+// (f16w, bf16w: a multiple of 8 values, every operand 16-byte aligned; M264).
+// TORCH_VK_VEC16W=1 turns them on where the four-value kernels are on.
+bool vector16w_on() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_VEC16W");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+  }());
+  return on;
+}
+
+// The vector version's suffix ("v": four values per access, "w": eight
+// 16-bit values) where kernel has one that its operands allow, with dims and
+// itemsize rewritten for it; nullptr otherwise.
 template <size_t K>
-bool vector16(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
-              std::array<int64_t, K>& itemsize) {
+const char* vector_suffix(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
+                          std::array<int64_t, K>& itemsize) {
   std::string_view name(kernel);
   bool wide = name == "unary_f32" || name == "binary_f32";
   if (K != 3 ||
       !(wide || name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
       dims.ndim() != 1 || dims.size[0] % 4 != 0 || dims.size[0] / 4 >= (int64_t(1) << 31) ||
       !(wide ? vector32_on() : vector16_on())) {
-    return false;
+    return nullptr;
   }
   int64_t item = wide ? 4 : 2;
-  for (size_t k = 0; k < K; ++k) {
-    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % (4 * item) != 0 || itemsize[k] != item)) {
-      return false;
+  int64_t per = 4;
+  if (!wide && dims.size[0] % 8 == 0 && vector16w_on()) {
+    per = 8;
+    for (size_t k = 0; k < K; ++k) {
+      if (base[k] != 0 && base[k] % 16 != 0) per = 4;
     }
   }
-  dims.size[0] /= 4;
-  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? 4 * item : itemsize[k];
-  return true;
+  for (size_t k = 0; k < K; ++k) {
+    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % (per * item) != 0 || itemsize[k] != item)) {
+      return nullptr;
+    }
+  }
+  dims.size[0] /= per;
+  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? per * item : itemsize[k];
+  return per == 8 ? "w" : "v";
 }
 
 // A contiguous copy (move.slang's MOVE_COPY) of 1-, 2- or 4-byte elements,
@@ -230,8 +251,8 @@ void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::ar
     launch_dims<K>(wide, spec, dims, base, itemsize, bits);
     return;
   }
-  if (vector16<K>(kernel, dims, base, itemsize)) {
-    launch_dims<K>((std::string(kernel) + "v").c_str(), spec, dims, base, itemsize, bits);
+  if (const char* suffix = vector_suffix<K>(kernel, dims, base, itemsize)) {
+    launch_dims<K>((std::string(kernel) + suffix).c_str(), spec, dims, base, itemsize, bits);
     return;
   }
   launch_dims<K>(kernel, spec, dims, base, itemsize, bits);

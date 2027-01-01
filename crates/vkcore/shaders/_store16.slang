@@ -26,3 +26,12 @@ S16 store16(float f)
     return uint16_t(u >> 16);
 }
 #endif
+
+#if defined(T_f16) || defined(T_bf16) || defined(T_f16a) || defined(T_bf16a) || defined(T_f16b) || defined(T_bf16b)
+// The two 16-bit values of a 32-bit word (the lower address's in the low
+// half), and two values into one word: eight values per 16-byte access
+// (unary.slang's and binary.slang's f16w and bf16w, M264)
+S16 lo16(uint w) { return bit_cast<S16>(uint16_t(w & 0xffffu)); }
+S16 hi16(uint w) { return bit_cast<S16>(uint16_t(w >> 16)); }
+uint pack2(S16 lo, S16 hi) { return uint(bit_cast<uint16_t>(lo)) | (uint(bit_cast<uint16_t>(hi)) << 16); }
+#endif

@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16v=float bf16v=float f32v=float
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16v=float bf16v=float f32v=float f16w=float bf16w=float
 //
 // out = op(a), strided. OP (specialization constant 0) is a UNARY_* code
 // from opcodes.txt; parameters alpha, beta, gamma. Float math
@@ -18,11 +18,20 @@
 #define T_f32 1
 #define VEC4 1
 #define F32V 1
+#elif defined(T_f16w)
+#define T_f16 1
+#define VEC8 1
+#elif defined(T_bf16w)
+#define T_bf16 1
+#define VEC8 1
 #endif
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
 #include "_store16.slang"
-#if defined(VEC4)
+#if defined(VEC8)
+#define OUT_T uint4
+#define IN_T uint4
+#elif defined(VEC4)
 #define OUT_T vector<S16, 4>
 #define IN_T vector<S16, 4>
 #else
@@ -60,7 +69,16 @@ T apply(T x) { return unary_op(OP, x); }
 [numthreads(64, 1, 1)]
 void main(uint3 id: SV_DispatchThreadID)
 {
-#if defined(VEC4)
+#if defined(VEC8)
+    for (uint i = id.x; i < p.n; i += p.stride)
+    {
+        uint4 x = p.a[i], r;
+        [ForceUnroll]
+        for (int k = 0; k < 4; k++)
+            r[k] = pack2(STORE(apply(LOAD(lo16(x[k])))), STORE(apply(LOAD(hi16(x[k])))));
+        p.out[i] = r;
+    }
+#elif defined(VEC4)
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         IN_T x = p.a[i];
