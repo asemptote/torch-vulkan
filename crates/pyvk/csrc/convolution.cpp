@@ -416,19 +416,17 @@ static_assert(sizeof(ConvcmParams) == 120, "must match shaders/convcm.slang");
 
 // Whether 2-D convolutions of 16-bit type t run as shaders/convcm.slang:
 // where the device multiplies that type on cooperative matrices (gemmcm.slang)
-// and runs the kernel in subgroups of 32, with the 38 KiB of shared memory
-// its tiles need (with less, 16-bit convolutions keep their columns and
-// multiply them on gemmcm.slang's medium and small tiles: M207).
+// and runs the kernel in subgroups of 32. Its large tile needs 38 KiB of
+// shared memory; with less (AMD's RDNA2 integrated GPUs' 32 KiB), the
+// medium tile stands in for it, as in gemmcm.slang (M207, M241).
 // TORCH_VK_CONV=im2col turns it off.
 bool use_convcm(at::ScalarType t) {
   static const bool off = [] {
     const char* env = std::getenv("TORCH_VK_CONV");
     return env != nullptr && std::string(env) == "im2col";
   }();
-  static const bool shared = has_feature(kFeatureShared38K);
-  static const bool f16 = !off && shared && coop_matmul16(at::kHalf) && vkt_kernel_subgroup_size("convcm_f16_l") == 32;
-  static const bool bf16 =
-      !off && shared && coop_matmul16(at::kBFloat16) && vkt_kernel_subgroup_size("convcm_bf16_l") == 32;
+  static const bool f16 = !off && coop_matmul16(at::kHalf) && vkt_kernel_subgroup_size("convcm_f16_l") == 32;
+  static const bool bf16 = !off && coop_matmul16(at::kBFloat16) && vkt_kernel_subgroup_size("convcm_bf16_l") == 32;
   return t == at::kHalf ? f16 : t == at::kBFloat16 ? bf16 : false;
 }
 
@@ -658,9 +656,13 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   if ((!bf && gpu_address(xc) % 16 != 0) || ((aligned || at_mode) && gpu_address(gc) % 16 != 0)) {
     return {};
   }
-  // (the small tile for 64 channels or fewer: half the large tile's rows would be empty)
+  // (the small tile for 64 channels or fewer: half the large tile's rows
+  // would be empty; the medium tile for the large one where it does not
+  // fit in shared memory, M241)
   bool small = Cm <= 64;
-  int64_t bm = small ? 64 : 128, bn = small ? 128 : 256, bk = 32;
+  static const bool large_fits = has_feature(kFeatureShared38K);
+  const char* tile = small ? "s" : large_fits ? "l" : "m";
+  int64_t bm = small ? 64 : 128, bn = small || !large_fits ? 128 : 256, bk = 32;
   int64_t tiles = ceil_div(Cm, bm) * ceil_div(n, bn) * groups,
           units = std::max<int64_t>(vkt_compute_units(), 32);
   // pieces of at least 16 blocks of k, enough for about 8 subgroups per SM:
@@ -701,7 +703,7 @@ at::Tensor weight_grad_implicit(const at::Tensor& x, const at::Tensor& g, at::In
   p.dw = static_cast<uint32_t>(dilation[1]);
   p.ph = static_cast<int32_t>(pad[0].first);
   p.pw = static_cast<int32_t>(pad[1].first);
-  dispatch(std::string(t == at::kHalf ? "convcmw_f16_" : "convcmw_bf16_") + (small ? "s" : "l"),
+  dispatch(std::string(t == at::kHalf ? "convcmw_f16_" : "convcmw_bf16_") + tile,
            {aligned ? 1u : 0u, bf ? 1u : 0u, at_mode ? 1u : 0u}, p,
            static_cast<uint32_t>(ceil_div(n, bn)), static_cast<uint32_t>(ceil_div(Cm, bm)),
            static_cast<uint32_t>(splits * groups));
