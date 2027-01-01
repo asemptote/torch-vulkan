@@ -594,16 +594,18 @@ def _emit(gm, run, ops, renamed, reduce=None):
 # one program in three phases. Each phase's ops are the separate runs' own,
 # and the values the separate kernels stored are rounded where they stored
 # them, so the row kernel gives their bits. TORCH_VK_FUSED_ROW (read when
-# a graph is fused) turns them on or off; by default on Intel's GPUs.
+# a graph is fused) turns them on or off; by default on Intel's and AMD's GPUs.
 
 def _row_fusion():
-    """TORCH_VK_FUSED_ROW: 1 on, 0 off; by default on Intel's GPUs, where
-    they were timed (the HD 530: no slower for any normalisation measured,
-    forward or backward; docs/log/M251), off elsewhere until timed."""
+    """TORCH_VK_FUSED_ROW: 1 on, 0 off; by default on Intel's and AMD's
+    GPUs, where they were timed (the HD 530 and an AMD iGPU: faster for
+    every normalisation measured, forward, and no slower forward and
+    backward but one case 1% on AMD; docs/log/M251), off elsewhere until
+    timed."""
     env = os.environ.get("TORCH_VK_FUSED_ROW", "")
     if env in ("0", "1"):
         return env == "1"
-    return _native.vendor_id() == 0x8086
+    return _native.vendor_id() in (0x8086, 0x1002)
 
 
 def _row_triples(runs):
