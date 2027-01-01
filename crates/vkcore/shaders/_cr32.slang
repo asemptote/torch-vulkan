@@ -1375,7 +1375,10 @@ float atan2_cr32(float y, float x)
     if (isinf(x) && isinf(y)) return sy * (xneg ? cr32_f(0x4016cbe4u) : 0.5f * pio2.x);  // 3pi/4, pi/4
     if (y == 0.0f) return xneg ? sy * 2.0f * pio2.x : y;
     if (x == 0.0f || isinf(y)) return sy * pio2.x;
-    if (isinf(x)) return xneg ? sy * 2.0f * pio2.x : sy * 0.0f;
+    // a zero with y's sign from its bits: a product with a literal 0 can be
+    // folded to +0 (lavapipe in CI did)
+    float zy = bit_cast<float>(bit_cast<uint>(y) & 0x80000000u);
+    if (isinf(x)) return xneg ? sy * 2.0f * pio2.x : zy;
     int ey, ex;
     float m = cr32_frexp(abs(y), ey), n = cr32_frexp(abs(x), ex);
     int de = ey - ex;
@@ -1383,7 +1386,7 @@ float atan2_cr32(float y, float x)
     if (de <= -31)
     {
         if (xneg) return sy * 2.0f * pio2.x;
-        if (de <= -151) return sy * 0.0f;  // r < 2^-150, half the least subnormal (and cr32_round's range)
+        if (de <= -151) return zy;  // r < 2^-150, half the least subnormal (and cr32_round's range)
         bool ok;
         float2 q = ff_div(float2(m, 0.0f), float2(n, 0.0f));
         float res = cr32_round(float3(q.x, q.y, 0.0f), de, 4.547473509e-13f, ok);  // 2^-41 (atan2, tiny)
