@@ -33,6 +33,13 @@
 //         column, column k + 1 of A (rows k + 1..) is brought up to date,
 //         A -= V W^H + W V^H with W_i, into A and c, for the next SYMV. A
 //         thread per row; grid (m / WG, batch).
+//   SMALL the whole reduction of matrices of at most 64 rows in one
+//         dispatch, unblocked as LAPACK's zhetd2 (lower): for each column
+//         k, the reflector (zlarfg, as SYMV's), x = tau A22 v,
+//         x += -1/2 tau (x^H v) v, A22 -= v x^H + x v^H (both triangles).
+//         SL = 64 lanes a matrix, a lane a row (a column of the update),
+//         SM = WG / SL matrices a workgroup, k = the number of matrices;
+//         the same outputs as the panels'. Grid (batch / SM) (M227).
 
 #include "opcodes.slang"
 
@@ -101,6 +108,10 @@ groupshared T sval[WG];
 groupshared R rval[WG];
 groupshared T srow[2 * NB];  // FIN: row k + 1 of V and W; SYMV: the rows' y
 groupshared T sx[PS];        // FIN: the summed partials
+#define SL 64          // SMALL: lanes a matrix
+#define SM (WG / SL)   // SMALL: matrices a workgroup
+groupshared T s_v[WG];  // SMALL: each matrix's v
+groupshared T s_x[WG];  // SMALL: each matrix's x
 
 void barrier()
 {
@@ -337,6 +348,123 @@ void fin(uint t, uint gx, uint z)
     }
 }
 
+// ---------------------------------------------------------------- SMALL
+
+// The sum (max) of the SL lanes' values of each matrix, in a fixed order
+// (sval, rval: SM segments of SL)
+T seg_sum(uint t, uint l, T x)
+{
+    sval[t] = x;
+    barrier();
+    for (uint s = SL / 2; s > 0; s >>= 1)
+    {
+        if (l < s)
+            sval[t] += sval[t + s];
+        barrier();
+    }
+    T r = sval[t - l];
+    barrier();
+    return r;
+}
+
+R seg_sum_real(uint t, uint l, R x)
+{
+    rval[t] = x;
+    barrier();
+    for (uint s = SL / 2; s > 0; s >>= 1)
+    {
+        if (l < s)
+            rval[t] += rval[t + s];
+        barrier();
+    }
+    R r = rval[t - l];
+    barrier();
+    return r;
+}
+
+R seg_max_real(uint t, uint l, R x)
+{
+    rval[t] = x;
+    barrier();
+    for (uint s = SL / 2; s > 0; s >>= 1)
+    {
+        if (l < s)
+            rval[t] = max(rval[t], rval[t + s]);
+        barrier();
+    }
+    R r = rval[t - l];
+    barrier();
+    return r;
+}
+
+void small(uint t, uint g)
+{
+    uint l = t % SL, z = g * SM + t / SL;
+    bool live = z < p.k;
+    uint n = p.n, ld = p.ld;
+    T* a = p.a + (live ? z : 0) * p.sa;
+    for (uint k = 0; k + 1 < n; k++)
+    {
+        uint top = k + 1, m = n - top;
+        bool mine = live && l < m;
+        // zlarfg on alpha = A[top, k], x = A[top+1:n, k] (SYMV's arithmetic):
+        // norms scaled by the largest |part|; a column whose largest part is
+        // subnormal counts as zero (H = I, x left as it is)
+        T xl = mine ? a[(top + l) * ld + k] : ZERO;
+        T alpha = live ? a[top * ld + k] : ZERO;
+        R amax = max(seg_max_real(t, l, l >= 1 ? mag1(xl) : R(0)), mag1(alpha));
+        R xnorm2 = seg_sum_real(t, l, (l >= 1 && amax >= min_normal()) ? norm2(scale(xl, R(1) / amax)) : R(0));
+        R alphr = re(alpha);
+        T tk = ZERO, sc = ZERO;
+        R beta = alphr;
+        if (amax >= min_normal() && (xnorm2 != R(0) || !is_zero(alpha - fromr(alphr))))
+        {
+            beta = -sign_of(alphr) * amax * sqrt(norm2(scale(alpha, R(1) / amax)) + xnorm2);
+#ifdef IS_COMPLEX
+            tk = T((beta - alphr) / beta, -alpha.y / beta);
+#else
+            tk = (beta - alpha) / beta;
+#endif
+            sc = dv(ONE, alpha - fromr(beta));
+        }
+        bool scaled = !is_zero(sc);
+        T vl = mine ? (l == 0 ? ONE : (scaled ? mul(xl, sc) : xl)) : ZERO;
+        s_v[t] = vl;
+        if (mine)
+            a[(top + l) * ld + k] = vl;
+        if (live && l == 0)
+        {
+            p.tau[z * n + k] = tk;
+            p.e[z * n + k] = beta;
+        }
+        barrier();
+        // x = tau A22 v (a lane a row: A22's row l is conj of its column l,
+        // read along rows of memory), then x += -1/2 tau (x^H v) v
+        uint base = t - l;
+        T y = ZERO;
+        if (mine)
+            for (uint j = 0; j < m; j++)
+                y += mul(cj(a[(top + j) * ld + top + l]), s_v[base + j]);
+        T xv = mul(tk, y);
+        T dot = seg_sum(t, l, mine ? mul(cj(xv), vl) : ZERO);
+        T al = mul(scale(tk, R(-0.5)), dot);
+        xv = xv + mul(al, vl);
+        s_x[t] = mine ? xv : ZERO;
+        barrier();
+        // A22 -= v x^H + x v^H, a lane a column
+        if (mine)
+        {
+            T vc = s_v[t], xc = s_x[t];
+            for (uint r = 0; r < m; r++)
+            {
+                uint at = (top + r) * ld + top + l;
+                a[at] = a[at] - (mul(s_v[base + r], cj(xc)) + mul(s_x[base + r], cj(vc)));
+            }
+        }
+        barrier();
+    }
+}
+
 [shader("compute")]
 [numthreads(WG, 1, 1)]
 void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
@@ -346,5 +474,6 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
     {
     case LATRD_SYMV: symv(t, gid.x, gid.y); break;
     case LATRD_FIN: fin(t, gid.x, gid.y); break;
+    case LATRD_SMALL: small(t, gid.x); break;
     }
 }

@@ -1,0 +1,103 @@
+# M227: eigh of many small matrices, the reduction in one dispatch and QL a lane a matrix
+
+#52 item 3, after M226's profile of batched small matrices: `eigh` of
+1024 matrices of 64 rows took 104 ms on the AMD iGPU and 984 ms on the
+HD 530 (float32). Two parts of it scaled badly with the batch:
+
+- the tridiagonal reduction (`latrd.slang`, zhetrd's panels): two
+  dispatches a column and a product a panel, so about 190 launches for
+  64 rows whatever the batch, each a handful of workgroups a matrix;
+- implicit QL (`tridiag.slang`'s QL, below 64 rows and on divide and
+  conquer's leaves of 32): a workgroup of 256 a matrix with only its
+  thread 0 iterating, so the GPU holds few matrices at a time. On the
+  HD 530 it was 30 to 65% of `eigh` (traced).
+
+## The reduction in one dispatch (SMALL)
+
+`latrd.slang`'s SMALL reduces matrices of at most 64 rows whole in one
+dispatch, unblocked as LAPACK's zhetd2 (lower): for each column k, the
+reflector (zlarfg, the same arithmetic as SYMV's), x = tau A22 v,
+x += -1/2 tau (x^H v) v, then A22 -= v x^H + x v^H over both triangles.
+64 lanes a matrix, a lane a row of A22 for the product and a column for
+the update, four matrices a workgroup; the norms and x^H v are sums over
+the 64 lanes by a fixed tree in shared memory, about 25 barriers a column.
+A dispatch takes at most about 2^26 / n^3 matrices (256 of 64 rows; about
+45 ms on the HD 530), so the batch is split into dispatches that stay
+short.
+
+A first version ran the blocked kernels' steps (SYMV, FIN) one after the
+other inside one workgroup a matrix, giving the same bits as today's
+route up to 32 rows. It was faster on the AMD iGPU but two to three times
+slower on the HD 530 (the reduction of 64 matrices of 64 rows: 100 ms,
+against 11 ms for SMALL), as a workgroup a matrix with a barrier between
+every stage left the HD 530's EUs idle.
+
+SMALL sums in another order than the blocked route, so the two round
+differently: eigenvalues and vectors are not bit for bit the same as
+before. Accuracy is the same: over float32, float64, complex64 and
+complex128, n from 4 to 65, against float64 eigenvalues on the CPU, the
+largest eigenvalue error was 0.17 to 1.5 n eps |A|, the residual
+|A V - V W| 0.2 to 1.06 n eps |A| and the orthogonality |V^H V - I| 0.12 to
+1.8 n eps, by either route (lavapipe, validated). The tests' tolerances
+are unchanged. `TORCH_VK_EIGH_REDUCE_SMALL=0` keeps the blocked
+reduction.
+
+## QL a lane a matrix (PACKED)
+
+`tridiag.slang`'s PACKED runs QL with a lane a matrix: L = min(256,
+QL_SHARED / n) matrices a workgroup (QL_SHARED: 1024 float32 entries, 512
+float64), their d and e interleaved in the same shared memory as QL's
+(entry i of lane j at i L + j, so a warp's reads fall in different banks),
+copied in and out by the whole workgroup. Each lane runs QL's thread 0's
+code (`ql_run`, now shared by both): the same operations in the same
+order, so the same results bit for bit. Checked over the four dtypes,
+n = 4 to 100 (QL and divide and conquer's leaves), batches of 5, 70 and
+300, with and without vectors: 56 of 56 cases identical on the HD 530
+and on lavapipe (validated). Lanes of a warp whose matrices take
+different numbers of iterations wait for each other, but on the HD 530
+that cost far less than the idle threads. A pass's budget (at most cap
+rotations a matrix) is unchanged, so a dispatch is no longer than
+before. `TORCH_VK_EIGH_QL_PACKED=0` keeps a workgroup a matrix; PACKED is
+taken whenever two matrices fit a workgroup's shared memory (n <= 512
+float32, 256 float64), that is always below 64 rows and for the leaves.
+
+## Timings
+
+HD 530, `eigh` with vectors, best of 5 (ms), x mode, 1-minute load under 4;
+before (main) → SMALL → SMALL and PACKED (the default), two rounds each,
+the round ranges given:
+
+| dtype | batch | n | main | SMALL | SMALL + PACKED |
+|---|--:|--:|--:|--:|--:|
+| float32 | 1024 | 64 | 984 to 999 | 602 to 603 | 327 to 341 |
+| float32 | 1024 | 32 | 330 to 337 | 222 to 224 | 81 to 85 |
+| float32 | 1024 | 16 | 96 to 97 | 66 to 68 | 25 to 27 |
+| float32 | 1024 | 8 | 32 to 34 | 23 to 24 | 13 |
+| float32 | 1024 | 4 | 15 to 17 | 10 to 15 | 7 to 13 |
+| float32 | 64 | 64 | 70 | 42 to 45 | 25 to 28 |
+| float32 | 64 | 32 | 27 | 18 to 19 | 11 to 12 |
+| float64 | 1024 | 64 | 2053 to 2138 | 1478 | 824 to 852 |
+| float64 | 1024 | 32 | 698 to 714 | 533 | 194 to 195 |
+| float64 | 1024 | 16 | 206 to 208 | 163 | 63 to 65 |
+| float64 | 64 | 64 | 137 to 138 | 99 to 102 | 58 to 60 |
+| float64 | 64 | 32 | 51 to 53 | 40 to 43 | 19 |
+
+Single matrices (batch 1, n = 8, 32, 64) were 4 to 23 ms by every route,
+the differences within the rounds' noise. Float64 at 64 matrices of 8 rows
+was slower with SMALL (7 to 13 ms → 17) and back to 13 to 14 with PACKED.
+
+Traced on the HD 530 (each launch waited for), 1024 matrices of 64 rows:
+float32 1110 → 689 (SMALL) → 413 ms (PACKED), QL's kernel 297 → 0 ms
+(PACKED: not in the top five); float64 2337 → 1605 → 963 ms, QL 751 →
+93 ms. The largest pieces left are divide and conquer's merge (stedc),
+the rotations' application (ROT) and the products.
+
+AMD iGPU: see below.
+
+## Tests
+
+`test_eigh_reduce_small` (four dtypes, 4 to 64 rows, and 300 matrices of
+64 rows, two dispatches); `test_forced_routes` runs the eigh tests again
+with `TORCH_VK_EIGH_REDUCE_SMALL=0` and with `TORCH_VK_EIGH_QL_PACKED=0`;
+whole against pieces (`test_factorisations_in_pieces_match`) now takes
+SMALL for its 40-row eigh.
