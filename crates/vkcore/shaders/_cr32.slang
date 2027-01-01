@@ -1041,9 +1041,8 @@ float2 ff_add_small(float2 a, float2 b)
 // of 128), as 128 bits with 121 after the point, exact but for the 64/pi bits
 // left out (under 2^-120). j = the nearest integer (mod 128); f in [-1/2,
 // 1/2] as three floats of 24 bits each (not renormalised; their sum is f to
-// 2^-71 relative, whatever f's size: x can come within about 2^-32 of a
-// multiple of pi/64). In 32-bit words: no 64-bit integers, which Mali GPUs
-// lack.
+// 2^-71 relative plus 2^-120, however close x comes to a multiple of
+// pi/64). In 32-bit words: no 64-bit integers, which Mali GPUs lack.
 float3 cr32_trig_reduce(float a, out int j)
 {
     uint b = bit_cast<uint>(a);
@@ -1146,7 +1145,7 @@ float cr32_trig_slow(float x, int kind)
 // The reduction: below 2^14, k = |x| 64/pi rounded (< 2^19) and r = |x| -
 // k pi/64 with pi/64 in four floats (96 bits), each product exact (Dekker)
 // and summed in double-floats (|x| - k P1 exact, by Sterbenz): r to 2^-47
-// relative plus 2^-81 absolute, so r under 2^-32 (never seen) goes to the
+// relative plus 2^-81 absolute, so an r under 2^-32 goes to the
 // slow path; Payne-Hanek (cr32_trig_reduce) above 2^14 and on the slow path.
 // cos r = 1 + v, v = -r^2/2 + r^4/4! - r^6/6!, and sin r = r + r w, w =
 // -r^2/3! + r^4/5! - r^6/7! (to 2^-47; the slow path adds r^8/8! and
