@@ -2644,6 +2644,45 @@ def test_direct_conv_wide():
     assert outs[0] == outs[1]
 
 
+SEG_CONV_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+torch.manual_seed(0)
+h, launched = hashlib.sha1(), 0
+for dtype in (torch.float32, torch.bfloat16):
+    for n, cin, cout, hw, stride, dil, bias in [(3, 24, 40, (13, 11), 1, 1, True), (8, 64, 64, (7, 7), 1, 1, False),
+                                               (5, 32, 48, (9, 17), 2, 2, True), (2, 16, 24, (30, 40), 2, 1, False)]:
+        x = torch.randn((n, cin) + hw).to(dtype).to("vk")
+        w = (torch.randn(cout, cin, 3, 3) / 16).to(dtype).to("vk")
+        b = torch.randn(cout).to(dtype).to("vk") if bias else None
+        before = tv._native.dispatch_count()
+        y = F.conv2d(x, w, b, stride, dil, dil)
+        launched += tv._native.dispatch_count() - before
+        g = torch.randn(y.shape).to(dtype).to("vk")
+        dx = torch.ops.aten.convolution_backward(g, x, w, None, [stride] * 2, [dil] * 2, [dil] * 2, False, [0, 0], 1,
+                                                 [True, False, False])[0]
+        for t in (y, dx):
+            h.update(t.cpu().float().numpy().tobytes())
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(launched, h.hexdigest())
+"""
+
+
+def test_conv_segmented_store():
+    # im2col convolutions' products written as [N, Co, L] in place
+    # (TORCH_VK_CONV_SEG=1, gemmsg.slang's SEG; by default on Intel, M273):
+    # the same bits as the product and its transposing copy (=0), forward
+    # with and without bias and input gradient, odd and 7 x 7 outputs,
+    # stride and dilation; no more launches
+    outs = []
+    for mode in ("0", "1"):
+        out = subprocess.run([sys.executable, "-c", SEG_CONV_SCRIPT], env=dict(os.environ, TORCH_VK_CONV_SEG=mode),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        outs.append(last_line(out.stdout).split())
+    assert outs[0][1] == outs[1][1]
+    assert int(outs[1][0]) <= int(outs[0][0])
+
+
 STRIDE2_SCRIPT = r"""
 import torch, torch.nn.functional as F, torch_vulkan as tv
 if tv._native.kernel_subgroup_size("conv4s_f32_s2_r8n1") != 16 or "Mali" in tv._native.device_name():
