@@ -74,6 +74,13 @@ Before, -0 was the one input wrong there for sin and tan.
   cosh, tanh, exp and expm1 of the four signed complex zeros, each part's
   sign as the CPU's.
 
+On the 680M, `every_kernel_builds` with validation reports only main's six
+known shared-memory errors, the signed-zero tests pass with validation, and
+`test_elementwise.py`, `test_complex_math.py`, `test_math64.py` and
+`test_graphs.py` pass. On the HD 530, PyTorch's `test_unary_ufuncs -k "sin
+or cos or tan"` gives 4,434 passed and 129 skipped, and the first three
+files pass (398 tests).
+
 ## Speed
 
 Element-wise over 2^22 float32 (HD 530, alone, load 1.7) and 2^24 (680M,
