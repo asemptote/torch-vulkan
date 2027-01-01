@@ -2650,7 +2650,8 @@ torch.manual_seed(0)
 h, launched = hashlib.sha1(), 0
 for dtype in (torch.float32, torch.bfloat16):
     for n, cin, cout, hw, stride, dil, bias in [(3, 24, 40, (13, 11), 1, 1, True), (8, 64, 64, (7, 7), 1, 1, False),
-                                               (5, 32, 48, (9, 17), 2, 2, True), (2, 16, 24, (30, 40), 2, 1, False)]:
+                                               (5, 32, 48, (9, 17), 2, 2, True), (2, 16, 24, (30, 40), 2, 1, False),
+                                               (3, 19, 37, (11, 9), 1, 1, True), (2, 21, 33, (5, 3), 1, 1, False)]:
         x = torch.randn((n, cin) + hw).to(dtype).to("vk")
         w = (torch.randn(cout, cin, 3, 3) / 16).to(dtype).to("vk")
         b = torch.randn(cout).to(dtype).to("vk") if bias else None
@@ -2672,7 +2673,8 @@ def test_conv_segmented_store():
     # (TORCH_VK_CONV_SEG=1, gemmsg.slang's SEG; by default on Intel, M273):
     # the same bits as the product and its transposing copy (=0), forward
     # with and without bias and input gradient, odd and 7 x 7 outputs,
-    # stride and dilation; no more launches
+    # stride and dilation, odd channel and position counts (partial tiles:
+    # 37 rows, 297 columns); no more launches
     outs = []
     for mode in ("0", "1"):
         out = subprocess.run([sys.executable, "-c", SEG_CONV_SCRIPT], env=dict(os.environ, TORCH_VK_CONV_SEG=mode),
