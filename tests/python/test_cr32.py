@@ -1,9 +1,9 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh, asinh, acosh, atanh, erf, erfc, sin and cos (shaders/_cr32.slang,
-#54): a sample of inputs, the special values and the edges of the ranges,
-against the correctly rounded result (float64 rounded once, mpmath where
-float64 alone could round the wrong way). tools/dev/cr32_check.py checks
-every float32."""
+cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos and tan
+(shaders/_cr32.slang, #54): a sample of inputs, the special values and the
+edges of the ranges, against the correctly rounded result (float64 rounded
+once, mpmath where float64 alone could round the wrong way).
+tools/dev/cr32_check.py checks every float32."""
 
 import os
 import sys
@@ -36,7 +36,7 @@ def sample(fn, n=1 << 20, seed=0):
         # 17.5, and around 0 (the 2^-12 shortcut, expm1's series below 2^-5)
         x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(-90, 90, n // 4), unif(-20, 20, n // 8),
                             unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.07, 0.07, n // 8)])
-    elif fn in ("sin", "cos"):
+    elif fn in ("sin", "cos", "tan"):
         # every magnitude (the reduction's 64/pi window moves with the
         # exponent), the usual range, around 0 (the 2^-12 shortcut) and
         # near multiples of pi/64 (the table's steps, and the small results)
@@ -127,6 +127,7 @@ EDGES = {
     # (16367173 2^72), the extremes, either sign
     "sin": TRIG_EDGES,
     "cos": TRIG_EDGES,
+    "tan": TRIG_EDGES,  # (pi/2's neighbours the largest results below 2^12; main's worst, 757 ulps, at 252.898)
     # 2^-12 (the shortcut), 2^12 (the switch to ln 2a) and 2^40, around them,
     # 1, 2, the extremes, either sign
     "asinh": [b | sign for b in (0x39800000, 0x397fffff, 0x39800001, 0x45800000, 0x457fffff, 0x45800001, 0x53800000,

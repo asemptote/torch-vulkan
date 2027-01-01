@@ -65,7 +65,7 @@ T unary_op(int op, T x)
     case UNARY_SIGMOID: return m_sigmoid(x);
     case UNARY_EXP2: return m_exp2_cr(x);
     case UNARY_LOG2: return m_log2_cr(x);
-    case UNARY_TAN: return m_tan(x);
+    case UNARY_TAN: return m_tan_cr(x);  // (float32 correctly rounded, M215)
     case UNARY_ASIN: return m_asin(x);
     case UNARY_ACOS: return m_acos(x);
     case UNARY_ATAN: return m_atan(x);
