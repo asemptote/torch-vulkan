@@ -384,3 +384,7 @@ torch._tensor_str.tensor_totype = _vk_tensor_totype
 def _shutdown():
     # Finish queued work and save the pipeline cache before interpreter teardown.
     _native.shutdown()
+
+# torch.distributed's "vk" backend (docs/log/M254).
+if torch.distributed.is_available():
+    from . import distributed  # noqa: E402,F401
