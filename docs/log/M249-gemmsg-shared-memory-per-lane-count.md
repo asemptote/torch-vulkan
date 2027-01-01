@@ -79,7 +79,11 @@ both types), within the same tolerances.
 
 ## Left
 
-Products run at about 42% of the HD 530's peak, still unscheduled. The B
-layout (`b_sk == 1`) is a run-time branch, so every instance carries both
-paths; as a spec constant the shader would be half the size, which may let
-Mesa schedule it.
+Products run at about 42% of the HD 530's peak. Tried and dropped: B's
+layout (`b_sk == 1`, KM) as a spec constant instead of a run-time branch.
+Each pipeline then holds one path: Mesa's float32 shader went from 1907
+instructions "scheduled with mode none" to 877 scheduled "non-lifo" (row
+layout) or 1047, still unscheduled (KM). It was no faster: 2048^2 took
+92.8 ms against 90.6, a 64 x 576 x 25088 product 10.5 against 10.3, and
+KM products the same within 1% (three alternating rounds each, 1-minute
+load 2.4-3.0).
