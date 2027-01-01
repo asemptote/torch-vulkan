@@ -1228,8 +1228,10 @@ float cr32_atan_slow(float a)
 // - x^3/3 + ... rounds to x, keeping the sign of zero); from 2^26, pi/2 as a
 // float (pi/2 - 1/a is then within half an ulp of it); otherwise u = a, or
 // 1/a above 1 (atan a = pi/2 - atan(1/a)), c = k/64 the nearest, and atan u
-// = atan(k/64) + atan t with t = (u - c) / (1 + u c), |t| <= 2^-7 (u - c
-// exact by Sterbenz). In double-floats: 1/a and t by ff_div (about 2^-45),
+// = atan(k/64) + atan t with t = (u - c) / (1 + u c), |t| <= 2^-7 (for u =
+// 1/a, (1 - a c) / (a + c): no 1/a but a float's to choose k). In
+// double-floats: numerator and denominator (exact products and two-sums),
+// t by ff_div (about 2^-45),
 // atan t = t + t w, w = -z/3 + z^2/5 - z^3/7 (z = t^2, the first term in
 // double-floats), the table's atan(k/64) (>= 2 |atan t| for k >= 1, 0 for k =
 // 0), then pi/2 minus that above 1 (>= pi/4): about 2^-44, against a rounding
@@ -1241,13 +1243,18 @@ float atan_cr32(float x)
     if (a < 2.44140625e-4f) return x;
     float sg = x < 0.0f ? -1.0f : 1.0f;
     if (a >= 67108864.0f) return sg * cr32_pio2().x;  // 2^26 (and inf)
+    // t = (u - c) / (1 + u c), as (p - q c) / (q + p c) with (p, q) = (a, 1),
+    // or (1, a) for u = 1/a: one division
     bool inv = a > 1.0f;
-    float2 u = inv ? ff_div(float2(1.0f, 0.0f), float2(a, 0.0f)) : float2(a, 0.0f);
-    int k = int(round(u.x * 64.0f));
+    int k = int(round((inv ? 1.0f / a : a) * 64.0f));
     float c = float(k) * 0.015625f;
-    float2 uc = two_prod32(u.x, c);
-    uc.y += u.y * c;
-    float2 t = ff_div(two_sum32(u.x - c, u.y), cr32_fast_two_sum(1.0f, uc.x) + float2(0.0f, uc.y));
+    float p = inv ? 1.0f : a, q = inv ? a : 1.0f;
+    float2 qc = two_prod32(q, c), pc = two_prod32(p, c);
+    float2 num = two_sum32(p, -qc.x);
+    num = cr32_fast_two_sum(num.x, num.y - qc.y);
+    float2 den = two_sum32(q, pc.x);
+    den = cr32_fast_two_sum(den.x, den.y + pc.y);
+    float2 t = ff_div(num, den);
     float2 z = ff_mul(t, t);
     float2 w = ff_mul(z, cr32_f2(CR32_INV_K[6], CR32_INV_K[7]));  // z/3
     w = cr32_fast_two_sum(-w.x, z.x * z.x * (cr32_f(CR32_INV_K[12]) - z.x * cr32_f(CR32_INV_K[18])) - w.y);
