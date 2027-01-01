@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16v=float bf16v=float
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16v=float bf16v=float f32v=float
 //
 // out = op(a), strided. OP (specialization constant 0) is a UNARY_* code
 // from opcodes.txt; parameters alpha, beta, gamma. Float math
@@ -14,6 +14,10 @@
 #elif defined(T_bf16v)
 #define T_bf16 1
 #define VEC4 1
+#elif defined(T_f32v)
+#define T_f32 1
+#define VEC4 1
+#define F32V 1
 #endif
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
@@ -27,6 +31,11 @@
 #endif
 #define LOAD(x) load16(x)
 #define STORE(x) store16(x)
+#elif defined(F32V)
+#define OUT_T float4
+#define IN_T float4
+#define LOAD(x) (x)
+#define STORE(x) (x)
 #else
 #define OUT_T T
 #define IN_T T

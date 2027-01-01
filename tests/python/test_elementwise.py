@@ -625,11 +625,12 @@ ops = {
     "gelu": lambda a, b: torch.nn.functional.gelu(a),
     "silu": lambda a, b: torch.nn.functional.silu(a),
     "hardtanh": lambda a, b: torch.nn.functional.hardtanh(a, -0.5, 2.0),
+    "hardtanh_backward": lambda a, b: torch.ops.aten.hardtanh_backward(a, b, 0.0, 6.0),
     "clone": lambda a, b: a.clone(),
 }
 g = torch.Generator().manual_seed(243)
 special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
-bits = lambda t: t.cpu().view(torch.int16)
+bits = lambda t: t.cpu().view(torch.int16 if t.element_size() == 2 else torch.int32)
 strided = lambda t: torch.empty(t.numel(), 2, dtype=t.dtype, device=t.device)[:, 0].copy_(t)
 for n in [4, 12, 1001, 4096, 4100]:
     x, y = (torch.cat([special, torch.randn(n + 1, generator=g) * 3])[:n + 1].to(dtype) for _ in range(2))
@@ -659,6 +660,17 @@ def test_16bit_vectors_and_strided_agree(dtype):
     assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
     label = "f16" if dtype == torch.float16 else "bf16"
     assert f"unary_{label}v" in out.stderr and f"binary_{label}v" in out.stderr and "move_b16" in out.stderr
+
+
+def test_float32_vectors_and_strided_agree():
+    # Contiguous float32 unary and binary ops whose length is a multiple of 4
+    # and whose operands are 16-byte aligned run four values per access
+    # (f32v, M264; on by default on Intel, TORCH_VK_VEC32=1 turns them on on
+    # every GPU), with the bits of the one-value kernels, NaN included
+    out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, "float32"], capture_output=True, text=True,
+                         env=dict(os.environ, TORCH_VK_VEC32="1", TORCH_VK_TRACE="1"), timeout=600)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
+    assert "unary_f32v" in out.stderr and "binary_f32v" in out.stderr
 
 
 _MIXED_OPS = {

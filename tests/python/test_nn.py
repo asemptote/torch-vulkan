@@ -1774,17 +1774,17 @@ def h(*ts):
         t[t.isnan()] = float("nan")
         d.update(t.view(torch.int32).numpy().tobytes())
     return d.hexdigest()[:16]
-for dtype in (torch.float16, torch.bfloat16):
+for dtype in [getattr(torch, s) for s in sys.argv[1:]] or [torch.float16, torch.bfloat16]:
     for shape in [(2, 3, 4, 5), (3, 5, 7, 7), (2, 6, 14, 14), (4, 8, 8, 8), (1, 4, 2, 2), (5, 2, 1, 12), (2, 3, 6, 10)]:
         c = shape[1]
-        for pdtype in (dtype, torch.float32):
+        for pdtype in dict.fromkeys((dtype, torch.float32)):
             x = make(shape, 3, 2)
             x.view(-1)[:4] = special[:4] if shape == (2, 6, 14, 14) else x.view(-1)[:4]
             gy = make(shape)
             xv, gv = x.to(dtype).to("vk"), gy.to(dtype).to("vk")
             w, b = make((c,)).to(pdtype).to("vk"), make((c,)).to(pdtype).to("vk")
             rm, rv = make((c,)).to(pdtype).to("vk"), (make((c,)).abs() + 0.5).to(pdtype).to("vk")
-            for off in (0, 1):  # (1: x and g 2 bytes past an 8-byte boundary: the one-value kernels)
+            for off in (0, 1):  # (1: x and g one value past an aligned start: the one-value kernels)
                 xo = torch.empty(xv.numel() + 1, dtype=dtype, device="vk")[off:off + xv.numel()].view(shape).copy_(xv)
                 go = torch.empty(gv.numel() + 1, dtype=dtype, device="vk")[off:off + gv.numel()].view(shape).copy_(gv)
                 y, sm, si = A.native_batch_norm(xo, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5)
@@ -1827,6 +1827,26 @@ def test_norm_16bit_vectors_bit_identical():
         assert out.returncode == 0 and last_line(out.stdout) == "ok", out.stdout[-2000:] + out.stderr[-3000:]
         lines = out.stdout.splitlines()
         trace = [s for s in lines + out.stderr.splitlines() if s.startswith("[torch_vulkan] normgrad_")]
+        runs[v] = ([s for s in lines if not s.startswith(("BLAS : ", "[torch_vulkan]"))],
+                   {op: sum(1 for s in trace if f"[{op}, " in s and ", 256, 0, 1]" in s) for op in (1, 2, 4)})
+    assert runs["1"][0] == runs["0"][0]
+    # (four-value launches of NORMGRAD_APPLY_BN 1, _APPLY_GN 2 and _AFFINE 4)
+    assert sum(runs["0"][1].values()) == 0 and min(runs["1"][1].values()) >= 8, runs
+
+
+def test_norm_float32_vectors_bit_identical():
+    # float32 batch norm's and group norm's output and input gradient, as
+    # test_norm_16bit_vectors_bit_identical: four values a thread a step where
+    # L is a multiple of 4 and the operands 16-byte aligned (M264; on by
+    # default on Intel, TORCH_VK_VEC32=1 turns it on on every GPU), with the
+    # bits of the one-value kernels (TORCH_VK_VEC32=0)
+    runs = {}
+    for v in ("1", "0"):
+        out = subprocess.run([sys.executable, "-c", NORM16_VEC_SCRIPT, "float32"], capture_output=True, text=True,
+                             env=dict(os.environ, TORCH_VK_VEC32=v, TORCH_VK_TRACE="1"), timeout=900)
+        assert out.returncode == 0 and last_line(out.stdout) == "ok", out.stdout[-2000:] + out.stderr[-3000:]
+        lines = out.stdout.splitlines()
+        trace = [s for s in lines + out.stderr.splitlines() if s.startswith("[torch_vulkan] normgrad_f32")]
         runs[v] = ([s for s in lines if not s.startswith(("BLAS : ", "[torch_vulkan]"))],
                    {op: sum(1 for s in trace if f"[{op}, " in s and ", 256, 0, 1]" in s) for op in (1, 2, 4)})
     assert runs["1"][0] == runs["0"][0]

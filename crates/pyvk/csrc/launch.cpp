@@ -152,21 +152,38 @@ bool vector16_on() {
   return on;
 }
 
+// float32 unary and binary kernels likewise (unary_f32v, binary_f32v, M264):
+// four values per 16-byte access, every operand present 16-byte aligned. On
+// by default on Intel, where measured faster (the HD 530); TORCH_VK_VEC32=1
+// (0) turns them on (off) everywhere.
+bool vector32_on() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_VEC32");
+    if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
+    return vkt_vendor_id() == 0x8086;
+  }());
+  return on;
+}
+
 template <size_t K>
 bool vector16(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
               std::array<int64_t, K>& itemsize) {
   std::string_view name(kernel);
-  if (K != 3 || !(name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
-      dims.ndim() != 1 || dims.size[0] % 4 != 0 || dims.size[0] / 4 >= (int64_t(1) << 31) || !vector16_on()) {
+  bool wide = name == "unary_f32" || name == "binary_f32";
+  if (K != 3 ||
+      !(wide || name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
+      dims.ndim() != 1 || dims.size[0] % 4 != 0 || dims.size[0] / 4 >= (int64_t(1) << 31) ||
+      !(wide ? vector32_on() : vector16_on())) {
     return false;
   }
+  int64_t item = wide ? 4 : 2;
   for (size_t k = 0; k < K; ++k) {
-    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % 8 != 0 || itemsize[k] != 2)) {
+    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % (4 * item) != 0 || itemsize[k] != item)) {
       return false;
     }
   }
   dims.size[0] /= 4;
-  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? 8 : itemsize[k];
+  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? 4 * item : itemsize[k];
   return true;
 }
 
@@ -242,6 +259,7 @@ std::vector<uint64_t> pack_params(c10::ArrayRef<c10::Scalar> params, at::ScalarT
 // (vector16_on, for the other files' four-value kernels: normgrad.cpp's,
 // M260)
 bool vector16_enabled() { return vector16_on(); }
+bool vector32_enabled() { return vector32_on(); }
 
 void launch_strided(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
                     const at::Tensor* b, c10::ArrayRef<c10::Scalar> params) {

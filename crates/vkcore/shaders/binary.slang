@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16a=float bf16a=float f16b=float bf16b=float f16v=float bf16v=float
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16a=float bf16a=float f16b=float bf16b=float f16v=float bf16v=float f32v=float
 //
 // out = op(a, b), strided with broadcasting. OP is a BINARY_* code; float
 // math comes from _fmath.slang (GPU built-ins for float32, software for
@@ -19,6 +19,10 @@
 #elif defined(T_bf16v)
 #define T_bf16 1
 #define VEC4 1
+#elif defined(T_f32v)
+#define T_f32 1
+#define VEC4 1
+#define F32V 1
 #endif
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
@@ -48,6 +52,12 @@
 #define LOAD_A(x) (x)
 #define LOAD_B(x) load16(x)
 #endif
+#define STORE(x) (x)
+#elif defined(F32V)
+#define OUT_T float4
+#define IN_T float4
+#define LOAD_A(x) (x)
+#define LOAD_B(x) (x)
 #define STORE(x) (x)
 #else
 #define OUT_T T
