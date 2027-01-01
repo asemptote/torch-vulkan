@@ -11,6 +11,8 @@ import torch
 import torch_vulkan  # noqa: F401
 from _util import on_gpu
 
+pytestmark = pytest.mark.float64  # skipped on GPUs without float64 arithmetic
+
 TINY = [5e-324, -5e-324, 1e-310, 2.2250738585072014e-308, -2.2250738585072014e-308, 1e-300, -1e-300, 1e-200, 1e-20,
         -1e-20, 3e-9, -3e-9]
 MAX = 1.7976931348623157e308
