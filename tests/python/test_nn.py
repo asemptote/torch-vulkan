@@ -809,10 +809,9 @@ def test_conv_pointwise_weight_grad_float64():
 def _conv_coop(dtype):
     # whether 16-bit convolutions of dtype run as convcm.slang and
     # convcmw.slang: the dtype's cooperative matrices (16 float16, 32
-    # bfloat16) and the 38 KiB of shared memory their tiles need (2048; with
-    # less, their columns' products run on gemmcm.slang: M207)
-    caps = tv._native.capabilities()
-    return bool(caps & (16 if dtype == torch.float16 else 32)) and bool(caps & 2048)
+    # bfloat16); with less than 38 KiB of shared memory (no 2048), on the
+    # medium tile instead of the large one (M241)
+    return bool(tv._native.capabilities() & (16 if dtype == torch.float16 else 32))
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16], ids=str)
