@@ -132,7 +132,7 @@ double sinh64(double x)
         double w = exp64(0.5l * a);  // avoid overflowing before the halving
         r = (0.5l * w) * w;
     }
-    return x < 0.0l ? -r : r;
+    return sign_bit(x) ? -r : r;  // (sinh -0 = -0)
 }
 
 double cosh64(double x)

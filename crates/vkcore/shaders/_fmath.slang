@@ -126,7 +126,8 @@ float m_sin(float x)
     int n;
     float r = reduce_pio2_32(x, n);
     float v = (n & 1) == 0 ? sin_poly32(r) : cos_poly32(r);
-    return (n & 2) == 0 ? v : -v;
+    v = (n & 2) == 0 ? v : -v;
+    return x == 0.0f ? x : v;  // (sin -0 = -0: the reduction's x - 0 k loses the sign)
 }
 float m_cos(float x)
 {
@@ -142,7 +143,8 @@ float m_tan(float x)
     int n;
     float r = reduce_pio2_32(x, n);
     float s = sin_poly32(r), c = cos_poly32(r);
-    return (n & 1) == 0 ? m_div32(s, c) : -m_div32(c, s);  // (correctly rounded quotients: #54)
+    float t = (n & 1) == 0 ? m_div32(s, c) : -m_div32(c, s);  // (correctly rounded quotients: #54)
+    return x == 0.0f ? x : t;  // (tan -0 = -0)
 }
 float m_asin(float x) { return abs(x) <= 1.0f ? asin32(x) : m_nan(); }
 // acos via asin, keeping relative accuracy near x = 1 (as Cephes' acosf).
