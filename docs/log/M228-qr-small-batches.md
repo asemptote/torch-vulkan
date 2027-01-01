@@ -66,6 +66,12 @@ at 1024 x 64 float32: SVD_SMALL 970 ms of 1356, QR 157 → 60). The gain
 is where QR is the whole algorithm or most of it: `qr`, `geqrf`, and
 `householder_product` and `ormqr` on its output.
 
+A lane past a matrix's rows keeps the row of its load in range (the
+column's entry read under `mine`), as a precaution after M227's device loss
+on the AMD iGPU (Slang emits the load under a branch, so it did not run);
+`test_qr_small` adds batches of 13, 257 and 301 matrices, which leave the
+last workgroup partly filled.
+
 AMD iGPU (680M): validation, tests and timings still to come.
 
 ## Tests

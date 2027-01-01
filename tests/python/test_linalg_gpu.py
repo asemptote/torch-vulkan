@@ -224,12 +224,15 @@ def test_qr_family(dtype, shape):
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
 @pytest.mark.parametrize("shape", [(6, 4, 4), (5, 17, 9), (5, 9, 17), (4, 1, 5), (4, 5, 1), (3, 64, 64), (2, 64, 33),
-                                   (2, 33, 64), (300, 64, 64)])
+                                   (2, 33, 64), (13, 64, 64), (257, 64, 64), (300, 64, 64), (301, 64, 33)])
 def test_qr_small(dtype, shape):
     # the whole QR of up to 64 rows and 64 columns in one dispatch, four
     # matrices a workgroup (geqrf.slang's SMALL, M228); 300 of 64 x 64: two
-    # dispatches of at most 256 matrices
-    if shape[0] == 300 and dtype != torch.float32:
+    # dispatches of at most 256 matrices. Batches that leave the last
+    # workgroup partly filled, the last matrix at the end of its own
+    # allocation: a lane past a matrix's rows must not read beyond it (a
+    # select's load; latrd's SMALL lost the AMD iGPU's device so, M227)
+    if shape[0] > 256 and dtype != torch.float32:
         pytest.skip("one dtype is enough for the largest batch")
     a = (make_complex if dtype.is_complex else make)(shape, dtype)
     va = a.to("vk")

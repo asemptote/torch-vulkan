@@ -487,7 +487,10 @@ void small(uint t, uint g)
         // zlarfg on alpha = a[j, j], x = a[j+1:m, j], lane l holding row j + l
         // (DOT's arithmetic; the same in every lane of a matrix)
         bool mine = live && j + l < m;
-        T xl = mine ? a[(j + l) * ld + j] : ZERO;
+        // (the row kept in range: a load under a select may run in every lane,
+        // and past the last matrix of a batch it can fault, as latrd's SMALL did
+        // on the AMD iGPU)
+        T xl = mine ? a[min(j + l, m - 1) * ld + j] : ZERO;
         T alpha = live ? a[j * ld + j] : ZERO;
         R amax = max(seg_max_real(t, l, l >= 1 ? mag1(xl) : R(0)), mag1(alpha));
         R xnorm2 = seg_sum_real(t, l, (l >= 1 && amax >= min_normal()) ? norm2(scale(xl, R(1) / amax)) : R(0));
