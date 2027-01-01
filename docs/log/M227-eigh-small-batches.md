@@ -92,7 +92,7 @@ float32 1110 → 689 (SMALL) → 413 ms (PACKED), QL's kernel 297 → 0 ms
 93 ms. The largest pieces left are divide and conquer's merge (stedc),
 the rotations' application (ROT) and the products.
 
-AMD iGPU: see below.
+AMD iGPU (680M): validation, tests and timings still to come.
 
 ## Tests
 
