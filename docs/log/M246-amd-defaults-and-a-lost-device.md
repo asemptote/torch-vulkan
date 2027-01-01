@@ -1,7 +1,8 @@
 # M246: in-place broadcast products and 16-bit fours on AMD (not shipped)
 
-DRAFT, not merged: the defaults below lost the Radeon 680M's device twice,
-and nothing changes for AMD until that is understood.
+Not shipped: the defaults below lost the Radeon 680M's device twice, and
+nothing changes for AMD until that is understood. The change is kept on
+the branch `amd-defaults` (not merged).
 
 ## What was tried
 
@@ -58,7 +59,15 @@ with validation on the 680M reported only the large tiles' shared memory
 
 Nothing ships for AMD: both switches keep main's Intel-only defaults.
 Isolating it would take back-to-back pairs (the condition both losses
-shared) of each switch alone and of both off, stopping at the first loss,
-with `TORCH_VK_TRACE=1` (every launch printed and waited for) to name the
-kernel, though waiting after every launch may also hide a timing fault.
+shared) of each switch alone and of both off, stopping at the first loss.
 Each risks another lost device, so that is the user's call.
+
+`TORCH_VK_TRACE=1` already names the failing kernel: every launch is
+printed to stderr and waited for before the next is queued, so the last
+line before a loss is the kernel that was running (copies and host writes
+aren't printed). A clean traced run wouldn't clear the configuration,
+though: waiting after every launch runs one kernel at a time, with the GPU
+idle between them, so a fault that needs kernels to overlap, or work to
+queue up (as the back-to-back starts suggest it might), may not happen
+under the trace at all. Only a traced run that loses the device tells
+something.
