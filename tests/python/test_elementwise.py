@@ -667,6 +667,8 @@ def test_float32_vectors_and_strided_agree():
     # and whose operands are 16-byte aligned run four values per access
     # (f32v, M264; on by default on Intel, TORCH_VK_VEC32=1 turns them on on
     # every GPU), with the bits of the one-value kernels, NaN included
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
     out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, "float32"], capture_output=True, text=True,
                          env=dict(os.environ, TORCH_VK_VEC32="1", TORCH_VK_TRACE="1"), timeout=600)
     assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]

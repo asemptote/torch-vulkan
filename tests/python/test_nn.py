@@ -1759,6 +1759,8 @@ def test_norm_float32_statistics_in_fours(onepass):
     # test_norm_statistics_against_float64 with the float32 statistics' sums
     # four values a step (TORCH_VK_VEC32=1: M264, on every GPU), the moments
     # in one pass and in two, in a subprocess
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           "test_norm_statistics_against_float64"],
                          env=dict(os.environ, TORCH_VK_VEC32="1", TORCH_VK_NORM_ONEPASS=str(onepass)),
@@ -1852,6 +1854,8 @@ def test_norm_float32_vectors_bit_identical():
     # L is a multiple of 4 and the operands 16-byte aligned (M264; on by
     # default on Intel, TORCH_VK_VEC32=1 turns it on on every GPU), and
     # evaluation's with the bits of the one-value kernels (TORCH_VK_VEC32=0)
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
     runs = {}
     for v in ("1", "0"):
         out = subprocess.run([sys.executable, "-c", NORM16_VEC_SCRIPT, "float32"], capture_output=True, text=True,
