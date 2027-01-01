@@ -287,6 +287,48 @@ def test_subgroup_gemm_fours(env):
     assert int(last_line(out.stdout)) >= 10
 
 
+SUBGROUP_TILES_SCRIPT = r"""
+import hashlib, torch, torch_vulkan as tv
+if tv._native.kernel_subgroup_size("gemmsg_f32") != 16:
+    print("skip")
+    raise SystemExit
+torch.manual_seed(0)
+worst, digest = 0.0, hashlib.sha256()
+# few columns (where sg_tile takes 64 x 32 or 128 x 16), few rows, odd sizes,
+# B along k (KM), a batch and a broadcast weight
+cases = [((96, 1000), (1000, 16), False), ((144, 500), (500, 24), False), ((100, 333), (333, 75), False),
+         ((24, 300), (300, 200), False), ((200, 257), (40, 257), True), ((3, 96, 130), (3, 130, 20), False)]
+for dt in (torch.float32, torch.bfloat16, torch.float16):
+    for sa, sb, km in cases:
+        a = torch.randn(sa).to(dt); b = torch.randn(sb).to(dt)
+        bv = b.to("vk").transpose(-1, -2) if km else b.to("vk")
+        got = (a.to("vk") @ bv).cpu()
+        ref = (a.double() @ (b.transpose(-1, -2) if km else b).double())
+        worst = max(worst, ((got.double() - ref).abs().max() / ref.abs().max()).item())
+        digest.update(got.contiguous().view(torch.uint8).numpy().tobytes())
+print(worst)
+print(digest.hexdigest())
+"""
+
+
+def test_subgroup_gemm_tiles():
+    # gemmsg.slang's three tiles with 16 lanes (M249): each element is summed
+    # over k in the same order whatever the tile, so with k unsplit
+    # (TORCH_VK_SPLIT_K=1) the three give the same bits
+    if tv._native.kernel_subgroup_size("gemmsg_f32") != 16 or "Mali" in tv.device_name():
+        pytest.skip("products do not run on 16-lane gemmsg here")
+    digests = set()
+    for tile in ("0", "1", "2"):
+        out = subprocess.run([sys.executable, "-c", SUBGROUP_TILES_SCRIPT],
+                             env=dict(os.environ, TORCH_VK_GEMM="subgroup", TORCH_VK_GEMMSG_TILE=tile, TORCH_VK_SPLIT_K="1"),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        worst, digest = out.stdout.split()[-2:]
+        assert float(worst) < 2e-2, (tile, worst)
+        digests.add(digest)
+    assert len(digests) == 1, digests
+
+
 def test_float4_subgroup_coverage():
     # gemm4s.slang (and conv4s.slang) run with exactly 16 lanes, or not at
     # all; on lavapipe with 512-bit vectors (CI's second pass, 16-lane

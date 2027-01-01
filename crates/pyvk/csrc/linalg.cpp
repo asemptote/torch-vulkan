@@ -56,6 +56,7 @@ constexpr int64_t kTile = 64;  // BM = BN in shaders/gemm.slang
 constexpr int64_t kGemvRows0 = 8, kGemvRows1 = 64;  // rows per workgroup in shaders/gemv.slang's modes
 constexpr int64_t kSgThreads = 128;  // WG in shaders/gemmsg.slang
 // MR in shaders/gemmsg.slang: rows per subgroup, 4 with 16 lanes (M245), else 8
+// (with 16 lanes, sg_tile's default: M249)
 constexpr int64_t sg_rows(int64_t lanes) { return lanes == 16 ? 4 : 8; }
 constexpr int64_t kSgOccupancy = 8;  // gemmsg workgroups an SM runs at once (k is split below that)
 // gemmsg's split-k pieces: multiples of its blocks of k (at most 32 lanes),
@@ -994,10 +995,55 @@ uint32_t gemmsg_vec(const GemmParams& p, at::ScalarType t) {
 // the registers it holds made the kernel spill more and float32 products
 // 10-20% slower than before on the HD 530 (M240). TORCH_VK_GEMMSG_PREFETCH=0
 // or 1 sets it (for testing: the results are the same bits).
-std::vector<uint32_t> gemmsg_spec(const GemmParams& p, at::ScalarType t) {
+// With them TILE, sg_tile's shape.
+std::vector<uint32_t> gemmsg_spec(const GemmParams& p, at::ScalarType t, uint32_t tile) {
   VK_PER_DEVICE(uint32_t, prefetch,
                 static_cast<uint32_t>(env_int("TORCH_VK_GEMMSG_PREFETCH", vkt_vendor_id() != 0x8086 ? 1 : 0) != 0));
-  return {p.cin != 0 ? 1u : 0u, 0u, gemmsg_vec(p, t), prefetch};
+  return {p.cin != 0 ? 1u : 0u, 0u, gemmsg_vec(p, t), prefetch, tile};
+}
+
+// gemmsg.slang's instance for type `label` at `lanes` lanes: it is built
+// once per subgroup size, each declaring only the shared memory its block
+// needs (M249).
+std::string gemmsg_kernel(const char* label, uint32_t lanes) {
+  return std::string("gemmsg_") + label + "_l" + std::to_string(lanes);
+}
+
+// gemmsg.slang's tile for an m x n product of type t at `lanes` lanes: MR
+// rows per subgroup, NR columns per lane, and its TILE spec constant; a
+// workgroup's tile is (kSgThreads / lanes) MR x lanes NR. With 16 lanes
+// (float32 and 16-bit), the shape of the three whose padded m x n is least,
+// if that is under 0.8 of the default 32 x 64's: 64 x 32 or 128 x 16 for
+// products with few columns, such as 1 x 1 convolutions' weight gradients
+// (MobileNetV2's took 20% less time on the HD 530, M249). The sums, and so
+// the bits, don't depend on it; the split of k, which sizes to the
+// workgroups, may. TORCH_VK_GEMMSG_TILE=0, 1 or 2 forces one (16 lanes; for
+// testing).
+struct SgTile {
+  int64_t mr, nr;
+  uint32_t id;
+};
+SgTile sg_tile(uint32_t lanes, at::ScalarType t, int64_t m, int64_t n) {
+  SgTile def{sg_rows(lanes), t == at::kDouble && lanes == 32 ? 2 : 4, 0};
+  if (lanes != 16 || t == at::kDouble) {
+    return def;
+  }
+  static const SgTile shapes[3] = {{4, 4, 0}, {8, 2, 1}, {16, 1, 2}};
+  static const int64_t forced = env_int("TORCH_VK_GEMMSG_TILE", -1);
+  if (forced >= 0 && forced <= 2) {
+    return shapes[forced];
+  }
+  auto padded = [&](const SgTile& s) {
+    int64_t tm = kSgThreads / 16 * s.mr, tn = 16 * s.nr;
+    return ceil_div(m, tm) * tm * (ceil_div(n, tn) * tn);
+  };
+  SgTile best = def;
+  for (const SgTile& s : shapes) {
+    if (padded(s) * 5 < padded(def) * 4 && padded(s) < padded(best)) {
+      best = s;
+    }
+  }
+  return best;
 }
 
 // gemm()'s float16 and bfloat16 products on shaders/gemmsg.slang's f16 and
@@ -1020,15 +1066,17 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
       return false;
     }
   }
-  std::string kernel = std::string("gemmsg_") + storage_label(t);
-  if (vkt_kernel_subgroup_size(kernel.c_str()) != lanes) {
+  if (vkt_kernel_subgroup_size((std::string("gemmsg_") + storage_label(t)).c_str()) != lanes) {
     return false;
   }
+  std::string kernel = gemmsg_kernel(storage_label(t), lanes);
   int64_t batch = c.size(0), m = c.size(1), n = c.size(2), k = a.size(2);
   if (c.numel() == 0) {
     return true;
   }
-  int64_t tile_m = kSgThreads / lanes * sg_rows(lanes), tile_n = lanes * 4;
+  // (the tile, and so the split of k, the float32 product's: M171's bits)
+  SgTile tile = sg_tile(lanes, at::kFloat, m, n);
+  int64_t tile_m = kSgThreads / lanes * tile.mr, tile_n = lanes * tile.nr;
   int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
@@ -1040,7 +1088,7 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
   GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
   p.alpha = pack_param(alpha, at::kFloat);  // (the kernel scales in float32)
   p.beta = pack_param(beta, at::kFloat);
-  std::vector<uint32_t> spec = gemmsg_spec(p, t);
+  std::vector<uint32_t> spec = gemmsg_spec(p, t, tile.id);
   // (split as the float32 product would be: float32 partial sums, added up
   // and rounded once by splitk's 16-bit instance, M171)
   if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, at::kFloat)) {
@@ -1080,11 +1128,12 @@ bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
       return false;
     }
   }
-  std::string kernel = std::string("gemmsg_") + storage_label(t);
-  if (vkt_kernel_subgroup_size(kernel.c_str()) != lanes) {
+  if (vkt_kernel_subgroup_size((std::string("gemmsg_") + storage_label(t)).c_str()) != lanes) {
     return false;
   }
-  int64_t tile_m = kSgThreads / lanes * sg_rows(lanes), tile_n = lanes * 4;
+  std::string kernel = gemmsg_kernel(storage_label(t), lanes);
+  SgTile tile = sg_tile(lanes, at::kFloat, m, n);
+  int64_t tile_m = kSgThreads / lanes * tile.mr, tile_n = lanes * tile.nr;
   int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
@@ -1095,7 +1144,7 @@ bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
       k, kc, kSgSplitAlign);
   at::Tensor prod = at::empty({batch, m, n}, c.options().dtype(at::kFloat));
   GemmParams p = gemm_params(a, b, prod, nullptr, 1.0, 0.0);
-  std::vector<uint32_t> spec = gemmsg_spec(p, t);  // (no Cin)
+  std::vector<uint32_t> spec = gemmsg_spec(p, t, tile.id);  // (no Cin)
   if (splits > 1) {
     if (!split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, prod, nullptr, 1.0, 0.0, at::kFloat)) {
       return false;
@@ -1145,14 +1194,14 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
     return true;
   }
   if (uint32_t lanes = subgroup_lanes(c.scalar_type()); lanes != 0) {
-    // (WG / S) MR x S NR tiles; NR = 4, or 2 for float64 with 32 lanes
-    int64_t nr = c.scalar_type() == at::kDouble && lanes == 32 ? 2 : 4;
-    int64_t tile_m = kSgThreads / lanes * sg_rows(lanes), tile_n = lanes * nr;
+    // (WG / S) MR x S NR tiles (sg_tile)
+    SgTile tile = sg_tile(lanes, c.scalar_type(), m, n);
+    int64_t tile_m = kSgThreads / lanes * tile.mr, tile_n = lanes * tile.nr;
     int64_t sx = (n + tile_n - 1) / tile_n, sy = (m + tile_m - 1) / tile_m;
     if (sx <= kMaxGroups && sy <= kMaxGroups) {
       GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
-      std::string kernel = std::string("gemmsg_") + dtype_label(c.scalar_type());
-      std::vector<uint32_t> spec = gemmsg_spec(p, c.scalar_type());
+      std::string kernel = gemmsg_kernel(dtype_label(c.scalar_type()), lanes);
+      std::vector<uint32_t> spec = gemmsg_spec(p, c.scalar_type(), tile.id);
       int64_t kc = 0;
       // (pieces of k to fill twice gemmsg's slots, in multiples of 32 of
       // k, gemmsg's block: M121)
