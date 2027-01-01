@@ -53,6 +53,13 @@ same bits. `test_conv1x1_bmm_same_bits` checks outputs and all gradients in
 float32, float16 and bfloat16 with the route forced on and off (bit for
 bit), and that the forced forward launches no copies.
 
+Not on Intel: there `bmm` already runs the broadcast weight in place
+(M244), and on the HD 530 that stayed ahead. The same twelve forwards at
+batch 8, best of three rounds (load under 3.3), ms: float32 21.6 with the
+broadcast product against 25.2 with the weight repeated
+(`TORCH_VK_CONV1X1_BMM=1`, `TORCH_VK_BCAST_BMM=0`), bfloat16 24.2 against
+28.0.
+
 ## Tests
 
 With `TORCH_VK_CONV1X1_BMM=1` forced: `test_nn.py -k conv` and
