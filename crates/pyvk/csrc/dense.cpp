@@ -2966,7 +2966,8 @@ bool eig_multishift(int64_t n) {
 int64_t eig_shift_count(int64_t N) {
   static const int64_t cap = [] {
     const char* e = std::getenv("TORCH_VK_EIG_SHIFTS");
-    return e == nullptr || *e == '\0' ? int64_t(32) : std::clamp<int64_t>(std::atoll(e), 2, 64);
+    // (at most 32: APPLY's tile holds a window of 4 m + 4 = 132 rows)
+    return e == nullptr || *e == '\0' ? int64_t(32) : std::clamp<int64_t>(std::atoll(e), 2, 32);
   }();
   int64_t m = std::min<int64_t>({cap, N / 4, std::max<int64_t>(N / 16, 4)});
   return std::max<int64_t>(m - m % 2, 2);
@@ -3115,8 +3116,9 @@ void eig_multishift_qr(const std::string& kernel, const at::Tensor& h, const at:
       p.wc = static_cast<uint32_t>(wc);
       dispatch(kernel, {op::EIG_CHASE}, p, 1);
       // (U applied to the rest of H and Z: tiles of 16 (8 for complex128)
-      // columns right of the window, then rows above it, then Z's rows)
-      int64_t w0 = l + kw, ts = h.scalar_type() == at::kComplexFloat ? 16 : 8;
+      // columns right of the window, then rows above it, then Z's rows; half
+      // that in the kernel for devices under 32 KiB of shared memory)
+      int64_t w0 = l + kw, ts = (h.scalar_type() == at::kComplexFloat ? 16 : 8) / (has_feature(kFeatureShared32K) ? 1 : 2);
       int64_t right = (n - w0 - wc + ts - 1) / ts, above = (w0 + ts - 1) / ts, zr = (n + ts - 1) / ts;
       p.k = static_cast<uint32_t>(right);
       p.budget = static_cast<uint32_t>(above);
@@ -3157,7 +3159,8 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
   at::Tensor aux = at::empty({B, std::max<int64_t>(n * n, 1)}, h.options());
   at::Tensor state = at::zeros({B, 4}, h.options().dtype(at::kInt));
   state.select(1, 0).fill_(n - 1);
-  std::string kernel = std::string("eig_") + dtype_label(ct);
+  // (APPLY's larger tile where the device has 32 KiB of shared memory)
+  std::string kernel = std::string("eig_") + dtype_label(ct) + (has_feature(kFeatureShared32K) ? "_w" : "_n");
   EigParams p{};
   p.a = gpu_address(h);
   p.z = gpu_address(z);

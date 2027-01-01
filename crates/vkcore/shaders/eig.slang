@@ -1,4 +1,5 @@
 // axis T: c64=float2 c128=double2
+// axis V: w=uint n=uint
 //
 // General (nonsymmetric) eigendecomposition for csrc/dense.cpp (M14), in
 // complex arithmetic (real matrices are converted first). One workgroup per
@@ -597,8 +598,12 @@ void chase(uint t, uint zi)
     }
 }
 
-// (a lane ACC outputs, each entry of U loaded once for them: 8 in float32;
-// 2 in float64, where 8 took longer on the HD 530)
+// APPLY's tile: TS columns (or rows) of a window of at most 4 m + 4 = 132
+// rows (m <= 32 shifts: csrc/dense.cpp), a lane ACC outputs, each entry of
+// U loaded once for them (8 in float32; 2 in float64, where 8 took longer
+// on the HD 530). V=w for devices with 32 KiB of shared memory or more
+// (the tile 16.5 KiB), V=n within the 16 KiB every device has (8.25 KiB).
+#if defined(V_w)
 #if defined(T_c64)
 #define TS 16
 #define ACC 8
@@ -606,7 +611,16 @@ void chase(uint t, uint zi)
 #define TS 8
 #define ACC 2
 #endif
-groupshared T tile[260 * TS];
+#else
+#if defined(T_c64)
+#define TS 8
+#define ACC 4
+#else
+#define TS 4
+#define ACC 2
+#endif
+#endif
+groupshared T tile[132 * TS];
 
 void apply(uint t, uint bx)
 {

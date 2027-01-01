@@ -30,7 +30,11 @@ The multishift QR (Braman, Byers and Mathias; LAPACK's `zlaqr5`) with
 - **APPLY** (over workgroups) applies U to the rest: H's rows of the
   window right of it (U^H R), its columns above it (A U), and Z's columns
   (Z U), a workgroup a tile of 16 (complex128: 8) columns or rows held in
-  shared memory, a lane 8 (complex128: 2) outputs.
+  shared memory, a lane 8 (complex128: 2) outputs. The tile is sized for
+  the largest window, 132 rows at 32 shifts: 16.5 KiB, so eig's kernel
+  (with QR's and CHASE's arrays) needs about 20 KiB of shared memory.
+  Devices with less than 32 KiB take a variant with half the tile (8 and 4
+  columns; 8.25 KiB), within the 16 KiB every Vulkan device has.
 - Blocks under 48 rows take QR's single shifts, as before.
 
 So the O(n) part of each rotation moves to APPLY's products over the whole
@@ -38,7 +42,7 @@ GPU, and no dispatch grows with n beyond APPLY's tiles: CHASE's is a
 window's, the shifts' QR an m x m block's.
 
 Shifts: m = min(32, N / 4, max(N / 16, 4)), even, for a block of N rows
-(`TORCH_VK_EIG_SHIFTS` caps it). The results are not the single-shift
+(`TORCH_VK_EIG_SHIFTS` lowers the cap; 32 at most, for the tile). The results are not the single-shift
 QR's bits (other shifts, other rotations); they agree with the CPU's to
 the same accuracy (below).
 
