@@ -40,27 +40,46 @@ It is taken where the plain solve takes LU_SOLVE (the same rows, right-hand
 sides and tiles). `TORCH_VK_LU_SOLVE_ADJOINT=0` keeps the block inverses.
 
 Not the same bits as the block inverses (substitution against inverse and
-product). Accuracy against the solve in float64 (complex128) on the CPU from
-the same factors, relative error per matrix, 256 random matrices each, on
-the HD 530:
+product). Errors were measured against the exact solve of the same factors:
+A = P L U and the substitutions in long double (64-bit significand, on the
+lab's x86 host), 256 random matrices a case, 48 cases (8 to 64 rows, 1 or 8
+right-hand sides, four dtypes; 16 rows or fewer with one right-hand side
+keep the block inverses, so the same solutions there). Backward errors
+in units of the dtype's eps, normwise ||b - A^H x||inf / (||A^H||inf ||x||inf
++ ||b||inf) and componentwise max |r| / (|A^H| |x| + |b|), the largest of
+the 256; forward errors ||x - x*|| / ||x*|| in units of n eps cond(A), the
+largest of the 256:
 
-| dtype | n, k | before: median, max | after: median, max | CPU, same dtype: median, max |
+| dtype | n, k | normwise, before / after / CPU | componentwise, before / after / CPU | forward / (n eps cond), before / after / CPU |
 |---|---|---|---|---|
-| float32 | 32, 1 | 4.2e-7, 1.1e-5 | 3.5e-7, 5.7e-6 | 3.0e-7, 5.0e-6 |
-| float32 | 64, 1 | 8.7e-7, 1.6e-5 | 6.4e-7, 4.3e-5 | 5.5e-7, 1.4e-5 |
-| float32 | 64, 8 | 7.8e-7, 2.4e-6 | 6.3e-7, 1.2e-6 | 5.6e-7, 9.8e-7 |
-| float64 | 32, 1 | 1.0e-15, 4.0e-14 | 7.9e-16, 2.0e-14 | (the reference) |
-| float64 | 64, 1 | 1.9e-15, 6.1e-14 | 1.6e-15, 3.9e-14 | |
-| complex64 | 64, 1 | 1.4e-6, 7.3e-6 | 9.5e-7, 5.8e-6 | 8.4e-7, 2.6e-6 |
-| complex128 | 64, 8 | 3.2e-15, 5.2e-15 | 2.6e-15, 4.0e-15 | |
+| float32 | 32, 1 | 2.10 / 0.95 / 0.62 | 5.40 / 2.95 / 2.60 | 0.011 / 0.005 / 0.006 |
+| float32 | 64, 8 | 3.42 / 1.51 / 1.34 | 12.25 / 5.42 / 4.31 | 0.003 / 0.002 / 0.002 |
+| float64 | 24, 1 | 1.14 / 0.84 / 0.60 | 4.85 / 3.13 / 1.95 | 0.012 / 0.008 / 0.007 |
+| float64 | 64, 1 | 3.11 / 0.96 / 0.72 | 10.38 / 3.67 / 2.72 | 0.004 / 0.002 / 0.002 |
+| float64 | 64, 8 | 5.20 / 1.29 / 1.77 | 19.07 / 5.78 / 6.45 | 0.003 / 0.002 / 0.002 |
+| complex64 | 64, 1 | 4.07 / 1.23 / 1.10 | 11.98 / 4.16 / 2.89 | 0.007 / 0.003 / 0.002 |
+| complex128 | 64, 8 | 4.51 / 1.85 / 1.77 | 11.70 / 4.75 / 4.32 | 0.005 / 0.003 / 0.003 |
 
-Over the 44 cases that changed route (8 to 64 rows, 1 or 8 right-hand
-sides, four dtypes; 16 rows or fewer with one right-hand side keep the block
-inverses) the medians came out 0.67 to 1.02 times before's, nearer the
-CPU's. The maxima, the worst-conditioned of the 256 matrices, came out 0.37
-to 7.5 times before's (7.5: float64, 24 rows, one right-hand side, 5.6e-14
-against 7.5e-15), and in float32 and complex64 0.13 to 3.1 times the CPU's
-own maxima in the same dtype.
+In every case the substitution's backward errors are at most the block
+inverses' (normwise at most 1.85 eps against 5.2, componentwise at most 7.9
+against 19.1) and near the CPU's (`getrs`: 1.77 and 6.45), and every forward
+error is at most 0.058 n eps cond(A) by either route. The substitution is
+backward stable, as expected; products with the inverses are not, and here
+came out 1 to 4 times its backward error.
+
+A first comparison, against the CPU's float64 solve, had the largest error
+up to 7.5 times before's (float64, 24 rows, one right-hand side). That was
+one matrix (74 of the 256, cond(A) = 1.2e3) and a reference with errors of
+its own: against the exact solve its forward errors are 8.6e-15 before,
+4.0e-14 after and 1.6e-14 by the CPU (0.0013, 0.0062 and 0.0025 n eps
+cond(A)), with backward errors 0.38, 0.37 and 0.16 eps (normwise). The block
+inverses' error
+there is small by chance of direction, not by a better bound; over that
+case's 256 matrices the largest forward error in units of n eps cond(A) is
+0.012 before and 0.008 after. Nothing in the kernel's order accounts for it:
+the interchanges in reverse only move values, and each thread sums its
+row's updates in order, one per step of the substitution, with no reduction
+across lanes.
 
 Checked: `test_lu_solve_small` now also compares the adjoint,
 `solve(left=False)` and `solve`'s gradients with respect to A and B against
