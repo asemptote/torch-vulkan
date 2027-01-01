@@ -22,7 +22,7 @@ def fusing(monkeypatch):
     ops eagerly by default: docs/log/M198)."""
     monkeypatch.setenv("TORCH_VK_FUSION", "1")
     # (the separate kernels, as these tests count them; the row programs'
-    # own tests turn them on: on Intel's GPUs they are the default)
+    # own tests turn them on: on Intel's and AMD's GPUs they are the default)
     monkeypatch.setenv("TORCH_VK_FUSED_ROW", "0")
 
 
@@ -439,7 +439,7 @@ def test_specialised_reduce_gives_the_interpreters_bits():
 
 # Row programs (shaders/fused_row.slang; docs/log/M251): a reduction over
 # rows and the element-wise ops on both sides of it in one launch
-# (TORCH_VK_FUSED_ROW; by default on Intel's GPUs). The row program is a slots kernel (kernel 3), so
+# (TORCH_VK_FUSED_ROW; by default on Intel's and AMD's GPUs). The row program is a slots kernel (kernel 3), so
 # both sides run kernel 3: the same bits with and without it, forward and
 # backward, signed zeros and NaN included.
 
@@ -520,9 +520,10 @@ def test_row_program_nan_and_amax(row_programs, monkeypatch):
     assert row_programs[2] >= 1
 
 
-@pytest.mark.parametrize("vendor, env, on", [(0x8086, "", True), (0x1002, "", False), (0x10DE, "", False),
-                                             (0x8086, "0", False), (0x1002, "1", True)])
-def test_row_programs_by_default_on_intel(row_programs, monkeypatch, vendor, env, on):
+@pytest.mark.parametrize("vendor, env, on", [(0x8086, "", True), (0x1002, "", True), (0x10DE, "", False),
+                                             (0x5143, "", False), (0x8086, "0", False), (0x1002, "0", False),
+                                             (0x10DE, "1", True)])
+def test_row_programs_by_default_on_intel_and_amd(row_programs, monkeypatch, vendor, env, on):
     monkeypatch.setenv("TORCH_VK_FUSED_ROW", env)
     monkeypatch.setattr(_fusion._native, "vendor_id", lambda: vendor)
     x = torch.randn(64, 96, device="vk")
