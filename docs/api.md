@@ -175,10 +175,10 @@ every input, so they agree with any correctly rounded CPU library and are
 within half an ulp of the exact value; the other transcendental functions
 are about 1 ulp, like the CPU's own:
 
-- float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
-  `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `erf`, `erfc`, and division,
-  `sqrt` and `rsqrt`. (float16
-  and bfloat16 evaluate these in float32 and round that result once more.)
+- float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sin`,
+  `cos`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `erf`, `erfc`,
+  and division, `sqrt` and `rsqrt`. (float16 and bfloat16 evaluate these in
+  float32 and round that result once more.)
 - float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
   `cosh`, `tanh`, `erf`, and division.
 
