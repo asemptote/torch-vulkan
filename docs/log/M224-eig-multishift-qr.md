@@ -88,6 +88,20 @@ block and the small blocks' sweeps) 55 and 70 ms. eig's longest is still
 M223's back substitution, 68 and 94 ms. The runtime's 500 ms warning did
 not appear.
 
+AMD iGPU (the tile within its 32 KiB of shared memory), the same runs,
+two rounds, the machine otherwise idle (no builds; its CPU 0 to 17% busy):
+
+| n | float32 | float64 |
+|--:|---|---|
+| 512 | 3893 → 1301, 3875 → 1286 | 7847 → 2801, 7827 → 2712 |
+| 1024 | 27765 → 6625, 27655 → 6422 | 90438 → 17191, 90520 → 17194 |
+
+Three times as fast at 512 rows, four to five times at 1024: the AMD
+iGPU's single-shift sweeps are slower than the HD 530's in float64 (one
+workgroup a matrix), its APPLY faster. Longest dispatches at 1024 rows
+there: APPLY 0.7 and 4.1 ms, CHASE 3.7 and 6.0 ms, QR 86 and 113 ms (eig's
+longest there), the back substitution 43 and 61 ms.
+
 Accuracy against the CPU (eigenvalues to the nearest CPU one, and
 |A V - V W|, over |A| n eps; random matrices): about the same by either
 route, e.g. at 512 rows in float32 6.8 and 0.88 by chains against 5.7 and
