@@ -104,15 +104,14 @@ void main(uint3 id: SV_DispatchThreadID)
 #if defined(VEC8)
     for (uint i = id.x; i < p.n; i += p.stride)
     {
-        uint4 a = p.a[i], bw = uint4(0), r;
+        uint4 a = p.a[i], bw = uint4(0), r = uint4(0);
         if (B_SCALAR == 0)
             bw = p.b[i];
-        [ForceUnroll]
-        for (int k = 0; k < 4; k++)
+        // One apply() in a loop over the eight halves (see unary.slang).
+        for (int j = 0; j < 8; j++)
         {
-            float b0 = B_SCALAR != 0 ? scalar() : LOAD_B(lo16(bw[k]));
-            float b1 = B_SCALAR != 0 ? scalar() : LOAD_B(hi16(bw[k]));
-            r[k] = pack2(STORE(apply(LOAD_A(lo16(a[k])), b0)), STORE(apply(LOAD_A(hi16(a[k])), b1)));
+            float b = B_SCALAR != 0 ? scalar() : LOAD_B(part16(bw[j >> 1], j));
+            r[j >> 1] |= half16(STORE(apply(LOAD_A(part16(a[j >> 1], j)), b)), j);
         }
         p.out[i] = r;
     }

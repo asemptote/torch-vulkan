@@ -74,10 +74,19 @@ void main(uint3 id: SV_DispatchThreadID)
 #if defined(VEC8)
     for (uint i = id.x; i < p.n; i += p.stride)
     {
-        uint4 x = p.a[i], r;
-        [ForceUnroll]
-        for (int k = 0; k < 4; k++)
-            r[k] = pack2(STORE(apply(LOAD(lo16(x[k])))), STORE(apply(LOAD(hi16(x[k])))));
+        // One apply() in a loop over the eight halves: unrolled copies of
+        // apply's whole op switch make slangc take minutes and gigabytes.
+        uint4 x = p.a[i], r = uint4(0);
+        for (int j = 0; j < 8; j++)
+            r[j >> 1] |= half16(STORE(apply(LOAD(part16(x[j >> 1], j)))), j);
+        p.out[i] = r;
+    }
+#elif defined(F32V)
+    for (uint i = id.x; i < p.n; i += p.stride)
+    {
+        float4 x = p.a[i], r;
+        for (int k = 0; k < 4; k++)  // one apply(), as for VEC8
+            r[k] = apply(x[k]);
         p.out[i] = r;
     }
 #elif defined(VEC4)
