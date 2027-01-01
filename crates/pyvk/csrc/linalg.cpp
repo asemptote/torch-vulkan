@@ -340,15 +340,19 @@ std::string gemv_choice() {
 }  // namespace
 
 bool broadcast_bmm_in_place(int64_t n) {
-  // (mode 2: by n; on the HD 530 1 x 1 convolutions over 7 x 7 positions
-  // (n = 49) ran as fast or faster so, and over 56 x 56 1.3-2.2 times as
-  // fast; much fewer columns than a tile's 64 waste most of it, M244)
-  VK_PER_DEVICE(int, mode, [] {
+  // (by default from this many columns: on the HD 530 1 x 1 convolutions
+  // over 7 x 7 positions (n = 49) ran as fast or faster so, and over 56 x 56
+  // 1.3-2.2 times as fast; much fewer columns than a tile's 64 waste most of
+  // it, M244. On the Radeon 680M 7 x 7 ran 14-35 % slower so, 14 x 14 and
+  // up mostly faster, and MobileNetV2's step 12 % faster, M246.)
+  VK_PER_DEVICE(int64_t, from, [] {
     const char* env = std::getenv("TORCH_VK_BCAST_BMM");
-    if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) return env[0] - '0';
-    return vkt_vendor_id() == 0x8086 ? 2 : 0;
+    if (env != nullptr && std::strcmp(env, "0") == 0) return INT64_MAX;
+    if (env != nullptr && std::strcmp(env, "1") == 0) return int64_t(0);
+    uint32_t v = vkt_vendor_id();
+    return v == 0x8086 ? int64_t(48) : v == 0x1002 ? int64_t(64) : INT64_MAX;
   }());
-  return mode == 1 || (mode == 2 && n >= 48);
+  return n >= from;
 }
 
 bool coop_matmul16(at::ScalarType t) {

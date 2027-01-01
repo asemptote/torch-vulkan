@@ -140,14 +140,15 @@ void launch_dims(const char* kernel, const std::vector<uint32_t>& spec, const St
 // dims) of a multiple of 4 values, every operand present 8-byte aligned and
 // not broadcast: their f16v and bf16v versions, which take four values per
 // access (shaders/unary.slang, binary.slang; M243). The same conversions and
-// bits. On by default where measured faster: Intel (the HD 530); others keep
-// the one-value kernels until measured (AMD, NVIDIA). TORCH_VK_VEC16=1 (0)
-// turns them on (off) everywhere.
+// bits. On by default where measured faster: Intel (the HD 530) and AMD (the
+// Radeon 680M: 1.1-3 times the GB/s on 1M and 8M values, M246); NVIDIA keeps
+// the one-value kernels until measured. TORCH_VK_VEC16=1 (0) turns them on
+// (off) everywhere.
 bool vector16_on() {
   VK_PER_DEVICE(bool, on, [] {
     const char* env = std::getenv("TORCH_VK_VEC16");
     if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
-    return vkt_vendor_id() == 0x8086;
+    return vkt_vendor_id() == 0x8086 || vkt_vendor_id() == 0x1002;
   }());
   return on;
 }
