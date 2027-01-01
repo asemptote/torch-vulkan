@@ -2563,6 +2563,46 @@ def test_direct_conv(route):
     assert float(last) <= 1.0
 
 
+WIDE_CONV_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+if tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
+    print("skip")
+    raise SystemExit
+torch.manual_seed(0)
+h = hashlib.sha1()
+for dtype in (torch.float32, torch.bfloat16):
+    for n, cin, cout, spatial, dil in [(2, 64, 64, (40, 48), 1), (2, 96, 64, (33, 41), 2), (1, 64, 80, (4099,), 1)]:
+        dims = len(spatial)
+        conv = F.conv2d if dims == 2 else F.conv1d
+        x = torch.randn((n, cin) + spatial).to(dtype).to("vk")
+        w = (torch.randn((cout, cin) + (3,) * dims) / 16).to(dtype).to("vk")
+        y = conv(x, w, None, 1, dil, dil)
+        g = torch.randn(y.shape).to(dtype).to("vk")
+        dx = torch.ops.aten.convolution_backward(g, x, w, None, [1] * dims, [dil] * dims, [dil] * dims, False,
+                                                 [0] * dims, 1, [True, False, False])[0]
+        for t in (y, dx):
+            h.update(t.cpu().float().numpy().tobytes())
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(h.hexdigest())
+"""
+
+
+def test_direct_conv_wide():
+    # 3 inner taps and 64 or more input channels, which take im2col columns
+    # on Intel by default (M270): the same bits as the direct kernel
+    # (TORCH_VK_CONV=direct), forward and input gradient, both of whose
+    # float32 sums run in the same order
+    outs = []
+    for route in ("direct", "im2col"):
+        out = subprocess.run([sys.executable, "-c", WIDE_CONV_SCRIPT], env=dict(os.environ, TORCH_VK_CONV=route),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        outs.append(last_line(out.stdout))
+    if outs[0] == "skip":
+        pytest.skip("no 16-lane subgroups with shuffles")
+    assert outs[0] == outs[1]
+
+
 STRIDE2_SCRIPT = r"""
 import torch, torch.nn.functional as F, torch_vulkan as tv
 if tv._native.kernel_subgroup_size("conv4s_f32_s2_r8n1") != 16 or "Mali" in tv._native.device_name():
