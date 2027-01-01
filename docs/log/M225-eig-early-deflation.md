@@ -50,6 +50,18 @@ alternating, two rounds:
 
 About 8% faster at 512 rows, 22% (float32) and 17% (float64) at 1024.
 
+AMD iGPU, the same runs, the machine otherwise idle (no builds; its CPU 0
+to 15% busy):
+
+| n | float32 | float64 |
+|--:|---|---|
+| 512 | 1295 → 1131, 1287 → 1142 | 2844 → 2894, 2825 → 2870 |
+| 1024 | 6612 → 4479, 6481 → 4550 | 17239 → 13895, 17308 → 13896 |
+
+12% faster at 512 rows in float32, 2% slower in float64 (the window's
+own steps, host-driven, against fewer passes); 31% (float32) and 20%
+(float64) faster at 1024.
+
 ## Where the time goes
 
 At 1024 rows, traced (each launch waited for), M224 → M225:
@@ -71,7 +83,9 @@ Each kernel's longest dispatch at 1024 rows (float32, float64): APPLY 18
 and 28 ms, CHASE 9 and 12 ms, QR 28 and 42 ms, HESSENBERG (the window's
 reduction) 6 and 3 ms, the products 21 and 84 ms. eig's longest is still
 M223's back substitution, 75 and 95 ms. The runtime's 500 ms warning did
-not appear. (A trace gap of about 2 s after one `cbinary` launch, in M224's
+not appear. On the AMD iGPU: APPLY 0.7 and 4.0 ms, CHASE 3.1 and 5.9 ms, QR
+9.8 and 32 ms, the reduction by columns 33 and 11 ms, the back
+substitution 38 and 58 ms (eig's longest there). (A trace gap of about 2 s after one `cbinary` launch, in M224's
 trace too, is a first-use cost near eig's end, not a dispatch: after one
 eig in the same process, the largest gap at 512 rows is 40 ms.)
 
