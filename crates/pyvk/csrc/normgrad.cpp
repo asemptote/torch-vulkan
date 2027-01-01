@@ -145,11 +145,12 @@ int64_t elementwise_groups(int64_t total) {
   return std::clamp<int64_t>((total + 256 * per - 1) / (256 * per), 1, kMaxGroups);
 }
 
-// Whether the element-wise launches over x [K, O, L] (and g, out) can take
-// four 16-bit values per access (normgrad.slang's VEC, M260): x 16-bit with
-// the f16 or bf16 kernel, L a multiple of 4 (each four in one slice), the
-// operands 8-byte aligned, and vector16_enabled (on by default on Intel).
-bool elementwise4(const at::Tensor& x, std::initializer_list<uint64_t> addresses, int64_t L) {
+// Whether the launches over x [K, O, L] (and g, out) can take four 16-bit
+// values per access (normgrad.slang's VEC: the element-wise launches, M260,
+// and the statistics', M261): x 16-bit with the f16 or bf16 kernel, L a
+// multiple of 4 (each four in one slice), the operands 8-byte aligned, and
+// vector16_enabled (on by default on Intel).
+bool four_values(const at::Tensor& x, std::initializer_list<uint64_t> addresses, int64_t L) {
   if (!at::isReducedFloatingType(x.scalar_type()) || storage_label(x.scalar_type()) == nullptr || L % 4 != 0 ||
       !vector16_enabled()) {
     return false;
@@ -160,13 +161,22 @@ bool elementwise4(const at::Tensor& x, std::initializer_list<uint64_t> addresses
   return true;
 }
 
+// spec with VEC = 1 after it (the constants before it at their defaults)
+// where vec.
+std::vector<uint32_t> with_vec(std::vector<uint32_t> spec, bool vec) {
+  if (vec) {
+    const uint32_t defaults[6] = {0u, 0u, 1u, 0u, 256u, 0u};
+    for (size_t i = spec.size(); i < 6; ++i) spec.push_back(defaults[i]);
+    spec.push_back(1u);
+  }
+  return spec;
+}
+
 // The element-wise launch's spec and workgroups: VEC (four values a thread
 // a step) where elementwise4 allows it.
 std::pair<std::vector<uint32_t>, int64_t> elementwise_launch(uint32_t op, bool center, bool train, bool vec,
                                                              int64_t total) {
-  std::vector<uint32_t> spec = {op, center ? 1u : 0u, train ? 1u : 0u, 0u};
-  if (vec) spec.insert(spec.end(), {256u, 0u, 1u});
-  return {spec, elementwise_groups(vec ? total / 4 : total)};
+  return {with_vec({op, center ? 1u : 0u, train ? 1u : 0u, 0u}, vec), elementwise_groups(vec ? total / 4 : total)};
 }
 
 // NORMGRAD_STATS_PART over P parts of the batch into scratch, then
@@ -182,8 +192,10 @@ void stats_in_parts(const at::Tensor& x, NormGradParams p, int64_t parts, bool c
   q.parts = static_cast<uint32_t>(parts);
   int64_t groups = std::min<int64_t>((cols ? (O + 63) / 64 : O) * parts, kMaxGroups);
   q.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x), {cols ? op::NORMGRAD_STATS_COLS : op::NORMGRAD_STATS_PART, center ? 1u : 0u, 1u, 0u},
-           q, static_cast<uint32_t>(groups));
+  bool vec = !cols && four_values(x, {p.x, p.g}, p.inner);
+  dispatch(normgrad_kernel(x),
+           with_vec({cols ? op::NORMGRAD_STATS_COLS : op::NORMGRAD_STATS_PART, center ? 1u : 0u, 1u, 0u}, vec), q,
+           static_cast<uint32_t>(groups));
   p.x = gpu_address(psg);
   p.g = gpu_address(psgx);
   p.parts = static_cast<uint32_t>(parts);
@@ -213,8 +225,9 @@ std::pair<at::Tensor, at::Tensor> stats(const at::Tensor& x, const at::Tensor& g
   int64_t lanes = slice_lanes(K * L), groups = std::min<int64_t>((O * lanes + 255) / 256, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x),
-           {op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u, 0u, static_cast<uint32_t>(lanes)}, p,
-           static_cast<uint32_t>(groups));
+           with_vec({op::NORMGRAD_STATS, center.defined() ? 1u : 0u, 1u, 0u, static_cast<uint32_t>(lanes)},
+                    four_values(x, {p.x, p.g}, L)),
+           p, static_cast<uint32_t>(groups));
   return {sg, sgx};
 }
 
@@ -270,7 +283,8 @@ BnCoefficients bn_backward_coefficients(const at::Tensor& x, const at::Tensor& g
   }
   int64_t lanes = slice_lanes(K * L), groups = std::min<int64_t>((O * lanes + 255) / 256, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(normgrad_kernel(x), {op::NORMGRAD_STATS, 1u, 1u, 1u, static_cast<uint32_t>(lanes)}, p,
+  dispatch(normgrad_kernel(x),
+           with_vec({op::NORMGRAD_STATS, 1u, 1u, 1u, static_cast<uint32_t>(lanes)}, four_values(x, {p.x, p.g}, L)), p,
            static_cast<uint32_t>(groups));
   return r;
 }
@@ -289,7 +303,7 @@ at::Tensor apply(uint32_t op, const at::Tensor& x, const at::Tensor& g, const at
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
-  bool vec = elementwise4(x, {p.x, p.g, p.out}, L);
+  bool vec = four_values(x, {p.x, p.g, p.out}, L);
   auto [spec, groups] = elementwise_launch(op, center.defined(), train, vec, K * O * L);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x), spec, p, static_cast<uint32_t>(groups));
@@ -530,8 +544,9 @@ std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
     int64_t groups = std::min<int64_t>((cols ? (O + 63) / 64 : O) * parts, kMaxGroups);
     p.ngroups = static_cast<uint32_t>(groups);
     dispatch(normgrad_kernel(x3),
-             {cols ? op::NORMGRAD_MOMENTS_COLS : op::NORMGRAD_MOMENTS_PART, 0u, 1u, 0u, 256u,
-              moments_one_pass() ? 1u : 0u},
+             with_vec({cols ? op::NORMGRAD_MOMENTS_COLS : op::NORMGRAD_MOMENTS_PART, 0u, 1u, 0u, 256u,
+                       moments_one_pass() ? 1u : 0u},
+                      !cols && four_values(x3, {p.x}, L)),
              p, static_cast<uint32_t>(groups));
     int64_t merge = std::min<int64_t>((O + 255) / 256, kMaxGroups);
     p.ngroups = static_cast<uint32_t>(merge);
@@ -541,8 +556,9 @@ std::pair<at::Tensor, at::Tensor> slice_moments(const at::Tensor& x3) {
   int64_t lanes = slice_lanes(K * L), groups = std::min<int64_t>((O * lanes + 255) / 256, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x3),
-           {op::NORMGRAD_MOMENTS, 0u, 1u, 0u, static_cast<uint32_t>(lanes), moments_one_pass() ? 1u : 0u}, p,
-           static_cast<uint32_t>(groups));
+           with_vec({op::NORMGRAD_MOMENTS, 0u, 1u, 0u, static_cast<uint32_t>(lanes), moments_one_pass() ? 1u : 0u},
+                    four_values(x3, {p.x}, L)),
+           p, static_cast<uint32_t>(groups));
   return {mean, var};
 }
 
@@ -558,7 +574,7 @@ at::Tensor slice_affine(const at::Tensor& x3, const at::Tensor& a, const at::Ten
   p.outer = static_cast<uint32_t>(K);
   p.slices = static_cast<uint32_t>(O);
   p.inner = static_cast<uint32_t>(L);
-  bool vec = elementwise4(x3, {p.x, p.out}, L);
+  bool vec = four_values(x3, {p.x, p.out}, L);
   auto [spec, groups] = elementwise_launch(op::NORMGRAD_AFFINE, false, true, vec, K * O * L);
   p.ngroups = static_cast<uint32_t>(groups);
   dispatch(normgrad_kernel(x3), spec, p, static_cast<uint32_t>(groups));
