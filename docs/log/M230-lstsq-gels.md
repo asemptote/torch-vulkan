@@ -27,6 +27,10 @@ CUDA's default is `gels`. Switching ours is the one line
 the numbers below: the QR route is 3 to 7 times faster, but it answers
 rank-deficient systems differently.
 
+Decision: the maintainer kept the default as it is, `gelsy` by the SVD, the
+least-norm answer for rank-deficient systems as on the CPU; `gels` by QR is
+taken only when asked for.
+
 ## Rank-deficient systems
 
 `gels` assumes full rank on either device. HD 530, one matrix of each shape
