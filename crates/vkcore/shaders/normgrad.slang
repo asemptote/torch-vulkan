@@ -89,7 +89,6 @@ struct Params
 // update per thread, the threads' results combined by Chan et al.'s
 // formula) rather than two (M230)
 [vk::constant_id(5)] const int ONEPASS = 0;
-<<<<<<< HEAD
 // NORMGRAD_AFFINE, _APPLY_BN and _APPLY_GN on f16, bf16 (M260) and f32
 // (M264): each thread takes four contiguous values a step, as vectors of
 // four (L a multiple of 4, so that the four share a slice; x, g and out
@@ -97,15 +96,6 @@ struct Params
 // accesses. NORMGRAD_MOMENTS, _STATS and their _PART launches: each thread
 // takes groups of four contiguous values (FOR_X, FOR_XG), so its sums add
 // the values in another order (M261, M264)
-=======
-// NORMGRAD_AFFINE, _APPLY_BN and _APPLY_GN on f16 and bf16: each thread
-// takes four contiguous values a step, as vectors of four (L a multiple of
-// 4, so that the four share a slice; x, g and out 8-byte aligned): the
-// same arithmetic per value, a quarter of the accesses (M260).
-// NORMGRAD_MOMENTS, _STATS and their _PART launches: each thread takes
-// groups of four contiguous values (FOR_X, FOR_XG), so its sums add the
-// values in another order (M261)
->>>>>>> origin/main
 [vk::constant_id(6)] const int VEC = 0;
 
 T scalar(uint2 w)
@@ -305,11 +295,7 @@ void elementwise4(uint i, uint o)
 // The statistics loops' walk over slice o: a thread takes value LANE_ and
 // every STEP_-th after it (SliceWalk's order), at BASE_ plus the walk's
 // offset, N_ values in all; BODY_ sees each as xv (FOR_X) or as xv and gv
-<<<<<<< HEAD
 // (FOR_XG). With VEC (16-bit or f32, L a multiple of 4), groups of four
-=======
-// (FOR_XG). With VEC (16-bit, L a multiple of 4), groups of four
->>>>>>> origin/main
 // contiguous values instead: group LANE_ and every STEP_-th after it, each
 // group's four in order, as one vector access (M261).
 #define FOR_X1(LANE_, O_, BASE_, N_, STEP_, BODY_) \
@@ -331,11 +317,7 @@ void elementwise4(uint i, uint o)
             BODY_ \
         } \
     }
-<<<<<<< HEAD
 #if defined(T_f16) || defined(T_bf16) || defined(T_f32)
-=======
-#if defined(T_f16) || defined(T_bf16)
->>>>>>> origin/main
 #define FOR_X(LANE_, O_, BASE_, N_, STEP_, BODY_) \
     if (VEC != 0) \
     { \
