@@ -54,7 +54,9 @@ static_assert(sizeof(GemvParams) == 96 && offsetof(GemvParams, m_sr) == 56 && of
 
 constexpr int64_t kTile = 64;  // BM = BN in shaders/gemm.slang
 constexpr int64_t kGemvRows0 = 8, kGemvRows1 = 64;  // rows per workgroup in shaders/gemv.slang's modes
-constexpr int64_t kSgThreads = 128, kSgRows = 8;  // WG and MR in shaders/gemmsg.slang
+constexpr int64_t kSgThreads = 128;  // WG in shaders/gemmsg.slang
+// MR in shaders/gemmsg.slang: rows per subgroup, 4 with 16 lanes (M245), else 8
+constexpr int64_t sg_rows(int64_t lanes) { return lanes == 16 ? 4 : 8; }
 constexpr int64_t kSgOccupancy = 8;  // gemmsg workgroups an SM runs at once (k is split below that)
 // gemmsg's split-k pieces: multiples of its blocks of k (at most 32 lanes),
 // not gemmcm's 256, so that the pieces come out even (M121).
@@ -1026,7 +1028,7 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
   if (c.numel() == 0) {
     return true;
   }
-  int64_t tile_m = kSgThreads / lanes * kSgRows, tile_n = lanes * 4;
+  int64_t tile_m = kSgThreads / lanes * sg_rows(lanes), tile_n = lanes * 4;
   int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
@@ -1082,7 +1084,7 @@ bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
   if (vkt_kernel_subgroup_size(kernel.c_str()) != lanes) {
     return false;
   }
-  int64_t tile_m = kSgThreads / lanes * kSgRows, tile_n = lanes * 4;
+  int64_t tile_m = kSgThreads / lanes * sg_rows(lanes), tile_n = lanes * 4;
   int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m);
   if (sx > kMaxGroups || sy > kMaxGroups) {
     return false;
@@ -1145,7 +1147,7 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
   if (uint32_t lanes = subgroup_lanes(c.scalar_type()); lanes != 0) {
     // (WG / S) MR x S NR tiles; NR = 4, or 2 for float64 with 32 lanes
     int64_t nr = c.scalar_type() == at::kDouble && lanes == 32 ? 2 : 4;
-    int64_t tile_m = kSgThreads / lanes * kSgRows, tile_n = lanes * nr;
+    int64_t tile_m = kSgThreads / lanes * sg_rows(lanes), tile_n = lanes * nr;
     int64_t sx = (n + tile_n - 1) / tile_n, sy = (m + tile_m - 1) / tile_m;
     if (sx <= kMaxGroups && sy <= kMaxGroups) {
       GemmParams p = gemm_params(a, b, c, cin, alpha, beta);

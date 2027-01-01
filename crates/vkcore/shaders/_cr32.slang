@@ -634,8 +634,38 @@ float cosh_cr32(float x)
     return cr32_round3(st.x, st.y, st.z);
 }
 
+// a / b for double-floats, b > 0, about 2^-42 relative: ff_div with one
+// correction (tanh's fast path, M211)
+float2 ff_div1(float2 a, float2 b)
+{
+    float rb = 1.0f / b.x;
+    float q = a.x * rb;
+    float2 p = two_prod32(q, b.x);
+    float r = (((a.x - p.x) - p.y) + a.y) - q * b.y;  // (a.x - p.x is exact)
+    return cr32_fast_two_sum(q, r * rb);
+}
+
+// e^x - 1 for 2^-11 <= x <= 18.2 as a double-float, about 2^-41.5 relative:
+// cr32_expm1_ff with exp's q (r/6 rounded to a float) in place of expm1's
+// (tanh's fast path, M211)
+float2 cr32_tanh_u(float x)
+{
+    float kf = floor(x * cr32_f(CR32_EXP_INV) + 0.5f);
+    int k = int(kf);
+    int j = k & 63, e = k >> 6;
+    float sub = bit_cast<float>(uint(127 - e) << 23), s = bit_cast<float>(uint(127 + e) << 23);
+    float3 tt = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
+    float3 unused;
+    float2 q = cr32_exp_q(cr32_exp_reduce(x, kf, unused, false));
+    float2 d = ff_add(ff_add(two_sum32(tt.x, -sub), tt.yz), ff_mul(tt.xy, q));
+    return d * s;
+}
+
 // tanh x = u / (u + 2), u = e^2|x| - 1; |x| < 2^-12 gives x (x^3/3 is under
-// half an ulp), |x| >= 9.1 gives 1 (1 - tanh x < 2^-25 from 9.0109)
+// half an ulp), |x| >= 9.1 gives 1 (1 - tanh x < 2^-25 from 9.0109). The
+// fast path is within about 2^-40.3 (u to 2^-41.5, the division to 2^-42
+// with a reciprocal 2.5 ulps off), so its rounding test is 2^-39 (M211); the
+// slow path is triple-float.
 float tanh_cr32(float x)
 {
     float a = abs(x);
@@ -644,9 +674,9 @@ float tanh_cr32(float x)
     float r = 1.0f;
     if (a < 9.1f)
     {
-        float2 u = cr32_expm1_ff(a + a);
+        float2 u = cr32_tanh_u(a + a);
         bool ok;
-        r = cr32_round_any(ff_div(u, ff_add(float2(2.0f, 0.0f), u)), 2.273736754e-13f, ok);  // 2^-42
+        r = cr32_round_any(ff_div1(u, ff_add(float2(2.0f, 0.0f), u)), 1.818989404e-12f, ok);  // 2^-39
         if (!ok)
         {
             float3 ut = cr32_expm1_tf(a + a);
