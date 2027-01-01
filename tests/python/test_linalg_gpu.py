@@ -294,12 +294,16 @@ def test_eigh_small_route():
 
 
 @pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
-@pytest.mark.parametrize("shape", [(6, 4, 4), (5, 17, 17), (3, 33, 33), (2, 64, 64), (300, 64, 64)])
+@pytest.mark.parametrize("shape", [(6, 4, 4), (5, 17, 17), (3, 33, 33), (2, 64, 64), (13, 64, 64), (257, 64, 64),
+                                   (300, 64, 64), (301, 17, 17)])
 def test_eigh_reduce_small(dtype, shape):
     # the tridiagonal reduction of up to 64 rows in one dispatch, four
     # matrices a workgroup (latrd.slang's SMALL, M227); 300 of 64 rows: two
-    # dispatches of at most 256 matrices
-    if shape[0] == 300 and dtype != torch.float32:
+    # dispatches of at most 256 matrices. Batches that leave the last
+    # workgroup, and of QL's PACKED the last lanes, partly filled, the last
+    # matrix at the end of its own allocation: a lane past a matrix's rows
+    # once read beyond it (a select's load) and lost the AMD iGPU's device
+    if shape[0] > 256 and dtype != torch.float32:
         pytest.skip("one dtype is enough for the largest batch")
     gen = make_complex if dtype.is_complex else make
     a = hermitian(gen(shape, dtype, 3), False)

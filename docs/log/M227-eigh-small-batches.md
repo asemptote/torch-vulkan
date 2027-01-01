@@ -59,7 +59,8 @@ that cost far less than the idle threads. A pass's budget (at most cap
 rotations a matrix) is unchanged, so a dispatch is no longer than
 before. `TORCH_VK_EIGH_QL_PACKED=0` keeps a workgroup a matrix; PACKED is
 taken whenever two matrices fit a workgroup's shared memory (n <= 512
-float32, 256 float64), that is always below 64 rows and for the leaves.
+float32, 256 float64), that is always below 64 rows and for the leaves,
+except on AMD GPUs (below).
 
 ## Timings
 
@@ -92,7 +93,29 @@ float32 1110 → 689 (SMALL) → 413 ms (PACKED), QL's kernel 297 → 0 ms
 93 ms. The largest pieces left are divide and conquer's merge (stedc),
 the rotations' application (ROT) and the products.
 
-AMD iGPU (680M): validation, tests and timings still to come.
+## PACKED off on AMD GPUs
+
+On the AMD iGPU (680M) `every_kernel_builds` passed with validation, but the
+eigh tests lost the device. pytest's progress against its collected order
+puts the loss in `test_eigh_reduce_small` for 5 matrices of 17 rows in
+float32 (the parent process's first failure; every test after it failed
+too): the four dtypes of 6 matrices of 4 rows just before it passed, after
+`test_eigh_small_route`'s subprocess (the eigh tests again with
+`TORCH_VK_EIGH_SMALL=0`) had itself failed, its output too short to show
+where. The same reduction in one dispatch (SMALL) had passed these tests
+on that GPU as a prototype, when QL still ran a workgroup a matrix; PACKED
+had not run there before. So PACKED is off by default on AMD GPUs until the
+loss is understood (`TORCH_VK_EIGH_QL_PACKED=1` takes it there), and SMALL
+stays on. Reading the kernels found no access out of range (every load and
+store of a lane without a matrix is guarded, and QL's indices stay within
+0..n - 1), and lavapipe with GPU-assisted validation reported nothing for
+batches that leave workgroups partly filled (1, 5, 13, 257 and 300
+matrices of 4 to 64 rows). One load in SMALL, the column's row for a lane
+past the matrix, is now kept in range as a precaution (Slang emits it
+under a branch, so it did not run), and `test_eigh_reduce_small` adds
+batches of 13, 257 and 301.
+
+AMD iGPU (680M): tests and timings with PACKED off still to come.
 
 ## Tests
 

@@ -410,7 +410,9 @@ void small(uint t, uint g)
         // zlarfg on alpha = A[top, k], x = A[top+1:n, k] (SYMV's arithmetic):
         // norms scaled by the largest |part|; a column whose largest part is
         // subnormal counts as zero (H = I, x left as it is)
-        T xl = mine ? a[(top + l) * ld + k] : ZERO;
+        // (the row kept in range: a load under a select may run in every lane,
+        // and past the last matrix of a batch it faulted on the AMD iGPU)
+        T xl = mine ? a[min(top + l, n - 1) * ld + k] : ZERO;
         T alpha = live ? a[top * ld + k] : ZERO;
         R amax = max(seg_max_real(t, l, l >= 1 ? mag1(xl) : R(0)), mag1(alpha));
         R xnorm2 = seg_sum_real(t, l, (l >= 1 && amax >= min_normal()) ? norm2(scale(xl, R(1) / amax)) : R(0));

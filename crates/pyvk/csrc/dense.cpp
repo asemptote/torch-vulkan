@@ -1320,12 +1320,17 @@ void tridiag(uint32_t op, const TridiagParams& p, at::ScalarType dtype, uint32_t
 // QL a lane a matrix (tridiag.slang's PACKED: min(256, QL_SHARED / n)
 // matrices a workgroup, the same results) when at least two fit, else a
 // workgroup a matrix, iterated by its thread 0 (TORCH_VK_EIGH_QL_PACKED=0:
-// always; M227). QL_SHARED: 1024 float32 entries, 512 float64.
+// always; M227). QL_SHARED: 1024 float32 entries, 512 float64. Not on AMD
+// GPUs by default: the AMD iGPU lost its device in the eigh tests with it
+// (5 matrices of 17 rows, float32), under investigation (M227);
+// TORCH_VK_EIGH_QL_PACKED=1 takes it there.
 uint32_t ql_packed_lanes(int64_t n, at::ScalarType real_type) {
-  static const bool on = [] {
+  static const int env = [] {
     const char* e = std::getenv("TORCH_VK_EIGH_QL_PACKED");
-    return e == nullptr || std::string(e) != "0";
+    return e == nullptr || *e == '\0' ? -1 : std::atoi(e) != 0 ? 1 : 0;
   }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  bool on = env == 1 || (env < 0 && !amd);
   int64_t shared = c10::elementSize(real_type) == 8 ? 512 : 1024;
   int64_t lanes = std::min<int64_t>(256, shared / std::max<int64_t>(n, 1));
   return on && lanes >= 2 ? static_cast<uint32_t>(lanes) : 0;
