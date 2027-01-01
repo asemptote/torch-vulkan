@@ -35,11 +35,14 @@ def run(f, *xs):
 
 @pytest.mark.parametrize("fn", ["atan", "asinh", "atanh"])
 def test_small_arguments(fn):
-    # x itself below 2^-28 (main: NaN for subnormal x, 0 at 1e-300, +0 for -0)
+    # x itself below 2^-28 (main: NaN for subnormal x, 0 at 1e-300, +0 for -0).
+    # Against x, the correctly rounded result, not the CPU's: torch's CPU asinh
+    # on Windows gives 3e-9 one ulp low.
     x = torch.tensor([0.0, -0.0] + TINY, dtype=torch.float64)
-    got, want = run(getattr(torch, fn), x)
-    assert torch.equal(got, want), (got, want)
-    assert torch.equal(torch.signbit(got), torch.signbit(want))
+    with on_gpu():
+        got = getattr(torch, fn)(x.to("vk")).cpu()
+    assert torch.equal(got, x), (got, x)
+    assert torch.equal(torch.signbit(got), torch.signbit(x))
 
 
 def test_atan2_range():
