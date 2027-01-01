@@ -63,6 +63,8 @@
 //   LDL_CONV    L (unit lower) from LDL's factors, the rows' order and the
 //               blocks' kinds, for the blocked solve (sytrs2): see ldl_conv
 //   LDL_DIAG    B times D^-1 from LDL's factors: see ldl_diag
+//   LDL_PANEL   one panel (columns k .. k + b - 1) of the blocked LDL
+//               (sytrf / lasyf, lower): see ldl_panel
 //
 // Complex matrices (c64, c128) follow LAPACK's z* routines: LU pivots on
 // |re| + |im| (izamax), Cholesky reads the real part of the diagonal and
@@ -1011,6 +1013,294 @@ void ldl(uint t, uint z)
     }
 }
 
+// LDL_PANEL: one panel of the blocked factorisation (LAPACK's sytrf, lower,
+// as lasyf): columns p.k .. p.k + p.b - 1 of the matrix at a, Bunch-Kaufman
+// pivoting as LDL's (`ldl`), the trailing matrix's updates delayed. The
+// columns this panel factors are kept at aux, unscaled (X: L D) and scaled
+// (L, at aux2), rows interchanged as the trailing matrix's, as row-major
+// rows x (p.b + 1) matrices; the host subtracts X L^T (L^H) from the
+// trailing matrix (rows and columns from p.k + p.b) after the panel. Each
+// column is brought up to date against the panel's earlier ones before its
+// pivot is chosen, on the same values LDL would see (in another order of
+// additions). A 2 x 2 pivot at the panel's last column is left for the next
+// panel (lasyf's kb = nb - 1): the column is brought up to date in a and
+// its pivot left 0, so the next panel starts there. Scratch after X: the
+// column being factored (u), the next (u2) and column imax (v), n each.
+groupshared int g_imax;
+groupshared int g_need;
+groupshared uint ival[WG];
+
+// The first i in [lo, hi) with the largest mag1(x[i]) above 0 (as LDL's
+// scan: a larger magnitude, then the lower index; NaN never), or `none`,
+// and its magnitude (0 for none), over the workgroup.
+uint argmax_mag1(uint t, T* x, uint lo, uint hi, uint none, out R best)
+{
+    R m = R(0);
+    uint im = none;
+    for (uint i = lo + t; i < hi; i += WG)
+    {
+        R v = mag1(x[i]);
+        if (v > m)
+        {
+            m = v;
+            im = i;
+        }
+    }
+    rval[t] = m;
+    ival[t] = im;
+    barrier();
+    for (uint s = WG / 2; s > 0; s >>= 1)
+    {
+        if (t < s)
+        {
+            R o = rval[t + s];
+            uint oi = ival[t + s];
+            if (o > rval[t] || (o == rval[t] && o > R(0) && oi < ival[t]))
+            {
+                rval[t] = o;
+                ival[t] = oi;
+            }
+        }
+        barrier();
+    }
+    best = rval[0];
+    uint r = ival[0];
+    barrier();
+    return r;
+}
+
+// The largest mag1(x[j]) for j in [lo, hi) but `skip`, over the workgroup.
+R max_mag1(uint t, T* x, uint lo, uint hi, uint skip)
+{
+    R m = R(0);
+    for (uint j = lo + t; j < hi; j += WG)
+        if (j != skip)
+            m = max(m, mag1(x[j]));
+    return reduce_max_real(t, m);
+}
+
+// Column c (rows from r0) of the matrix at a brought up to date against
+// the panel's first `cols` columns: x_i = a_ic - sum_q X_iq conj?(L_cq).
+// Lower element (i, c) for i >= c; above the diagonal, the symmetric one.
+T ldl_current(T* a, T* X, T* L, uint ld, uint W, uint i, uint c, uint cols)
+{
+    uint r = max(i, c), q = min(i, c);
+    T x = a[r * ld + q];
+    for (uint j = 0; j < cols; j++)
+        x = x - mul(X[r * W + j], hc(L[q * W + j]));
+    if (UPPER != 0 && r == q)
+        x = real_part(x);
+    return (i < c && UPPER != 0) ? cj(x) : x;
+}
+
+void ldl_panel(uint t, uint z)
+{
+    T* a = p.a + z * p.sa;
+    uint n = p.rows, ld = p.ld, nb = p.b, W = nb + 1;
+    T* X = p.aux + z * p.saux;
+    T* L = p.aux2 + z * p.saux2;
+    T* u = X + n * W;
+    T* u2 = u + n;
+    T* v = u2 + n;
+    int* piv = p.piv + z * p.spiv;
+    const R alpha = (R(1) + sqrt(R(17))) / R(8);
+    for (uint e = t; e < n * W; e += WG)
+    {
+        X[e] = ZERO;
+        L[e] = ZERO;
+    }
+    uint P = p.k, end = min(P + nb, n);
+    uint k = (P > 0 && piv[P - 1] == 0) ? P - 1 : P;  // a column the last panel left
+    uint c = 0;  // the panel's columns so far
+    barrier();
+    while (k < end)
+    {
+        // Column k, current, at u.
+        for (uint i = k + t; i < n; i += WG)
+            u[i] = ldl_current(a, X, L, ld, W, i, k, c);
+        barrier();
+        R colmax;
+        uint imax0 = argmax_mag1(t, u, k + 1, n, k, colmax);
+        if (t == 0)
+        {
+            R absakk = diag_mag(u[k]);
+            uint imax = imax0;
+            g_imax = int(imax);
+            g_need = 0;
+            g_kp = int(k);
+            g_kstep = 1;
+            if (max(absakk, colmax) == R(0) || isnan(absakk))
+            {
+                if (p.info[z] == 0)
+                    p.info[z] = int(k) + 1;
+                g_kstep = 0;
+            }
+            else if (!(absakk >= alpha * colmax))
+                g_need = 1;
+        }
+        barrier();
+        uint imax = uint(g_imax);
+        if (g_need != 0)
+        {
+            // Column imax, current, at v (rows from k).
+            for (uint j = k + t; j < n; j += WG)
+                v[j] = ldl_current(a, X, L, ld, W, j, imax, c);
+            barrier();
+            R rowmax = max_mag1(t, v, k, n, imax);
+            if (t == 0)
+            {
+                R absakk = diag_mag(u[k]), colmax = mag1(u[imax]);
+                if (absakk >= alpha * colmax * (colmax / rowmax))
+                    g_kp = int(k);
+                else if (diag_mag(v[imax]) >= alpha * rowmax)
+                    g_kp = int(imax);
+                else
+                {
+                    g_kp = int(imax);
+                    g_kstep = 2;
+                }
+            }
+            barrier();
+        }
+        int kstep = g_kstep;
+        uint kp = uint(g_kp);
+        barrier();
+        if (kstep == 2 && k + 1 == end && end < n)
+        {
+            // Left for the next panel: column k current in a, pivot 0.
+            for (uint i = k + t; i < n; i += WG)
+                a[i * ld + k] = u[i];
+            barrier();
+            break;
+        }
+        if (t == 0)
+        {
+            if (kstep == 2)
+            {
+                piv[k] = -(int(kp) + 1);
+                piv[k + 1] = -(int(kp) + 1);
+            }
+            else
+                piv[k] = int(kp) + 1;
+        }
+        if (kstep == 0)
+        {
+            for (uint i = k + t; i < n; i += WG)
+                a[i * ld + k] = u[i];
+            barrier();
+            k += 1;
+            c += 1;
+            continue;
+        }
+        uint kk = k + uint(kstep) - 1;
+        if (kp != kk)
+        {
+            // As LDL's interchange, on the values not yet current, and the
+            // panel's rows kk and kp with them.
+            for (uint i = kp + 1 + t; i < n; i += WG)
+            {
+                T tmp = a[i * ld + kk];
+                a[i * ld + kk] = a[i * ld + kp];
+                a[i * ld + kp] = tmp;
+            }
+            for (uint j = kk + 1 + t; j < kp; j += WG)
+            {
+                T tmp = hc(a[j * ld + kk]);
+                a[j * ld + kk] = hc(a[kp * ld + j]);
+                a[kp * ld + j] = tmp;
+            }
+            for (uint j = t; j < c; j += WG)
+            {
+                T tmp = X[kk * W + j];
+                X[kk * W + j] = X[kp * W + j];
+                X[kp * W + j] = tmp;
+                tmp = L[kk * W + j];
+                L[kk * W + j] = L[kp * W + j];
+                L[kp * W + j] = tmp;
+            }
+            if (t == 0)
+            {
+                if (UPPER != 0)
+                    a[kp * ld + kk] = cj(a[kp * ld + kk]);
+                T tmp = a[kk * ld + kk];
+                a[kk * ld + kk] = a[kp * ld + kp];
+                a[kp * ld + kp] = tmp;
+                if (kstep == 2)
+                {
+                    tmp = a[(k + 1) * ld + k];
+                    a[(k + 1) * ld + k] = a[kp * ld + k];
+                    a[kp * ld + k] = tmp;
+                }
+            }
+            barrier();
+        }
+        // The pivot's columns, current (u, and u2 for a 2 x 2).
+        for (uint i = k + t; i < n; i += WG)
+        {
+            u[i] = ldl_current(a, X, L, ld, W, i, k, c);
+            if (kstep == 2 && i > k)
+                u2[i] = ldl_current(a, X, L, ld, W, i, k + 1, c);
+        }
+        barrier();
+        if (kstep == 1)
+        {
+            T d11 = UPPER != 0 ? fromr(R(1) / re(u[k])) : dv(ONE, u[k]);
+            if (t == 0)
+                a[k * ld + k] = u[k];
+            for (uint i = k + 1 + t; i < n; i += WG)
+            {
+                T l = mul(d11, u[i]);
+                X[i * W + c] = u[i];
+                L[i * W + c] = l;
+                a[i * ld + k] = l;
+            }
+        }
+        else
+        {
+            T d11, d22, d21, dd, tt;
+            if (UPPER != 0)
+            {
+                R d = mag(u[k + 1]);
+                d11 = fromr(re(u2[k + 1]) / d);
+                d22 = fromr(re(u[k]) / d);
+                tt = fromr(R(1) / (re(d11) * re(d22) - R(1)));
+                d21 = u[k + 1] / d;
+                dd = fromr(re(tt) / d);
+            }
+            else
+            {
+                T e21 = u[k + 1];
+                d11 = dv(u2[k + 1], e21);
+                d22 = dv(u[k], e21);
+                tt = dv(ONE, mul(d11, d22) - ONE);
+                dd = dv(tt, e21);
+                d21 = ONE;
+            }
+            if (t == 0)
+            {
+                a[k * ld + k] = u[k];
+                a[(k + 1) * ld + k] = u[k + 1];
+                a[(k + 1) * ld + k + 1] = u2[k + 1];
+            }
+            for (uint j = k + 2 + t; j < n; j += WG)
+            {
+                T ajk = u[j], ajk1 = u2[j];
+                T w1 = mul(dd, mul(d11, ajk) - mul(d21, ajk1));
+                T w2 = mul(dd, mul(d22, ajk1) - mul(cj(d21), ajk));
+                X[j * W + c] = ajk;
+                X[j * W + c + 1] = ajk1;
+                L[j * W + c] = w1;
+                L[j * W + c + 1] = w2;
+                a[j * ld + k] = w1;
+                a[j * ld + k + 1] = w2;
+            }
+        }
+        barrier();
+        k += uint(kstep);
+        c += uint(kstep);
+    }
+}
+
 void ldl_solve(uint t, uint z, uint g)
 {
     T* a = p.a + z * p.sa;
@@ -1226,6 +1516,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case FACTOR_LDL_SOLVE: ldl_solve(t, gid.y, gid.x); break;
     case FACTOR_LDL_CONV: ldl_conv(t, gid.y, gid.x); break;
     case FACTOR_LDL_DIAG: ldl_diag(t, gid.y, gid.x); break;
+    case FACTOR_LDL_PANEL: ldl_panel(t, gid.x); break;
     default: eig_rows(t, gid.x, gid.y); break;  // FACTOR_EIG_ROWS
     }
 }

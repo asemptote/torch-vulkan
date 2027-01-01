@@ -2708,6 +2708,47 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
 
 // ---------------------------------------------------------------- LDL (Bunch-Kaufman)
 
+bool ldl_blocked(int64_t n);
+
+// LDL's factors of a3 [B, n, n] (contiguous, in place; p: params_for(a3)
+// with its pivots and info) by blocks, as LAPACK's sytrf (lower): a panel
+// of kLdlPanel columns (LDL_PANEL: Bunch-Kaufman pivoting as LDL's, the
+// panel's own updates delayed), then the trailing matrix's lower triangle
+// less X L^T (L^H where `upper`, hermitian) by the matrix products. No
+// dispatch takes a matrix's O(n^3) work on one workgroup, as LDL does
+// (M221). The pivots are LDL's rule on the same values, added in another
+// order: a near tie can choose another pivot, as LAPACK's sytrf and sytf2
+// can.
+constexpr int64_t kLdlPanel = 32;
+void ldl_factor_blocked(const at::Tensor& a3, FactorParams p, bool upper) {
+  BatchInvariantProducts invariant;  // (each matrix's factors its own: M203)
+  int64_t B = a3.size(0), n = a3.size(1), nb = kLdlPanel, w = nb + 1;
+  at::Tensor xs = at::empty({B, n * w + 3 * n}, a3.options());  // X, then 3 columns
+  at::Tensor ls = at::empty({B, n * w}, a3.options());
+  p.aux = gpu_address(xs);
+  p.saux = static_cast<uint32_t>(xs.size(1));
+  p.aux2 = gpu_address(ls);
+  p.saux2 = static_cast<uint32_t>(ls.size(1));
+  p.b = static_cast<uint32_t>(nb);
+  at::Tensor X = xs.narrow(1, 0, n * w).view({B, n, w}), L = ls.view({B, n, w});
+  for (int64_t k = 0; k < n; k += nb) {
+    p.k = static_cast<uint32_t>(k);
+    factor(op::FACTOR_LDL_PANEL, p, B, a3.scalar_type(), upper);
+    int64_t t = k + nb, m = n - t;
+    if (m > 0) {
+      // The lower triangle in strips of columns, each with the rows from
+      // its first down: 1/2 + 1/(2 strips) of the square's products (the
+      // products were 30 to 60% of the whole on the HD 530 as one square).
+      at::Tensor lt = upper ? adj(L.narrow(1, t, m)) : L.narrow(1, t, m).transpose(1, 2);
+      int64_t strips = std::clamp<int64_t>(m / 128, 1, 8), sw = (m + strips - 1) / strips;
+      for (int64_t c = 0; c < m; c += sw) {
+        int64_t cw = std::min(sw, m - c);
+        a3.narrow(1, t + c, m - c).narrow(2, t + c, cw).baddbmm_(X.narrow(1, t + c, m - c), lt.narrow(2, c, cw), 1.0, -1.0);
+      }
+    }
+  }
+}
+
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Tensor& self, bool hermitian,
                                                                     bool check, at::Tensor& LD, at::Tensor& pivots,
                                                                     at::Tensor& info) {
@@ -2718,8 +2759,11 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
   int64_t nl = self.size(-1);
   // (n^3 / 3: LDL's one unblocked kernel a matrix takes about a third of
   // LU's time per unit of its bound, 4096 matrices of 64 x 64 in 412 ms on
-  // the HD 530 in float32, M206)
-  if (int64_t step = piece_matrices(self, std::max<int64_t>(nl * nl * nl / 3, 1))) {
+  // the HD 530 in float32, M206. The blocked route's longest dispatch is a
+  // panel, about n nb^2 a matrix (each column brought up to date against
+  // the panel's earlier ones, with column imax's): twice that, M221)
+  int64_t per = ldl_blocked(nl) ? 2 * nl * kLdlPanel * kLdlPanel : nl * nl * nl / 3;
+  if (int64_t step = piece_matrices(self, std::max<int64_t>(per, 1))) {
     // (in pieces: M206)
     at::Tensor a3 = matrices3(self);
     if (pieces_into(batch_shape(self), a3.size(0), step,
@@ -2759,8 +2803,11 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
   p.info = gpu_address(status);
   p.aux = gpu_address(scratch);
   p.saux = static_cast<uint32_t>(scratch.size(1));
-  if (n > 0) {
-    factor(op::FACTOR_LDL, p, B, a3.scalar_type(), /*upper=hermitian*/ hermitian && a3.is_complex());
+  bool upper = hermitian && a3.is_complex();
+  if (n > 0 && ldl_blocked(n)) {
+    ldl_factor_blocked(a3, p, upper);
+  } else if (n > 0) {
+    factor(op::FACTOR_LDL, p, B, a3.scalar_type(), upper);
   }
   auto bs = batch_shape(self);
   assign(LD, a3.tril().view(self.sizes()));
@@ -2773,7 +2820,8 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
 }
 
 // The blocked LDL solve (LAPACK's sytrs2) from this many rows up
-// (TORCH_VK_LDL_BLOCKED: 0 never, 1 always), else LDL_SOLVE (M220).
+// (TORCH_VK_LDL_BLOCKED: 0 never, 1 always), else LDL_SOLVE (M220); the
+// blocked factorisation likewise, else LDL (M221).
 bool ldl_blocked(int64_t n) {
   static const int64_t from = [] {
     const char* e = std::getenv("TORCH_VK_LDL_BLOCKED");

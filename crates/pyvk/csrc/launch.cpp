@@ -239,6 +239,10 @@ std::vector<uint64_t> pack_params(c10::ArrayRef<c10::Scalar> params, at::ScalarT
 
 }  // namespace
 
+// (vector16_on, for the other files' four-value kernels: normgrad.cpp's,
+// M260)
+bool vector16_enabled() { return vector16_on(); }
+
 void launch_strided(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
                     const at::Tensor* b, c10::ArrayRef<c10::Scalar> params) {
   launch<3>(kernel, spec, {&out, a, b}, pack_params(params, (a ? *a : out).scalar_type()));
