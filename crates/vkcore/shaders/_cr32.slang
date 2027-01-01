@@ -704,6 +704,18 @@ float2 ff_sqrt(float2 w)
     return cr32_fast_two_sum(s, (((w.x - p.x) - p.y) + w.y) * h);
 }
 
+// sqrt(w) for a double-float w > 0, about 2^-43 relative: ff_sqrt with one
+// Newton step (the GPU's 1/sqrt within 2 ulps leaves s and the halved 1/sqrt
+// about 2^-22 off each; the step on the exact residual leaves about their
+// product)
+float2 ff_sqrt1(float2 w)
+{
+    float r = rsqrt(w.x);
+    float s = w.x * r;
+    float2 p = two_prod32(s, s);
+    return cr32_fast_two_sum(s, (((w.x - p.x) - p.y) + w.y) * (0.5f * r));
+}
+
 // sqrt(w) for a triple-float w > 0, about 2^-66: one more step, on the
 // residual in triple-float
 float3 tf_sqrt(float3 w)
@@ -1282,7 +1294,7 @@ float atan_cr32(float x)
 // acos x = pi - acos a for x < 0 (>= pi/2: no cancellation). 1 - a^2 is exact
 // as three floats (a^2 as two by an exact product; 1 - its high part is
 // exact from a^2 >= 1/2, and a two-sum below), two of them for the fast path
-// (the third's rounding is under 2^-48 of the result), s by ff_sqrt (2^-47;
+// (the third's rounding is under 2^-48 of the result), s by ff_sqrt1 (2^-43;
 // its error moves atan2 by at most as much relatively); then atan2_ff
 // against a rounding test at 2^-41, and in triple-floats (tf_sqrt, atan2_tf)
 // if that fails. asin x rounds to x below 2^-12 (asin x = x + x^3/6 + ...),
@@ -1301,7 +1313,7 @@ float acs_cr32(float x, int kind)
     bool neg = !is_asin && x < 0.0f;  // acos x = pi - acos |x|
     float2 a2 = two_prod32(a, a);
     float2 h = two_sum32(1.0f, -a2.x);
-    float2 s = ff_sqrt(cr32_fast_two_sum(h.x, h.y - a2.y));
+    float2 s = ff_sqrt1(cr32_fast_two_sum(h.x, h.y - a2.y));
     float2 y = cr32_atan2_ff(is_asin ? float2(a, 0.0f) : s, is_asin ? s : float2(a, 0.0f));
     if (neg) y = ff_add_small(2.0f * pio2.xy, -y);
     bool fine;
