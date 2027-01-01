@@ -68,7 +68,9 @@ against the CPU's for all four drivers.
 batched (up to 300 matrices) and vector right sides. HD 530: 48
 passed (the lstsq tests of both linear-algebra files); lavapipe
 (validated): 46 passed. No shader changed, so `every_kernel_builds`
-was not rerun. AMD iGPU (680M): validation, tests and timings still to come.
+was not rerun. On the AMD iGPU (680M) the route uses kernels that
+already run there (the panel `geqrf`, `ormqr`, the triangular solve); CI
+covers the change.
 
 ## Timings
 
