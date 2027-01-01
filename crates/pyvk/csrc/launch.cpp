@@ -166,12 +166,14 @@ bool vector32_on() {
 }
 
 // 16-bit ones eight values per 16-byte access where their operands allow
-// (f16w, bf16w: a multiple of 8 values, every operand 16-byte aligned; M264).
-// TORCH_VK_VEC16W=1 turns them on where the four-value kernels are on.
+// (f16w, bf16w: a multiple of 8 values, every operand 16-byte aligned; M264),
+// where the four-value ones are on. On by default on Intel, where measured
+// faster (the HD 530); TORCH_VK_VEC16W=1 (0) turns them on (off) everywhere.
 bool vector16w_on() {
   VK_PER_DEVICE(bool, on, [] {
     const char* env = std::getenv("TORCH_VK_VEC16W");
-    return env != nullptr && std::strcmp(env, "1") == 0;
+    if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
+    return vkt_vendor_id() == 0x8086;
   }());
   return on;
 }

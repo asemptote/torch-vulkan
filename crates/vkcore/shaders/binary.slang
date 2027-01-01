@@ -12,6 +12,8 @@
 // and bf16 on contiguous operands, four values per access (launch.cpp picks
 // them; p.n counts the groups of four; b contiguous or a scalar): the same
 // conversions and bits, a quarter of the accesses (M243).
+// f16w and bf16w take eight 16-bit values per 16-byte access (uint4, two to
+// a word), f32v four float32 values (float4): the same bits again (M264).
 
 #if defined(T_f16v)
 #define T_f16 1

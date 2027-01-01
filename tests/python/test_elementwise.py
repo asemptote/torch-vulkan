@@ -656,10 +656,29 @@ def test_16bit_vectors_and_strided_agree(dtype):
     if not tv._native.capabilities() & _HALF16[dtype]:
         pytest.skip("no 16-bit storage kernels for this dtype on this device")
     out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, str(dtype)[6:]], capture_output=True, text=True,
-                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_TRACE="1"), timeout=600)
+                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_VEC16W="0", TORCH_VK_TRACE="1"),
+                         timeout=600)
     assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
     label = "f16" if dtype == torch.float16 else "bf16"
     assert f"unary_{label}v" in out.stderr and f"binary_{label}v" in out.stderr and "move_b16" in out.stderr
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_eight_values_and_strided_agree(dtype):
+    # The same with eight 16-bit values per 16-byte access (f16w, bf16w,
+    # M264; on by default on Intel, TORCH_VK_VEC16W=1 turns them on where the
+    # four-value kernels are): lengths that are multiples of 8, 16-byte
+    # aligned, the same bits as the one-value kernels
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
+    out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, str(dtype)[6:]], capture_output=True, text=True,
+                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_VEC16W="1", TORCH_VK_TRACE="1"),
+                         timeout=600)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
+    label = "f16" if dtype == torch.float16 else "bf16"
+    assert f"unary_{label}w" in out.stderr and f"binary_{label}w" in out.stderr
 
 
 def test_float32_vectors_and_strided_agree():
