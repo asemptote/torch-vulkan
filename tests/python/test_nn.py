@@ -1149,19 +1149,22 @@ def test_conv_float64():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16] + ([torch.float64] if HAS_FLOAT64 else []))
-@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced"])
+@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced", "taps_in_chunks"])
 def test_conv_rows_kernel(dtype, case):
     # 2-D convolutions' rows by shaders/im2col.slang (M90): padding read as
     # zeros (symmetric, and asymmetric 'same' for an even kernel), stride and
     # dilation, strided inputs (channels-last; a slice with an offset), one
-    # sample (the per-sample rows) and a batch (positions), each element size
-    n = 1 if case == "one_sample" else 3
-    x = make((n, 5, 13, 11), torch.float32, 1)
-    w = make((24, 5, 4, 3) if case == "same" else (24, 5, 3, 3), torch.float32, 2)
+    # sample (the per-sample rows) and a batch (positions), each element size;
+    # and (M272) a 7 x 7 kernel over 5000 positions, its 49 taps in 13 chunks
+    # of 4 (the last of 1) a thread
+    n = 1 if case == "one_sample" else 2 if case == "taps_in_chunks" else 3
+    x = make((n, 4, 50, 50) if case == "taps_in_chunks" else (n, 5, 13, 11), torch.float32, 1)
+    w = make((24, 5, 4, 3) if case == "same" else (24, 4, 7, 7) if case == "taps_in_chunks" else (24, 5, 3, 3),
+             torch.float32, 2)
     b = make((24,), torch.float32, 3)  # (past the few-outputs route)
     kw = dict(same=dict(padding="same", dilation=(2, 1)), strided=dict(stride=(2, 3), padding=(2, 1), dilation=2),
               channels_last=dict(padding=1), one_sample=dict(padding=(1, 2), stride=2),
-              sliced=dict(padding=(0, 1)))[case]
+              sliced=dict(padding=(0, 1)), taps_in_chunks=dict(stride=2, padding=3))[case]
     xr, wr, br = (t.to(dtype).double() for t in (x, w, b))
     xv = x.to(dtype).to("vk")
     if case == "channels_last":

@@ -71,3 +71,18 @@ idle between them, so a fault that needs kernels to overlap, or work to
 queue up (as the back-to-back starts suggest it might), may not happen
 under the trace at all. Only a traced run that loses the device tells
 something.
+
+## Follow-up: a third loss (M272)
+
+The 680M lost its device again at 03:47:58 on 1 January, with none of the
+switches above: the first run of `test_nn -k conv` on a build with M272's
+im2col kernel (and M249, M270), no `TORCH_VK_*` variables set. The run
+before it, `every_kernel_builds` with validation on the same build, had
+passed about three minutes earlier (`gpu.sh` holds runs at least 30 s
+apart). The output before the loss was lost except its last failures,
+`test_conv_grouped_weight_grad[4-128-128-16-2-1-1]` in float16 and then
+`test_conv_float64`. That weight gradient runs `gwgrp8.slang`, not M272's
+kernel, and passed alone on the HD 530 and llvmpipe. So it's one more loss
+with no failing kernel named, in a run that had been going for some
+minutes; `gpu.sh` now keeps a failing run's output for the next one. See
+M272's open questions.
