@@ -32,16 +32,17 @@ then 2^(j/64) (1 + q) as a double-float product):
 Every float32 input against the correctly rounded result
 (`tools/dev/cr32_check.py`) for exp2, sinh, cosh, erfc and exp:
 
-| function | HD 530 | decided by mpmath |
-|---|--:|--:|
-| exp2 | 0 wrong | 803 |
-| sinh | 0 wrong | 450 |
-| cosh | 0 wrong | 386 |
-| erfc | 0 wrong | 692 |
-| exp | 0 wrong | 730 |
+| function | HD 530 | AMD Radeon 680M | decided by mpmath (each) |
+|---|--:|--:|--:|
+| exp2 | 0 wrong | 0 wrong | 803 |
+| sinh | 0 wrong | 0 wrong | 450 |
+| cosh | 0 wrong | 0 wrong | 386 |
+| erfc | 0 wrong | 0 wrong | 692 |
+| exp | 0 wrong | 0 wrong | 730 |
 
-CHECKS680 The tests for the correctly rounded functions, the maths, CPU
-rounding, element-wise and fusion tests: 692 passed on the HD 530.
+The tests for the correctly rounded functions, the maths, CPU rounding,
+element-wise and fusion tests: 692 passed on the HD 530; on the 680M
+(Windows) 687 passed and 5 were skipped, in two runs.
 
 ## Speed
 
@@ -64,4 +65,9 @@ Over (-89, 89) sinh and cosh barely move: a fifth of the values are under
 17.5 and take the expm1 path, and a wave with both kinds of lane runs both
 paths, so the expm1 path sets the time.
 
-SPEED680
+On the 680M, 2^24 values, one process per op, three rounds alternating
+the builds, median ms of each process: exp2 3.6-5.5 before against 3.0-4.2
+after, sinh over |x| in (17.5, 89) 3.1-5.3 against 2.5-4.7, and erfc
+6.5-7.4 against 5.9-9.0. Runs on that GPU vary by up to twice between
+processes, so these show no slowdown rather than a measured gain; the
+HD 530 numbers above are the measurement.
