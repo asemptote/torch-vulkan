@@ -125,11 +125,12 @@ the five matrices. SMALL took no part in it. The run with SMALL alone
 was not made, to spare the GPU a second loss.
 
 AMD iGPU (680M), PACKED off: `every_kernel_builds` under validation and
-the eigh tests pass (98 passed, 12 skipped). Timings, quiet, a fresh
-process each, two rounds, 1024 matrices of 64 rows: float64 306 to 310 ms
-by panels, 272 to 273 with SMALL; float32 119 to 121 by panels, 92
-with SMALL. (An earlier float64 run, 650 against 850 ms, was taken while
-that GPU's fast memory had run out, M266, and is not counted.)
+the eigh tests pass (98 passed, 12 skipped). Timings, quiet, two rounds,
+1024 matrices of 64 rows: float64, a fresh process each, 306 to 310 ms
+by panels, 272 to 273 with SMALL. float32 was timed only earlier, in one
+process with the other sizes while that GPU's fast memory had run out
+(M266): 119 to 121 by panels, 92 with SMALL; float64 in that run, 650
+against 850, is not counted.
 
 ## Tests
 
