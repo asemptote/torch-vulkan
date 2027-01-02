@@ -3,6 +3,7 @@ on one device, each collective against values computed in rank order on one devi
 compared bit for bit; then DistributedDataParallel against one process
 averaging the same gradients."""
 
+import datetime
 import os
 import traceback
 
@@ -275,6 +276,14 @@ def _check_async_ops(rank, fail):
     r[100:2000] = _ref([r[100:2000]] * WORLD, "sum")
     if not _same(c, r):
         fail.append("async all_reduce of a tensor being all-reduced")
+    # an error on the communication thread reaches the caller's wait()
+    # (both ranks raise: after the exchange, as AVG of integers is refused)
+    i = torch.ones(8, dtype=torch.int32, device="vk")
+    try:
+        dist.all_reduce(i, op=dist.ReduceOp.AVG)
+        fail.append("all_reduce AVG of int32 did not raise")
+    except (ValueError, RuntimeError):
+        pass
     # a broadcast and an all-gather in flight at once, waited in reverse
     b = parts[0][rank].clone()
     outs = [torch.empty_like(b) for _ in range(WORLD)]
@@ -320,6 +329,72 @@ def test_processes(transport, world, asynchronous, tmp_path):
              nprocs=world)
     fails = [(tmp_path / f"rank{r}.txt").read_text() for r in range(world)]
     assert fails == [""] * world, "\n".join(f"rank {r}: {f}" for r, f in enumerate(fails) if f)
+
+
+def _lost_peer_worker(rank, world, store_uri, result_dir, case):
+    """Rank 1 is late to an all-reduce ("late"), exits before making it
+    ("lost"), or exits after DDP's set-up, so that rank 0's backward
+    all-reduces its gradients alone ("ddp"). Rank 0 must be waited for,
+    or fail with an error within the timeout, never hang or go on with
+    unreduced values (the communication thread's error reaching wait():
+    #366 lost it)."""
+    import time
+
+    os.environ["TORCH_VK_DIST_TRANSPORT"] = "shm"
+    os.environ["TORCH_VK_DIST_ASYNC"] = "1"
+    out = ""
+    try:
+        import torch_vulkan  # noqa: F401
+
+        dist.init_process_group("vk", init_method=store_uri, rank=rank, world_size=world,
+                                timeout=datetime.timedelta(seconds=6))
+        start = time.monotonic()
+        try:
+            if case == "ddp":
+                torch.manual_seed(0)
+                m = torch.nn.Linear(16, 4).to("vk")
+                ddp = torch.nn.parallel.DistributedDataParallel(m)
+                if rank == 1:
+                    os._exit(0)
+                start = time.monotonic()
+                ddp(torch.ones(2, 16, device="vk")).sum().backward()
+                out = "ok (backward returned)"
+            else:
+                x = torch.full((1000,), float(rank + 1), device="vk")
+                if rank == 1:
+                    if case == "lost":
+                        os._exit(0)
+                    time.sleep(2.0)
+                start = time.monotonic()
+                dist.all_reduce(x)
+                out = f"ok {x[0].item()}"
+        except Exception as e:  # noqa: BLE001
+            out = f"raised after {time.monotonic() - start:.1f} s: {e}"
+        if case == "late":
+            dist.destroy_process_group()
+    except Exception:
+        out = traceback.format_exc()
+    with open(os.path.join(result_dir, f"rank{rank}.txt"), "w") as f:
+        f.write(out)
+    if case != "late":
+        os._exit(0)  # (skip the group's teardown, which would wait for the lost rank)
+
+
+@pytest.mark.parametrize("case", ["late", "lost", pytest.param("ddp", marks=pytest.mark.xfail(
+    strict=True, reason="DDP's reducer (torch 2.15) crashes in parseCppCommHookResult when a "
+    "bucket's all-reduce future holds an error, before and after this fix"))])
+def test_lost_or_late_peer(case, tmp_path):
+    """A late peer is waited for; a peer that exits makes the other rank's
+    all-reduce, or DDP's backward, raise within the timeout."""
+    store = tmp_path / "store"
+    mp.spawn(_lost_peer_worker, args=(2, store.as_uri(), str(tmp_path), case), nprocs=2)
+    r0 = (tmp_path / "rank0.txt").read_text()
+    if case == "late":
+        assert r0 == "ok 3.0", r0
+        assert (tmp_path / "rank1.txt").read_text() == "ok 3.0"
+    else:
+        assert r0.startswith("raised after"), r0
+        assert float(r0.split()[2]) < 30, r0
 
 
 def test_backend_registered():
