@@ -718,6 +718,56 @@ def test_broadcast_bmm_in_place(mode):
         assert launches and not any("im2col" in s or " move_" in s for s in launches), launches
 
 
+CONV1X1_BMM_SCRIPT = """
+import hashlib, sys, torch, torch.nn.functional as F, torch_vulkan as tv
+sys.path.insert(0, %r)
+from _util import make
+# 1 x 1 convolutions' outputs and gradients, one hash per case
+for n, c, co, hw, bias in [(3, 24, 40, 9, True), (2, 16, 12, 15, False), (1, 8, 32, 7, True), (4, 40, 64, 14, False)]:
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        x = make((n, c, hw, hw), torch.float32).to(dtype).to("vk").requires_grad_()
+        w = make((co, c, 1, 1), torch.float32, 1).to(dtype).to("vk").requires_grad_()
+        b = make((co,), torch.float32, 2).to(dtype).to("vk").requires_grad_() if bias else None
+        y = F.conv2d(x, w, b)
+        y.backward(make(tuple(y.shape), torch.float32, 3).to(dtype).to("vk"))
+        h = hashlib.sha256()
+        for t in (y, x.grad, w.grad) + ((b.grad,) if bias else ()):
+            h.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        print(n, c, co, hw, dtype, h.hexdigest()[:16])
+print("ok")
+"""
+
+
+def test_conv1x1_bmm_same_bits():
+    # TORCH_VK_CONV1X1_BMM=1: 1 x 1 convolutions' forwards and input
+    # gradients by bmm with the weight repeated per sample, reading x in
+    # place (M265; by default on AMD's GPUs from 14 x 14); =0: the columns
+    # route. The same sums in the same order: the same bits, in every dtype.
+    # (TORCH_VK_BCAST_BMM=0 in both, so that Intel's broadcast product in
+    # place does not take them first.) A trace of the forward with 1 must
+    # show no copies of x or y: one move (the weight repeated), no im2col.
+    runs = {}
+    for mode in ("0", "1"):
+        env = dict(os.environ, TORCH_VK_CONV1X1_BMM=mode, TORCH_VK_BCAST_BMM="0")
+        out = subprocess.run([sys.executable, "-c", CONV1X1_BMM_SCRIPT % os.path.dirname(__file__)], env=env,
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert last_line(out.stdout) == "ok"
+        runs[mode] = out.stdout
+    assert runs["0"] == runs["1"], (runs["0"], runs["1"])
+    script = ("import sys, torch, torch.nn.functional as F, torch_vulkan as tv\n"
+              "x = torch.randn(2, 16, 20, 20).to('vk'); w = torch.randn(40, 16, 1, 1).to('vk')\n"
+              "tv.synchronize(); print('--', file=sys.stderr, flush=True)\n"
+              "F.conv2d(x, w); tv.synchronize()\n")
+    out = subprocess.run([sys.executable, "-c", script],
+                         env=dict(os.environ, TORCH_VK_CONV1X1_BMM="1", TORCH_VK_BCAST_BMM="0", TORCH_VK_TRACE="1"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    launches = [s for s in out.stderr.split("--\n", 1)[-1].splitlines() if s.startswith("[torch_vulkan] ")]
+    moves = [s for s in launches if " move_" in s]
+    assert launches and not any("im2col" in s for s in launches) and len(moves) <= 1, launches
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16,
                                    pytest.param(torch.float64, marks=pytest.mark.float64)], ids=str)
 def test_conv_pointwise_dtypes(dtype):
