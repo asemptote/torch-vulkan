@@ -79,6 +79,12 @@ struct Params
 [vk::constant_id(1)] const int HAS_W = 0;
 [vk::constant_id(2)] const int HAS_B = 0;
 [vk::constant_id(3)] const int ROWS = 0;
+// PARAMS (M277, with ROWS): each thread reads its values of w and b once,
+// before its rows, instead of on every row (the same values, so the same
+// bits); the host then gives each workgroup many rows. Only with ROWS up to
+// PMAX (at 16 the registers are too few).
+[vk::constant_id(4)] const int PARAMS = 0;
+static const uint PMAX = 8;
 
 static const uint KMAX = 16;  // (ROWS <= KMAX)
 
@@ -134,6 +140,10 @@ T reduce_sum(T v, uint tid)
 }
 
 T weight(uint j) { return HAS_W != 0 ? WLOAD(p.w[j]) : T(1); }
+// w[j] and b[j] for the thread's k-th value of a row (j = tid + k G): kept
+// (PARAMS) or read.
+#define WK(k, j) (PARAMS != 0 && k < PMAX ? wv[min(k, PMAX - 1)] : weight(j))
+#define BK(k, j) (PARAMS != 0 && k < PMAX ? bv[min(k, PMAX - 1)] : WLOAD(p.b[j]))
 
 [shader("compute")]
 [numthreads(G, 1, 1)]
@@ -141,6 +151,17 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
 {
     uint tid = tid3.x;
     T n = T(p.n);
+    // (PARAMS: the thread's values of w and b, for every row; 1 and 0 where
+    // absent or not kept)
+    T wv[PMAX], bv[PMAX];
+    [ForceUnroll]
+    for (uint k = 0; k < PMAX; k++)
+    {
+        uint j = tid + k * G;
+        bool in = PARAMS != 0 && k < uint(ROWS) && j < p.n;
+        wv[k] = in ? weight(j) : T(1);
+        bv[k] = in && HAS_B != 0 ? WLOAD(p.b[j]) : T(0);
+    }
     for (uint row = gid.x; row < p.m; row += p.ngroups)
     {
         uint base = row * p.n;
@@ -172,7 +193,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 {
                     uint j = tid + k * G;
                     if (k < uint(ROWS) && j < p.n)
-                        p.out[base + j] = STORE(xv[k] * rstd * weight(j));
+                        p.out[base + j] = STORE(xv[k] * rstd * WK(k, j));
                 }
             }
             else if (OP == LAYERNORM_RMS_BACKWARD)
@@ -184,7 +205,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 {
                     uint j = tid + k * G;
                     if (k < uint(ROWS) && j < p.n)
-                        ds += gv[k] * weight(j) * xv[k];
+                        ds += gv[k] * WK(k, j) * xv[k];
                 }
                 T bc = -reduce_sum(ds, tid) * rstd * rstd * rstd / n;
                 [ForceUnroll]
@@ -192,7 +213,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 {
                     uint j = tid + k * G;
                     if (k < uint(ROWS) && j < p.n)
-                        p.out[base + j] = STORE(rstd * gv[k] * weight(j) + bc * xv[k]);
+                        p.out[base + j] = STORE(rstd * gv[k] * WK(k, j) + bc * xv[k]);
                 }
             }
             else if (OP == LAYERNORM_FORWARD)
@@ -226,8 +247,8 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                     uint j = tid + k * G;
                     if (k < uint(ROWS) && j < p.n)
                     {
-                        T y = (xv[k] - mean) * rstd * weight(j);
-                        p.out[base + j] = STORE(HAS_B != 0 ? y + WLOAD(p.b[j]) : y);
+                        T y = (xv[k] - mean) * rstd * WK(k, j);
+                        p.out[base + j] = STORE(HAS_B != 0 ? y + BK(k, j) : y);
                     }
                 }
             }
@@ -241,7 +262,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                     uint j = tid + k * G;
                     if (k < uint(ROWS) && j < p.n)
                     {
-                        T gw = gv[k] * weight(j);
+                        T gw = gv[k] * WK(k, j);
                         ds += gw * xv[k];
                         db += gw;
                     }
@@ -255,7 +276,7 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
                 {
                     uint j = tid + k * G;
                     if (k < uint(ROWS) && j < p.n)
-                        p.out[base + j] = STORE(rstd * gv[k] * weight(j) + bc * xv[k] + cc);
+                        p.out[base + j] = STORE(rstd * gv[k] * WK(k, j) + bc * xv[k] + cc);
                 }
             }
             continue;
