@@ -486,6 +486,16 @@ double log_cr64(double x) { return cr64_log_k(x, 0); }
 
 // ---------------------------------------------------------------- x^y
 
+// pow's slow path: y ln x and e^t in triple-double. A call, not inlined: with
+// it inlined the fast path ran 4 times slower on the HD 530 (M288).
+[noinline] double pow_cr64_slow(double x, double y, double kf, int k)
+{
+    double3 lt = cr64_ln(x, true);
+    double3 tt3 = td_mul(double3(y, 0.0l, 0.0l), lt);
+    double3 rt = td_add(cr64_exp_reduce(tt3.x, kf, true), double3(tt3.y, tt3.z, 0.0l));
+    return cr64_exp_tail_slow(rt, k);
+}
+
 // x^y for finite x > 0 and finite y != 0 (#391, M288): e^(y ln x) with ln x
 // as a double-double (about 2^-78 relative) and y ln x = t as a double-double
 // (y exact): |t| <= 745 gives t within 2^-68 absolute, so the fast path's
@@ -517,10 +527,7 @@ double pow_cr64(double x, double y)
     bool ok;
     double res = cr64_round(double3(yv.x, yv.y, 0.0l), k >> 12, 5.42101086242752217e-20l, ok);  // 2^-64
     if (ok) return res;
-    double3 lt = cr64_ln(x, true);
-    double3 tt3 = td_mul(double3(y, 0.0l, 0.0l), lt);
-    double3 rt = td_add(cr64_exp_reduce(tt3.x, kf, true), double3(tt3.y, tt3.z, 0.0l));
-    return cr64_exp_tail_slow(rt, k);
+    return pow_cr64_slow(x, y, kf, k);
 }
 double log2_cr64(double x) { return cr64_log_k(x, 1); }
 double log10_cr64(double x) { return cr64_log_k(x, 2); }
