@@ -331,17 +331,19 @@ def test_processes(transport, world, asynchronous, tmp_path):
     assert fails == [""] * world, "\n".join(f"rank {r}: {f}" for r, f in enumerate(fails) if f)
 
 
-def _lost_peer_worker(rank, world, store_uri, result_dir, case):
+def _lost_peer_worker(rank, world, store_uri, result_dir, case, flags):
     """Rank 1 is late to an all-reduce ("late"), exits before making it
     ("lost"), or exits after DDP's set-up, so that rank 0's backward
     all-reduces its gradients alone ("ddp"). Rank 0 must be waited for,
     or fail with an error within the timeout, never hang or go on with
     unreduced values (the communication thread's error reaching wait():
-    #366 lost it)."""
+    #366 lost it). ``flags``: the shared-memory control words (docs/log/M259)
+    or the store's messages."""
     import time
 
     os.environ["TORCH_VK_DIST_TRANSPORT"] = "shm"
     os.environ["TORCH_VK_DIST_ASYNC"] = "1"
+    os.environ["TORCH_VK_DIST_SHM_FLAGS"] = flags
     out = ""
     try:
         import torch_vulkan  # noqa: F401
@@ -380,12 +382,13 @@ def _lost_peer_worker(rank, world, store_uri, result_dir, case):
         os._exit(0)  # (skip the group's teardown, which would wait for the lost rank)
 
 
+@pytest.mark.parametrize("flags", ["1", "0"])
 @pytest.mark.parametrize("case", ["late", "lost", "ddp"])
-def test_lost_or_late_peer(case, tmp_path):
+def test_lost_or_late_peer(case, flags, tmp_path):
     """A late peer is waited for; a peer that exits makes the other rank's
     all-reduce, or DDP's backward, raise within the timeout."""
     store = tmp_path / "store"
-    mp.spawn(_lost_peer_worker, args=(2, store.as_uri(), str(tmp_path), case), nprocs=2)
+    mp.spawn(_lost_peer_worker, args=(2, store.as_uri(), str(tmp_path), case, flags), nprocs=2)
     r0 = (tmp_path / "rank0.txt").read_text()
     if case == "late":
         assert r0 == "ok 3.0", r0

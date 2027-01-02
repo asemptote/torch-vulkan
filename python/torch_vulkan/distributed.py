@@ -262,12 +262,13 @@ class _HostCopies:
     device memory written by work that the batch ``value`` ends."""
 
     def __init__(self):
-        self._send, self._recv, self._written = {}, {}, {}
+        self._recv, self._written = {}, {}
 
-    def send(self, t, after):
-        """``t``'s bytes, in a CPU uint8 tensor kept for reuse, once the
-        batch ``after`` has finished, and the group's own earlier work
-        writing those bytes (an all-reduce of the same tensor, say)."""
+    def fill(self, t, after):
+        """A function that writes ``t``'s bytes into a CPU uint8 tensor
+        (the transport's buffer, shared memory say) once the batch
+        ``after`` has finished, and the group's own earlier work writing
+        those bytes (an all-reduce of the same tensor, say)."""
         n = t.numel() * t.element_size()
         lo, hi = t.data_ptr(), t.data_ptr() + n
         written = self._written.setdefault(t.device, [])
@@ -276,16 +277,16 @@ class _HostCopies:
         # for ends everything up to this one's: an entry for work submitted
         # by then is no longer needed)
         written[:] = [w for w in written if w[2] > after]
-        buf = self._send.get(n)
-        if buf is None:
-            buf = self._send[n] = torch.empty(n, dtype=torch.uint8)
-        _native.read_after(t.data_ptr(), buf.data_ptr(), n, wait)
-        return buf
+
+        def fill(buf):
+            _native.read_after(t.data_ptr(), buf.data_ptr(), n, wait)
+        return fill
 
     def recv(self, t, slot, data, used):
         """The bytes ``data`` (a CPU uint8 tensor) in a receive buffer for
         ``t``'s device, size and ``slot``, read as a tensor like ``t``; the
-        buffer is appended to ``used`` (for ``finished``)."""
+        buffer is appended to ``used`` (for ``finished``). ``data`` may be
+        the transport's own memory: it is copied before this returns."""
         n = t.numel() * t.element_size()
         ring = self._recv.setdefault((t.device, n, slot), [])
         if len(ring) < _RECV_RING:
@@ -332,6 +333,16 @@ class _GlooTransport:
         out = [torch.empty_like(data) for _ in range(self.world)]
         self.gloo.allgather([out], [data]).wait()
         return out
+
+    def allgather_with(self, nbytes, fill, use):
+        """``allgather`` of the ``nbytes`` bytes ``fill(buf)`` writes into
+        a CPU uint8 tensor; calls ``use(q, bytes)`` for each other rank q."""
+        data = torch.empty(nbytes, dtype=torch.uint8)
+        if nbytes:
+            fill(data)
+        for q, b in enumerate(self.allgather(data)):
+            if q != self.rank:
+                use(q, b)
 
     def broadcast(self, data, root, nbytes):
         buf = data if self.rank == root else torch.empty(nbytes, dtype=torch.uint8)
@@ -416,6 +427,35 @@ class _ShmTransport:
         self.gen = 0
         self.peers = {}  # rank -> SharedMemory, the segment it last named
         self.last = None  # the sequence number of my last message
+        self._timeout_s = (timeout.total_seconds() if isinstance(timeout, datetime.timedelta)
+                           else float(timeout))
+        # Each rank's control words, in a small segment of its own (words:
+        # 0 the sequence number + 1 of its last message, 1 its size, 2 its
+        # segment's generation, 3 + p rank p's acknowledgement of it),
+        # written with release and read with acquire ordering; or None to
+        # signal through the store (TORCH_VK_DIST_SHM_FLAGS=0). Rank 0
+        # decides, so that all agree.
+        self.ctrl = self.ctrl_peers = None
+        if rank == 0:
+            store.set("flags", "0" if os.environ.get("TORCH_VK_DIST_SHM_FLAGS", "").strip() == "0" else "1")
+        if store.get("flags").decode() == "1":
+            self.ctrl = self._control(rank, create=True)
+            store.set(f"ctrl/{rank}", "")
+            self._wait([f"ctrl/{p}" for p in range(world)])
+            self.ctrl_peers = {q: self._control(q) for q in range(world) if q != rank}
+
+    def _control(self, rank, create=False):
+        """Rank ``rank``'s control segment and an int64 view of its words."""
+        shm = _open_shm(f"tvk{self.tag}_{rank}_c", create=create, size=8 * (3 + self.world))
+        words = torch.frombuffer(shm.buf, dtype=torch.int64, count=3 + self.world)
+        if create:
+            words.zero_()
+        return shm, words
+
+    def _await(self, ptr, value, what):
+        if not _native.shm_wait_acquire(ptr, value, self._timeout_s):
+            raise RuntimeError(f"vk process group: {what} within {self._timeout_s:g} s "
+                               "(did a rank exit or stop?)")
 
     def _wait(self, keys):
         self.store.wait(keys, self.timeout)
@@ -429,13 +469,24 @@ class _ShmTransport:
             _unlink_shm(shm)
         self.gen += 1
         size = max(nbytes, 2 * (shm.size if shm is not None else 0), 1 << 20)
-        self.mine = _open_shm(f"tvk{self.tag}_{self.rank}_{self.gen}", create=True, size=size)
+        self.mine = _open_shm(self._name(self.rank, self.gen), create=True, size=size)
         return self.mine
+
+    def _name(self, rank, gen):
+        """The name of rank ``rank``'s segment of generation ``gen``."""
+        return f"tvk{self.tag}_{rank}_{gen}"
 
     def _retire(self):
         """Wait until every peer has read my previous message."""
         n = self.last
         if n is None:
+            return
+        if self.ctrl is not None:
+            w = self.ctrl[1]
+            for p in range(self.world):
+                if p != self.rank:
+                    self._await(w.data_ptr() + 8 * (3 + p), n + 1, f"rank {p} did not read message {n}")
+            self.last = None
             return
         keys = [f"{n}/ack/{self.rank}/{p}" for p in range(self.world) if p != self.rank]
         self._wait(keys)
@@ -446,53 +497,95 @@ class _ShmTransport:
                 pass
         self.last = None
 
-    def _exchange(self, data, read):
+    def _exchange(self, data, read, fill=None, use=None):
         """Post ``data`` (a list of CPU uint8 tensors, concatenated; or None),
         and read ``read(q)`` = None or (offset, nbytes) bytes of rank q's
-        message. Returns {q: bytes}."""
+        message. Returns {q: bytes}. With ``fill = (nbytes, f)``, the
+        message is what ``f(buf)`` writes into this rank's segment; with
+        ``use``, ``use(q, bytes)`` is given a view of rank q's segment
+        (valid only during the call) in place of a copy in the result."""
         n = self.seq
         self.seq += 1
         self._retire()
-        if data is not None:
-            total = sum(d.numel() for d in data)
-            shm = self._segment(total)
-            off = 0
-            for d in data:
-                if d.numel():
-                    torch.frombuffer(shm.buf, dtype=torch.uint8, count=d.numel(), offset=off).copy_(d)
-                off += d.numel()
-            self.store.set(f"{n}/msg/{self.rank}", f"{shm.name} {total}")
+        total = self._post(data, fill)
+        posted = data is not None or fill is not None
+        if self.ctrl is not None:
+            w = self.ctrl[1]
+            w[1], w[2] = total, self.gen if posted else 0
+            _native.shm_store_release(w.data_ptr(), n + 1)
         else:
-            self.store.set(f"{n}/msg/{self.rank}", "- 0")
+            self.store.set(f"{n}/msg/{self.rank}", f"{self.mine.name if posted else '-'} {total}")
         self.last = n
         got = {}
         for q in range(self.world):
             if q == self.rank:
                 continue
-            key = f"{n}/msg/{q}"
-            self._wait([key])
-            name, total = self.store.get(key).decode().split()
+            if self.ctrl is not None:
+                w = self.ctrl_peers[q][1]
+                self._await(w.data_ptr(), n + 1, f"rank {q} did not post message {n}")
+                total, gen = int(w[1]), int(w[2])
+                name = self._name(q, gen) if gen else "-"
+            else:
+                key = f"{n}/msg/{q}"
+                self._wait([key])
+                name, total = self.store.get(key).decode().split()
+                total = int(total)
             want = read(q)
             if want is not None and name != "-":
-                off, nbytes = want
-                if off + nbytes > int(total):
-                    raise RuntimeError("vk process group: ranks disagree on a message's size")
-                seg = self.peers.get(q)
-                if seg is None or seg.name.lstrip("/") != name.lstrip("/"):
-                    if seg is not None:
-                        seg.close()
-                    seg = self.peers[q] = _open_shm(name)
-                out = torch.empty(nbytes, dtype=torch.uint8)
-                if nbytes:
-                    out.copy_(torch.frombuffer(seg.buf, dtype=torch.uint8, count=nbytes, offset=off))
-                got[q] = out
-            self.store.set(f"{n}/ack/{q}/{self.rank}", "")
+                self._read(q, name, total, want, use, got)
+            if self.ctrl is not None:
+                _native.shm_store_release(w.data_ptr() + 8 * (3 + self.rank), n + 1)
+            else:
+                self.store.set(f"{n}/ack/{q}/{self.rank}", "")
         return got
+
+    def _post(self, data, fill):
+        """Writes this rank's message into its segment; returns its size."""
+        if fill is not None:
+            total, f = fill
+            shm = self._segment(total)
+            if total:
+                f(torch.frombuffer(shm.buf, dtype=torch.uint8, count=total))
+            return total
+        if data is None:
+            return 0
+        total = sum(d.numel() for d in data)
+        shm = self._segment(total)
+        off = 0
+        for d in data:
+            if d.numel():
+                torch.frombuffer(shm.buf, dtype=torch.uint8, count=d.numel(), offset=off).copy_(d)
+            off += d.numel()
+        return total
+
+    def _read(self, q, name, total, want, use, got):
+        off, nbytes = want
+        if off + nbytes > total:
+            raise RuntimeError("vk process group: ranks disagree on a message's size")
+        seg = self.peers.get(q)
+        if seg is None or seg.name.lstrip("/") != name.lstrip("/"):
+            if seg is not None:
+                seg.close()
+            seg = self.peers[q] = _open_shm(name)
+        if use is not None:
+            use(q, torch.frombuffer(seg.buf, dtype=torch.uint8, count=nbytes, offset=off)
+                if nbytes else torch.empty(0, dtype=torch.uint8))
+        else:
+            out = torch.empty(nbytes, dtype=torch.uint8)
+            if nbytes:
+                out.copy_(torch.frombuffer(seg.buf, dtype=torch.uint8, count=nbytes, offset=off))
+            got[q] = out
 
     def allgather(self, data):
         nbytes = data.numel()
         got = self._exchange([data], lambda q: (0, nbytes))
         return [data if r == self.rank else got[r] for r in range(self.world)]
+
+    def allgather_with(self, nbytes, fill, use):
+        """``allgather`` without staging copies: ``fill(buf)`` writes this
+        rank's ``nbytes`` bytes straight into its segment, and ``use(q,
+        bytes)`` reads rank q's straight from q's segment."""
+        self._exchange(None, lambda q: (0, nbytes), fill=(nbytes, fill), use=use)
 
     def broadcast(self, data, root, nbytes):
         if self.rank == root:
@@ -529,6 +622,21 @@ class _ShmTransport:
             except Exception:
                 pass
         self.peers = {}
+        controls = list((self.ctrl_peers or {}).values()) + ([self.ctrl] if self.ctrl else [])
+        mine = self.ctrl[0] if self.ctrl else None
+        shms = [shm for shm, _ in controls]
+        # (the int64 views pin the mappings: drop them before closing)
+        self.ctrl = self.ctrl_peers = controls = None
+        for shm in shms:
+            try:
+                shm.close()
+            except Exception:
+                pass
+        if mine is not None:
+            try:
+                _unlink_shm(mine)
+            except Exception:
+                pass
         if self.mine is not None:
             try:
                 self.mine.close()
@@ -689,9 +797,12 @@ class VkProcessGroup(dist.ProcessGroup):
                 if not _reduce_in_place(t, part, op, self._rank, self._world):
                     t.copy_(_reduce(self._parts(t, got), op, self._world))
                 continue
-            got = self._transport.allgather(self._copies.send(t, after))
-            used = []
-            part = lambda q: self._copies.recv(t, q, got[q], used)  # noqa: E731,B023
+            used, got = [], {}
+            nbytes = t.numel() * t.element_size()
+            self._transport.allgather_with(
+                nbytes, self._copies.fill(t, after),
+                lambda q, view: got.__setitem__(q, self._copies.recv(t, q, view, used)))  # noqa: B023
+            part = got.__getitem__
             if not _reduce_in_place(t, part, op, self._rank, self._world):
                 parts = [t if r == self._rank else part(r) for r in range(self._world)]
                 t.copy_(_reduce(parts, op, self._world))
