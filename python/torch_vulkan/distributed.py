@@ -59,16 +59,29 @@ def _done(result):
     return _create_work_from_future(fut)
 
 
+def _passthrough(fut):
+    return fut.wait()
+
+
 class _FutureWork(dist.Work):
     """The ``Work`` of a collective running on the communication thread:
     ``wait()`` raises the collective's error. (The ``Work`` that
     ``_create_work_from_future`` makes returns True from ``wait()`` even
     when its future failed, which would leave the tensors quietly
-    unreduced.)"""
+    unreduced.)
+
+    ``get_future()`` hands out a ``then()`` of the future rather than the
+    future itself. ``Future.set_exception`` keeps the error on the Python
+    side only: to C++ the future has completed with the exception object as
+    its value, and DDP's reducer, reading that value as the bucket's
+    tensors, crashed. A ``then()`` callback that raises fails its future in
+    C++, so the reducer's ``value()`` raises the collective's error instead,
+    as gloo's futures do (docs/log/M254)."""
 
     def __init__(self, fut):
         super().__init__()
         self._fut = fut
+        self._cfut = None
 
     def wait(self, timeout=None):
         self._fut.wait()  # (raises the future's error)
@@ -98,7 +111,9 @@ class _FutureWork(dist.Work):
         return self._fut.wait()
 
     def get_future(self):
-        return self._fut
+        if self._cfut is None:
+            self._cfut = self._fut.then(_passthrough)
+        return self._cfut
 
 
 def _red_op(op):
