@@ -73,5 +73,5 @@ Intel HD 530: the CPU-rounding, maths, element-wise, RNN and fusion tests
 (`test_cpu_rounding.py`, `test_math.py`, `test_elementwise.py`,
 `test_rnn.py`, `test_fusion.py`), 758 passed, 1 skipped; PyTorch's
 `test_unary_ufuncs.py -k "sigmoid or silu or gelu or logit"`, 579 passed,
-7 skipped. TESTNN AMD Radeon 680M: the same repository tests, 755 passed,
-4 skipped.
+7 skipped; `test_nn.py -k "gelu or silu or sigmoid"`, 14 passed, 7
+skipped. AMD Radeon 680M: the same repository tests, 755 passed, 4 skipped.
