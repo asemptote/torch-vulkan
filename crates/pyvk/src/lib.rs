@@ -100,6 +100,53 @@ extern "C" {
     fn vkt_locate(data: *const std::ffi::c_void, address: *mut u64, device: *mut i32) -> i32;
 }
 
+/// The 8-byte word at host address `ptr`, which must be 8-byte aligned.
+fn word(ptr: usize) -> PyResult<&'static std::sync::atomic::AtomicU64> {
+    if ptr == 0 || ptr % 8 != 0 {
+        return Err(PyRuntimeError::new_err("torch_vulkan: an atomic word needs an 8-byte aligned address"));
+    }
+    Ok(unsafe { &*(ptr as *const std::sync::atomic::AtomicU64) })
+}
+
+/// Stores `value` in the word at `ptr` (shared memory) with release
+/// ordering: every write this thread made before it is visible to a thread
+/// whose acquire load sees `value` (the vk process group's shared-memory
+/// flags: docs/log/M259).
+#[pyfunction]
+fn shm_store_release(ptr: usize, value: u64) -> PyResult<()> {
+    word(ptr)?.store(value, std::sync::atomic::Ordering::Release);
+    Ok(())
+}
+
+/// Waits until the word at `ptr` is at least `value`, loading it with
+/// acquire ordering: polled, then with sleeps growing to 100 us. False if
+/// `timeout_s` seconds pass first (a peer that died or is stuck).
+#[pyfunction]
+fn shm_wait_acquire(py: Python<'_>, ptr: usize, value: u64, timeout_s: f64) -> PyResult<bool> {
+    let w = word(ptr)?;
+    let limit = std::time::Duration::from_secs_f64(timeout_s.max(0.0));
+    Ok(py.detach(|| {
+        let start = std::time::Instant::now();
+        let mut pause = std::time::Duration::from_micros(1);
+        let mut spins = 0u32;
+        loop {
+            if w.load(std::sync::atomic::Ordering::Acquire) >= value {
+                return true;
+            }
+            if start.elapsed() >= limit {
+                return false;
+            }
+            if spins < 256 {
+                spins += 1;
+                std::hint::spin_loop();
+            } else {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(std::time::Duration::from_micros(100));
+            }
+        }
+    }))
+}
+
 /// The GPU address and runtime of vk data pointer `data`.
 fn locate(data: usize) -> PyResult<(u64, Arc<Runtime>)> {
     let (mut address, mut device) = (0u64, 0i32);
@@ -513,6 +560,8 @@ fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(flush_for, m)?)?;
     m.add_function(wrap_pyfunction!(read_after, m)?)?;
     m.add_function(wrap_pyfunction!(write_after, m)?)?;
+    m.add_function(wrap_pyfunction!(shm_store_release, m)?)?;
+    m.add_function(wrap_pyfunction!(shm_wait_acquire, m)?)?;
     m.add_function(wrap_pyfunction!(py_device_count, m)?)?;
     m.add_function(wrap_pyfunction!(py_current_device, m)?)?;
     m.add_function(wrap_pyfunction!(py_set_device, m)?)?;

@@ -3,6 +3,7 @@ on one device, each collective against values computed in rank order on one devi
 compared bit for bit; then DistributedDataParallel against one process
 averaging the same gradients."""
 
+import datetime
 import os
 import traceback
 
@@ -320,6 +321,57 @@ def test_processes(transport, world, asynchronous, tmp_path):
              nprocs=world)
     fails = [(tmp_path / f"rank{r}.txt").read_text() for r in range(world)]
     assert fails == [""] * world, "\n".join(f"rank {r}: {f}" for r, f in enumerate(fails) if f)
+
+
+def _lost_peer_worker(rank, world, store_uri, result_dir, flags, delay):
+    """Rank 1 is late by ``delay`` s to its all-reduce, or (delay None)
+    exits without making it; rank 0 must then fail within the timeout,
+    not hang."""
+    import time
+
+    os.environ["TORCH_VK_DIST_TRANSPORT"] = "shm"
+    os.environ["TORCH_VK_DIST_SHM_FLAGS"] = flags
+    out = ""
+    try:
+        import torch_vulkan  # noqa: F401
+
+        dist.init_process_group("vk", init_method=store_uri, rank=rank, world_size=world,
+                                timeout=datetime.timedelta(seconds=6))
+        x = torch.full((1000,), float(rank + 1), device="vk")
+        if rank == 1:
+            if delay is None:
+                os._exit(0)
+            time.sleep(delay)
+        start = time.monotonic()
+        try:
+            dist.all_reduce(x)
+            out = f"ok {x[0].item()}"
+        except Exception as e:  # noqa: BLE001
+            out = f"raised after {time.monotonic() - start:.1f} s: {e}"
+        if delay is not None:
+            dist.destroy_process_group()
+    except Exception:
+        out = traceback.format_exc()
+    with open(os.path.join(result_dir, f"rank{rank}.txt"), "w") as f:
+        f.write(out)
+    if delay is None:
+        os._exit(0)  # (skip the group's teardown, which would wait for the lost rank)
+
+
+@pytest.mark.parametrize("flags", ["1", "0"])
+@pytest.mark.parametrize("delay", [2.0, None])
+def test_lost_or_late_peer(flags, delay, tmp_path):
+    """A late peer is waited for; a peer that exits makes the other rank
+    fail with an error within the timeout (docs/log/M259)."""
+    store = tmp_path / "store"
+    mp.spawn(_lost_peer_worker, args=(2, store.as_uri(), str(tmp_path), flags, delay), nprocs=2)
+    r0 = (tmp_path / "rank0.txt").read_text()
+    if delay is not None:
+        assert r0 == "ok 3.0", r0
+        assert (tmp_path / "rank1.txt").read_text() == "ok 3.0"
+    else:
+        assert r0.startswith("raised after"), r0
+        assert float(r0.split()[2]) < 30, r0
 
 
 def test_backend_registered():
