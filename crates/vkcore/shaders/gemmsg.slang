@@ -105,6 +105,9 @@ struct Params
     int b_sk, b_sn, b_sb;
     int c_sm, c_sn, c_sb;
     int cin_sm, cin_sn, cin_sb;
+    uint seg;      // SEG: columns in segments of seg
+    int c_sseg;    // SEG: C's step between segments (its column step within one is c_sn)
+    int cin_sseg;  // SEG: Cin's
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -123,6 +126,20 @@ T param(slot64 bits)
 [vk::constant_id(2)] const int VEC = 0;  // B's block read in fours (M240)
 [vk::constant_id(3)] const int PREFETCH = 1;  // the next block's loads during this one's multiply-adds (M240)
 [vk::constant_id(4)] const int TILE = 0;  // with 16 lanes: MR x NR 4 x 4, 8 x 2 or 16 x 1 (M249)
+// C's (and Cin's) columns in segments of p.seg: column j at (j / seg) sseg +
+// (j % seg) sn, so that a convolution's product over the batch's positions,
+// j = n L + l, writes [N, Co, L] in place (M273). Only the stores move.
+[vk::constant_id(5)] const int SEG = 0;
+
+int col_offset(uint col, int sn, int sseg)
+{
+    if (SEG != 0)
+    {
+        uint q = col / p.seg;
+        return int(q) * sseg + int(col - q * p.seg) * sn;
+    }
+    return int(col) * sn;
+}
 
 #define WG 128
 // B's S x S NR block, within Vulkan's guaranteed 16 KiB of shared memory
@@ -348,8 +365,8 @@ void run<let S : int, let NR : int, let MR : int, let KM : int>(uint t, uint lan
             }
             T v = alpha * acc[i][j];
             if (USE_CIN != 0)  // beta == 0 must ignore Cin entirely (it may hold NaN)
-                v += beta * LD(p.cin[batch * p.cin_sb + int(row) * p.cin_sm + int(col) * p.cin_sn]);
-            p.c[batch * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = STO(v);
+                v += beta * LD(p.cin[batch * p.cin_sb + int(row) * p.cin_sm + col_offset(col, p.cin_sn, p.cin_sseg)]);
+            p.c[batch * p.c_sb + int(row) * p.c_sm + col_offset(col, p.c_sn, p.c_sseg)] = STO(v);
         }
     }
 }

@@ -1,5 +1,5 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos and atan
+cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos, atan, asin and acos
 (shaders/_cr32.slang, #54): a sample of inputs, the special values and the
 edges of the ranges, against the correctly rounded result (float64 rounded
 once, mpmath where float64 alone could round the wrong way).
@@ -50,6 +50,16 @@ def sample(fn, n=1 << 20, seed=0):
         k = rng.integers(1, 65, n // 8).astype(np.float32) / 64
         x = np.concatenate([x[np.isfinite(x)], unif(-10, 10, n // 4), unif(-2.0**-10, 2.0**-10, n // 8), k,
                             np.nextafter(k, np.float32(0)), (1 / k).astype(np.float32), unif(-1e8, 1e8, n // 8)])
+    elif fn in ("asin", "acos"):
+        # around 0 (asin's 2^-12 shortcut, acos's 2^-26), 1/2 (where 1 - a^2
+        # becomes exact), 1/sqrt 2 (where atan2's arguments swap), 1 (small
+        # sqrt(1 - a^2)), and the a with a / sqrt(1 - a^2) or its reciprocal at
+        # the table's steps k/64
+        c = rng.integers(1, 65, n // 8) / 64
+        k = np.concatenate([c / np.sqrt(1 + c * c), 1 / np.sqrt(1 + c * c)]).astype(np.float32)
+        x = np.concatenate([x[np.abs(x) <= 1], unif(-1, 1, n // 4), unif(-2.0**-10, 2.0**-10, n // 8),
+                            unif(-2.0**-24, 2.0**-24, n // 16), unif(0.49, 0.51, n // 16), unif(0.70, 0.72, n // 16),
+                            unif(0.9999, 1, n // 8), k, -np.nextafter(k, np.float32(0))])
     elif fn == "asinh":
         # around 0 (the 2^-12 shortcut), the switch to ln 2a at 2^12, and 2^40
         # (where 1/(4a^2) is dropped on the slow path)
@@ -81,7 +91,7 @@ def sample(fn, n=1 << 20, seed=0):
         x = np.concatenate([np.abs(x[np.isfinite(x) & (x != 0)]), unif(0.98, 1.02, n // 4),
                             (u[: n // 8] & 0x007fffff).view(np.float32)])  # subnormals
     keep = np.isfinite(x) & (x > (-1 if fn == "log1p" else 0) if fn.startswith("log") else True)
-    keep &= x >= 1 if fn == "acosh" else (np.abs(x) <= 1 if fn == "atanh" else True)
+    keep &= x >= 1 if fn == "acosh" else (np.abs(x) <= 1 if fn in ("atanh", "asin", "acos") else True)
     return x[keep]
 
 
@@ -95,6 +105,8 @@ TRIG_EDGES = [b + d | sign for b in (0x39800000, 0x3cc90fdb, 0x3d490fdb, 0x3f490
 LOG_EDGES = [0x00000001, 0x007fffff, 0x00800000, 0x7f7fffff, 0x3f7fffff, 0x3f800001, 0x3f7c0000, 0x3f820000,
              0x3f7bffff, 0x3f820001, 0x402df854, 0x3fc00000, 0x3fbfffff, 0x41200000, 0x42c80000, 0x4e6e6b28,
              0x00400000, 0x40000000, 0x3f000000]
+ACS_EDGES = [b + d | sign for b in (0x39800000, 0x32800000, 0x3f000000, 0x3f3504f3, 0x3f7fffff, 0x00000001)
+             for d in (-1, 0, 1) for sign in (0, 0x80000000) if (b, d) != (0x00000001, -1)] + [0x3f800000, 0xbf800000]
 EDGES = {
     "exp": [0x42b17217, 0x42b17218, 0xc2cff1b4, 0xc2cff1b5, 0xc2aeac4f, 0xc2aeac50, 0x33000000, 0xb3000000,
             0x33800000, 0xb3800000, 0x3f800000, 0xbf800000, 0x3f317218, 0x00000001, 0x80000001],
@@ -137,6 +149,10 @@ EDGES = {
     # 2^26 (the switch to pi/2) and around them, the extremes, either sign
     "atan": [b + d | sign for b in (0x39800000, 0x3c000000, 0x3f800000, 0x4c800000, 0x7f7fffff, 0x00000001)
              for d in (-1, 0, 1) for sign in (0, 0x80000000) if not (b, d) in ((0x00000001, -1), (0x7f7fffff, 1))],
+    # 2^-12 (asin's shortcut), 2^-26 (acos's), 1/2, 1/sqrt 2, the largest
+    # below 1 and 1, around them, subnormals, either sign
+    "asin": ACS_EDGES,
+    "acos": ACS_EDGES,
     # 2^-12 (the shortcut), 2^12 (the switch to ln 2a) and 2^40, around them,
     # 1, 2, the extremes, either sign
     "asinh": [b | sign for b in (0x39800000, 0x397fffff, 0x39800001, 0x45800000, 0x457fffff, 0x45800001, 0x53800000,
@@ -184,7 +200,7 @@ def test_special_values(fn):
 def test_float16_bfloat16_through_float32(fn):
     # the 16-bit ops evaluate the float32 function and round once more
     x = torch.linspace(1.01, 10, 1000) if fn == "acosh" else (
-        torch.linspace(-0.99, 0.99, 1000) if fn == "atanh" else torch.linspace(0.01, 10, 1000))
+        torch.linspace(-0.99, 0.99, 1000) if fn in ("atanh", "asin", "acos") else torch.linspace(0.01, 10, 1000))
     for dt in (torch.float16, torch.bfloat16):
         with on_gpu():
             got = getattr(torch, fn)(x.to(dt).to("vk")).cpu()

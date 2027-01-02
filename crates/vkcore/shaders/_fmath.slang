@@ -67,6 +67,9 @@ float m_hyp_cr(float x, int kind)
 [noinline] float m_trig_cr(float x, int kind) { return trig_cr32(x, kind); }
 // atan: correctly rounded for the op (M216); the fast m_atan stays
 [noinline] float m_atan_cr(float x) { return atan_cr32(x); }
+// asin (kind 0) and acos (1): correctly rounded for the ops (M217), one call
+// for the two; m_asin and m_acos stay for the backward and complex kernels
+[noinline] float m_acs_cr(float x, int kind) { return acs_cr32(x, kind); }
 // asinh (kind 0), acosh (1) and atanh (2): correctly rounded (M212), one
 // call for the three (M175); m_asinh, m_acosh and m_atanh stay
 [noinline] float m_ahyp_cr(float x, int kind) { return ahyp_cr32(x, kind); }
@@ -492,6 +495,7 @@ double m_sin(double x) { return sin64(x); }
 double m_cos(double x) { return cos64(x); }
 double m_trig_cr(double x, int kind) { return kind == 0 ? m_sin(x) : m_cos(x); }
 double m_atan_cr(double x) { return m_atan(x); }
+double m_acs_cr(double x, int kind) { return kind == 0 ? m_asin(x) : m_acos(x); }
 double m_tan(double x) { return tan64(x); }
 double m_asin(double x) { return asin64(x); }
 double m_acos(double x) { return acos64(x); }
