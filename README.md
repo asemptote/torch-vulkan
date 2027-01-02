@@ -290,8 +290,10 @@ The ones most often needed (all of them are in [docs/api.md](docs/api.md#environ
   of element-wise ops and the reductions after them only (docs/api.md).
 - **Several devices** (`TORCH_VK_DEVICE=0,1`, then `"vk:0"`, `"vk:1"`, ...)
   each have their own memory and queue, but copies between them go through
-  the host's memory, and `DataParallel` and `DistributedDataParallel` are
-  not supported (#252) (docs/api.md).
+  the host's memory, and `DataParallel` is not supported. For
+  `DistributedDataParallel`, one process per device, the `"vk"`
+  `torch.distributed` backend sums on the devices, but does not yet overlap
+  communication with the backward pass (#252) (docs/api.md).
 - **Tensors of 2^31 or more elements** are not supported (32-bit element
   offsets).
 - **Quantised tensors** are per-tensor affine only; per-channel quantised

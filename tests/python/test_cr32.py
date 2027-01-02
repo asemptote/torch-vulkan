@@ -1,9 +1,9 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh, asinh, acosh, atanh, erf, erfc, sin and cos (shaders/_cr32.slang,
-#54): a sample of inputs, the special values and the edges of the ranges,
-against the correctly rounded result (float64 rounded once, mpmath where
-float64 alone could round the wrong way). tools/dev/cr32_check.py checks
-every float32."""
+cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos and atan
+(shaders/_cr32.slang, #54): a sample of inputs, the special values and the
+edges of the ranges, against the correctly rounded result (float64 rounded
+once, mpmath where float64 alone could round the wrong way).
+tools/dev/cr32_check.py checks every float32."""
 
 import os
 import sys
@@ -44,6 +44,12 @@ def sample(fn, n=1 << 20, seed=0):
         near = (k * (np.pi / 64)).astype(np.float32)
         x = np.concatenate([x[np.isfinite(x)], unif(-10, 10, n // 4), unif(-2.0**-10, 2.0**-10, n // 8),
                             near, np.nextafter(near, np.float32(np.inf)), unif(-1e6, 1e6, n // 8)])
+    elif fn == "atan":
+        # around 0 (the 2^-12 shortcut), the table's steps k/64 and their
+        # reciprocals (atan's reduction above 1), 1, and up to the 2^26 switch
+        k = rng.integers(1, 65, n // 8).astype(np.float32) / 64
+        x = np.concatenate([x[np.isfinite(x)], unif(-10, 10, n // 4), unif(-2.0**-10, 2.0**-10, n // 8), k,
+                            np.nextafter(k, np.float32(0)), (1 / k).astype(np.float32), unif(-1e8, 1e8, n // 8)])
     elif fn == "asinh":
         # around 0 (the 2^-12 shortcut), the switch to ln 2a at 2^12, and 2^40
         # (where 1/(4a^2) is dropped on the slow path)
@@ -127,6 +133,10 @@ EDGES = {
     # (16367173 2^72), the extremes, either sign
     "sin": TRIG_EDGES,
     "cos": TRIG_EDGES,
+    # 2^-12 (the shortcut) and around it, 1/128 (the first table step), 1,
+    # 2^26 (the switch to pi/2) and around them, the extremes, either sign
+    "atan": [b + d | sign for b in (0x39800000, 0x3c000000, 0x3f800000, 0x4c800000, 0x7f7fffff, 0x00000001)
+             for d in (-1, 0, 1) for sign in (0, 0x80000000) if not (b, d) in ((0x00000001, -1), (0x7f7fffff, 1))],
     # 2^-12 (the shortcut), 2^12 (the switch to ln 2a) and 2^40, around them,
     # 1, 2, the extremes, either sign
     "asinh": [b | sign for b in (0x39800000, 0x397fffff, 0x39800001, 0x45800000, 0x457fffff, 0x45800001, 0x53800000,
