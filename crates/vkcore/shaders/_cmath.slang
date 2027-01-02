@@ -28,7 +28,7 @@ C c_neg_i_times(C z) { return C(z.y, -z.x); }  // -i z
 
 // x^2 + y^2 - 1 without the cancellation near the unit circle: the squares
 // as exact pairs (fma), their high parts and -1 summed exactly (two_sum),
-// then the low parts. About 2^-100 absolute in double (M290).
+// then the low parts. About 2^-100 absolute in double (M300).
 S c_abs2m1(S x, S y)
 {
     S hx = x * x, lx = fma(x, x, -hx);
@@ -51,7 +51,7 @@ C c_exp(C z)
 }
 
 // log|z| near |z| = 1 as log1p(x^2 + y^2 - 1) / 2: log of a rounded |z|
-// lost all relative accuracy there (M290).
+// lost all relative accuracy there (M300).
 C c_log(C z)
 {
     S x = abs(z.x), y = abs(z.y);
@@ -174,7 +174,7 @@ C c_asinh(C z)
         // Kahan: asinh z = -i asin(i z), and with u = i z, a = sqrt(1 - u) =
         // sqrt(1 + y - ix), b = sqrt(1 + u) = sqrt(1 - y + ix),
         // asin u = atan2(Re u, Re(a b)) + i asinh(Im(conj(a) b)). No
-        // log of a value near 1, so small z keeps its relative accuracy (M290).
+        // log of a value near 1, so small z keeps its relative accuracy (M300).
         C a = c_sqrt(C(S(1) + y, -x)), b = c_sqrt(C(S(1) - y, x));
         w = C(m_asinh(a.x * b.y - a.y * b.x), m_atan2(y, a.x * b.x - a.y * b.y));
     }
@@ -200,7 +200,7 @@ C c_acosh(C z)
     if (max(abs(x), abs(y)) > C_SQ_BIG)
         return C(LIT(0.6931471805599453) + m_log(cabs(z)), m_atan2(y, x));
     // Kahan: with a = sqrt(z - 1), b = sqrt(z + 1),
-    // acosh z = asinh(Re(conj(a) b)) + 2i atan2(Im a, Re b) (M290)
+    // acosh z = asinh(Re(conj(a) b)) + 2i atan2(Im a, Re b) (M300)
     C a = c_sqrt(C(x - S(1), y)), b = c_sqrt(C(x + S(1), y));
     C w = C(m_asinh(a.x * b.x + a.y * b.y), S(2) * m_atan2(a.y, b.x));
     return C(abs(w.x), c_copysign(abs(w.y), y));
@@ -221,7 +221,7 @@ C c_atanh(C z)
     }
     // On x >= 0 (atanh(-z) = -atanh(z)): Re = log1p(4x / ((1 - x)^2 + y^2)) / 4,
     // Im = atan2(2y, 1 - x^2 - y^2) / 2, with 1 - x^2 - y^2 from c_abs2m1. The
-    // difference of two log1p's lost small x against y, and near |z| = 1 (M290).
+    // difference of two log1p's lost small x against y, and near |z| = 1 (M300).
     S ax = abs(x), ay = abs(y);
     S re;
     if (ax == S(1) && ay < C_SQ_SMALL && ay > S(0))  // (y^2 underflows: log(4 / y^2) / 4)
@@ -242,7 +242,7 @@ C c_atan(C z) { return c_neg_i_times(c_atanh(c_i_times(z))); }  // atan z = -i a
 
 // Kahan: with a = sqrt(1 - z), b = sqrt(1 + z),
 // acos z = 2 atan2(Re a, Re b) + i asinh(Im(conj(b) a)); pi/2 - asin z
-// lost the real part near z = 1 (M290). Infinite, NaN and huge z keep it.
+// lost the real part near z = 1 (M300). Infinite, NaN and huge z keep it.
 C c_acos(C z)
 {
     S x = z.x, y = z.y;
