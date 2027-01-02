@@ -127,6 +127,8 @@ jobs:
 
       - name: Build the wheel
         run: |
+          df -h / /mnt || true; free -m; nproc; swapon --show || true
+          (while sleep 5; do echo "SAMPLE $(date +%T) $(free -m | awk '/Mem/{printf "used %s avail %s ", $3, $7} /Swap/{printf "swap %s ", $3}') $(df -m / | awk 'NR==2{printf "disk-free %sM ", $4}') top: $(ps -eo rss=,comm= --sort=-rss | head -6 | awk '{printf "%s:%dM ", $2, $1/1024}')"; done) &
           tools/ci/build_cache.sh restore ~/build-outputs
           maturin build --release --out dist --interpreter .venv/bin/python --compatibility linux --auditwheel skip
           tools/ci/build_cache.sh save ~/build-outputs
@@ -172,6 +174,8 @@ jobs:
 
       - name: Rust tests and lint
         run: |
+          df -h / /mnt || true; free -m; nproc; swapon --show || true
+          (while sleep 5; do echo "SAMPLE $(date +%T) $(free -m | awk '/Mem/{printf "used %s avail %s ", $3, $7} /Swap/{printf "swap %s ", $3}') $(df -m / | awk 'NR==2{printf "disk-free %sM ", $4}') top: $(ps -eo rss=,comm= --sort=-rss | head -6 | awk '{printf "%s:%dM ", $2, $1/1024}')"; done) &
           tools/ci/build_cache.sh restore ~/build-outputs
           cargo clippy --release --all-targets -- -D warnings
           cargo test --release -p vkcore
