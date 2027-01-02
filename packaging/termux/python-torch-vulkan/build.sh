@@ -63,7 +63,7 @@ termux_step_pre_configure() {
 
 termux_step_make() {
 	cargo build --release -p pyvk --target "$CARGO_TARGET_NAME" -j "$TERMUX_PKG_MAKE_PROCESSES"
-	cp "target/$CARGO_TARGET_NAME/release/lib_native.so" python/torch_vulkan/_native.abi3.so
+	cp "${CARGO_TARGET_DIR:-target}/$CARGO_TARGET_NAME/release/lib_native.so" python/torch_vulkan/_native.abi3.so
 
 	local torch_version
 	torch_version=$(sed -n "s/^__version__ = '\([^'+]*\).*/\1/p" "$TORCH_DIR/version.py")
