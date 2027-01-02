@@ -1,7 +1,11 @@
 """Packs a Termux build of torch-vulkan (tools/build-termux.sh) into a wheel
 that pip installs into Termux's Python:
 
-    python tools/termux_wheel.py [OUT_DIR]      (default: dist)
+    python tools/termux_wheel.py [OUT_DIR] [--platform PLATFORM]
+
+OUT_DIR defaults to dist. PLATFORM (e.g. `android-24-arm64_v8a`) is for a
+build on another machine, such as the Termux package recipe in
+packaging/termux; by default it is this Python's platform.
 
 It takes python/torch_vulkan as built (with `_native.abi3.so` and the
 `_build_info.py` that build-termux.sh writes) and names the wheel for this
@@ -31,9 +35,9 @@ PACKAGE = ROOT / "python" / "torch_vulkan"
 NATIVE = "_native.abi3.so"
 
 
-def platform_tag():
+def platform_tag(plat=None):
     # sysconfig gives "android-24-arm64_v8a" (API level 24: Termux's minimum).
-    plat = sysconfig.get_platform()
+    plat = plat or sysconfig.get_platform()
     assert plat.startswith("android-"), f"not Termux's Python: platform {plat!r}"
     return re.sub(r"[-.]", "_", plat)
 
@@ -44,7 +48,13 @@ def record_hash(data):
 
 
 def main():
-    out_dir = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ROOT / "dist")
+    args = sys.argv[1:]
+    plat = None
+    if "--platform" in args:
+        i = args.index("--platform")
+        plat = args[i + 1]
+        del args[i : i + 2]
+    out_dir = pathlib.Path(args[0] if args else ROOT / "dist")
     meta = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     version = meta["version"]
     native = PACKAGE / NATIVE
@@ -57,7 +67,7 @@ def main():
     # pyo3's abi3 floor (crates/pyvk/Cargo.toml: abi3-py311).
     cargo = (ROOT / "crates" / "pyvk" / "Cargo.toml").read_text()
     floor = re.search(r'"abi3-py3(\d+)"', cargo).group(1)
-    tag = f"cp3{floor}-abi3-{platform_tag()}"
+    tag = f"cp3{floor}-abi3-{platform_tag(plat)}"
     dist_info = f"torch_vulkan-{version}.dist-info"
 
     files = {}
@@ -82,6 +92,13 @@ def main():
         "Root-Is-Purelib: false\n"
         f"Tag: {tag}\n"
     ).encode()
+    # torch.compile finds backend="vk" and "vk_graphs" through these entry points.
+    groups = meta.get("entry-points", {})
+    if groups:
+        files[f"{dist_info}/entry_points.txt"] = "".join(
+            f"[{group}]\n" + "".join(f"{k} = {v}\n" for k, v in entries.items()) + "\n"
+            for group, entries in groups.items()
+        ).encode()
     for name in ("LICENSE", "LICENSE-APACHE", "LICENSE-MIT", "NOTICE"):
         files[f"{dist_info}/licenses/{name}"] = (ROOT / name).read_bytes()
     record = "".join(f"{n},{record_hash(d)},{len(d)}\n" for n, d in files.items())
