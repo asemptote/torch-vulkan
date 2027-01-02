@@ -849,6 +849,21 @@ float ahyp_cr32(float x, int kind)
     return kind != 1 && x < 0.0f ? -r : r;
 }
 
+// For the erf series' fast path (M285): y t for a float t, and a + b
+// without the exact sum of the low parts (Dekker's add: its error is about
+// 2^-47 of |a| + |b|, against ff_add's 2^-47 of |a + b|; in the series each
+// step's sum is dominated by the coefficient or damped by later powers of t)
+float2 ff_mul_f(float2 a, float b)
+{
+    float2 p = two_prod32(a.x, b);
+    return cr32_fast_two_sum(p.x, p.y + a.y * b);
+}
+float2 ff_add_fast(float2 a, float2 b)
+{
+    float2 s = two_sum32(a.x, b.x);
+    return cr32_fast_two_sum(s.x, s.y + (a.y + b.y));
+}
+
 // ---------------------------------------------------------------- erf
 
 // erf a for 0 <= a <= 3.9192 by its Taylor series at c = i/8, the nearest
@@ -898,7 +913,7 @@ float erf_cr32(float x)
         float2 y = float2(p, 0.0f);
         [ForceUnroll]
         for (int k = 5; k >= 0; k--)
-            y = ff_add(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul(y, float2(t, 0.0f)));
+            y = ff_add_fast(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul_f(y, t));
         r = cr32_round_any(y, 2.273736754e-13f, ok);  // 2^-42
         if (!ok)
         {
@@ -936,7 +951,7 @@ float2 cr32_erf_series(int b, float t)
     float2 y = float2(p, 0.0f);
     [ForceUnroll]
     for (int k = 5; k >= 0; k--)
-        y = ff_add(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul(y, float2(t, 0.0f)));
+        y = ff_add_fast(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul_f(y, t));
     return y;
 }
 
