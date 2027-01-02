@@ -159,8 +159,8 @@ jobs:
           EOF
 
   # Wheels for Termux on Android, built in Termux itself: the official
-  # termux-docker image on GitHub's arm64 runners (whose Neoverse N2 cores
-  # also run 32-bit ARM, so the arm image runs natively too), against
+  # termux-docker image on GitHub's arm64 runners (the arm image runs natively
+  # on cores that also run 32-bit ARM, else under QEMU's user mode), against
   # Termux's own python-torch, from the spirv job's kernels (Termux has no
   # slangc). See docs/log/M40-termux-packages.md.
   wheel-termux:
@@ -176,6 +176,23 @@ jobs:
         with:
           name: spirv
           path: spirv
+      - name: 32-bit ARM on this runner
+        id: aarch32
+        if: matrix.arch == 'arm'
+        run: |
+          lscpu | grep -i 'op-mode' || true
+          if lscpu | grep -q -i 'op-mode.*32-bit'; then
+            echo native=true >> "$GITHUB_OUTPUT"
+          else
+            echo "no 32-bit ARM on this CPU: the arm image runs under QEMU"
+            echo native=false >> "$GITHUB_OUTPUT"
+          fi
+      # Arm64 runners whose cores have no AArch32 cannot exec the arm image
+      # ("exec /entrypoint.sh: exec format error"): register QEMU for it.
+      - uses: docker/setup-qemu-action@v3
+        if: matrix.arch == 'arm' && steps.aarch32.outputs.native != 'true'
+        with:
+          platforms: arm
       - name: Docker settings for Termux
         run: |
           # 32-bit bionic keeps thread IDs in 16 bits (termux-docker's README).
