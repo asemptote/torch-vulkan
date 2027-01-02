@@ -186,7 +186,7 @@ float m_tanh(float x)
 }
 
 // 1 / (1 + e^-x), the division correctly rounded, as the CPU's (#54).
-float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + m_exp_cr(-x)); }  // (the exp op's e^-x, #54)
+float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + m_exp(-x)); }  // (the CPU's formula, with the ~1-ulp exp: M286)
 
 // Cephes' sinhf and coshf; e^|x| / 2 as (e^(|x|/2) / 2) e^(|x|/2) where e^|x| overflows.
 float m_sinh(float x)
