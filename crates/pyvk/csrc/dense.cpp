@@ -697,7 +697,9 @@ bool lu_small(int64_t batch, int64_t m, int64_t n) {
 // matrices of 33 or 48 rows were no faster, of 64 twice as fast). Not for
 // wider matrices, whose columns past the rows PANEL's route updates by
 // products, rounding differently from LANES's elimination of the whole
-// width. TORCH_VK_LU_LANES=0 never; =1 for every matrix of at most 64 rows
+// width. Not on AMD GPUs, where getrf_small was faster in 34 of 36 cases on
+// the 680M (1024 of 64 x 64: 5.7 ms against 20 in float32, 12 against 48
+// in float64). TORCH_VK_LU_LANES=0 never; =1 for every matrix of at most 64 rows
 // and columns, on any GPU.
 int lu_lanes_env() {
   static const int env = [] {
