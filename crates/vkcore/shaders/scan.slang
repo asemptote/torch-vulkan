@@ -9,19 +9,27 @@
 // A is T for floats and int64 for integers and bool (PyTorch's cumsum
 // dtype). OP: 0 sum, 1 prod.
 //
-// f16 and bf16 (PHASE 0 only): the input is read as 16 bits and scanned in
-// float32 (A float, as the CPU accumulates); `out` and the totals are float32,
-// and the host rounds them to 16 bits in its final copy. Before, the input
-// was widened to a float32 copy first (#161).
+// f16 and bf16: the input is read as 16 bits and scanned in float32 (A
+// float, as the CPU accumulates); `out` and the totals are float32. Before,
+// the input was widened to a float32 copy first (#161).
+//
+// FINAL (M268): the results also go to `fin`, of the output dtype Y (16 bits
+// for f16 and bf16, rounded once as cast.slang; else A), contiguous [rows, n]:
+// from PHASE 0 where a row is one chunk, else from PHASE 1 (every chunk, the
+// first as it is). The host's copy from `out` into the output is then not
+// needed; the values are the same.
 
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
 #include "_store16.slang"
 typedef S16 X;  // in
+typedef S16 Y;  // fin
 #define LOAD(v) load16(v)
+#define STOREY(v) store16(v)
 #else
 typedef T X;
 #define LOAD(v) (v)
+#define STOREY(v) (v)
 #endif
 
 #include "_int64.slang"  // (the i64 variant's T: _int64.slang)
@@ -33,6 +41,9 @@ typedef float A;
 typedef double A;
 #else
 typedef I64 A;  // (int64 in words: _int64.slang)
+#endif
+#if !defined(T_f16) && !defined(T_bf16)
+typedef A Y;
 #endif
 
 struct Params
@@ -46,8 +57,7 @@ struct Params
     uint n;         // 36  length of the scanned dim
     uint nchunks;   // 40
     uint ngroups;   // 44
-    uint _pad0;     // 48
-    uint _pad1;     // 52
+    Y* fin;         // 48  FINAL: the results, contiguous [rows, n]
     uint _pad2;     // 56
     uint _pad3;     // 60
     uint4 osz;      // 64  row dims: sizes, input strides
@@ -60,6 +70,7 @@ struct Params
 
 [vk::constant_id(0)] const int OP = 0;
 [vk::constant_id(1)] const int PHASE = 0;
+[vk::constant_id(2)] const int FINAL = 0;
 
 static const uint WG = 256;
 static const uint ITEMS = 4;
@@ -94,6 +105,20 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         uint c = w % p.nchunks;
         uint first = c * CHUNK + tid.x * ITEMS;
 
+        if (PHASE == 1 && FINAL != 0)  // add the scanned chunk totals, into fin
+        {
+            A carry = p.totals[row * p.nchunks + max(c, 1u) - 1];  // (in range also where not taken)
+            for (uint k = 0; k < ITEMS; k++)
+            {
+                uint i = first + k;
+                if (i < p.n)
+                {
+                    A v = p.out[row * p.n + i];
+                    p.fin[row * p.n + i] = STOREY(c > 0 ? combine(carry, v) : v);
+                }
+            }
+            continue;
+        }
         if (PHASE == 1)  // add the scanned chunk totals
         {
             if (c > 0)
@@ -144,7 +169,12 @@ void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
         {
             uint i = first + k;
             if (i < p.n)
-                p.out[row * p.n + i] = combine(prefix, items[k]);
+            {
+                if (FINAL != 0)
+                    p.fin[row * p.n + i] = STOREY(combine(prefix, items[k]));
+                else
+                    p.out[row * p.n + i] = combine(prefix, items[k]);
+            }
         }
         if (tid.x == WG - 1 && p.nchunks > 1)
             p.totals[w] = s[cur][WG - 1];
