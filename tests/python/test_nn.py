@@ -2747,9 +2747,12 @@ torch.manual_seed(0)
 h, digests = hashlib.sha1(), []
 dtypes = [torch.float32, torch.float16, torch.bfloat16] + ([torch.float64] if tv._native.capabilities() & 1 else [])
 for dtype in dtypes:
-    for n in [1, 3, 255, 256, 257, 511, 512, 513, 777, 1023, 1024, 1025, 2047, 2048, 2049, 3001, 4095, 4096, 4097,
-              5000]:
-        m = 5 if n < 2048 else 3
+    # (and rows enough that a workgroup takes several: 256 workgroups where
+    # the weight and bias are kept, M277)
+    for m, n in [(5 if n < 2048 else 3, n) for n in [1, 3, 255, 256, 257, 511, 512, 513, 777, 1023, 1024, 1025, 2047,
+                                                     2048, 2049, 3001, 4095, 4096, 4097, 5000]] + [(777, 100),
+                                                                                                    (600, 1000),
+                                                                                                    (300, 2048)]:
         x = (torch.randn(m, n) * 3 + 1).to(dtype)
         x[0, :: max(1, n // 7)] = 0.0
         g = torch.randn(m, n).to(dtype)
@@ -2777,7 +2780,8 @@ print(" ".join(digests))
 def test_norm_rows_in_registers_and_subgroup_sums_same_bits():
     # Layer norm and RMS norm with each thread's values of a row kept in
     # registers, read once (TORCH_VK_NORM_ROWS=1, layernorm.slang's ROWS;
-    # M275), and with the row sums' steps below the subgroup size taken by
+    # M275; up to 8 values a thread with the weight and bias read once for
+    # all of a workgroup's rows, M277), and with the row sums' steps below the subgroup size taken by
     # subgroup shuffles (TORCH_VK_NORM_SG=1, layernormsg.slang, for rows of
     # up to 3072 values; M276), both on by default on Intel, give the same bits as the passes over memory
     # and the sums in shared memory (both =0), alone and together: forward
