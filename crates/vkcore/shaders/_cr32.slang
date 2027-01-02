@@ -221,16 +221,29 @@ float2 cr32_exp_q(float2 r)
     return ff_add(r, ff_mul(ff_mul(r, r), two_sum32(0.5f, t)));
 }
 
-// 2^(j/64 + e) e^r for r = hi + lo (the fast path), with Ziv's test
-float cr32_exp_tail(float2 r, int j, int e, out bool ok)
+// M284's fast path, shared (M287): x = k ln2/256 + r, r as rh + rl with
+// |r| <= ln2/512 (plus a little, for erfc's x^2 low part); k as a float
+float2 cr32_exp256_reduce(float x, float kf)
 {
-    float2 q = cr32_exp_q(r);
-    // y = T (1 + q) = T + T q, T = 2^(j/64) to 2^-48
-    float2 tj = cr32_f2(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1]);
-    float2 tq = ff_mul(tj, q);
-    float2 y = two_sum32(tj.x, tq.x);
-    y = cr32_fast_two_sum(y.x, (y.y + tq.y) + tj.y);
-    return cr32_round(float3(y.x, y.y, 0.0f), e, 2.273736754e-13f, ok);  // 2^-42
+    float a = x - kf * cr32_f(CR32_EXP256_C[0]);  // exact: C1 has 8 bits, |k| < 2^16
+    float2 p2 = two_prod32(kf, cr32_f(CR32_EXP256_C[1]));
+    float2 s = two_sum32(a, -p2.x);
+    return two_sum32(s.x, (s.y - p2.y) - kf * cr32_f(CR32_EXP256_C[2]));
+}
+
+// 2^(j/256) e^r as a normalised hi + lo, within 2^-41.8 relative (emulated on
+// a sample; M284): e^r = 1 + q, q = rh + (rl (1 + rh) + rh^2 (1/2 + rh/6 +
+// rh^2/24)), the second part in float (under 2^-19), T = 2^(j/256) as hi +
+// lo, T rh exact
+float2 cr32_exp256_y(float2 r, int j)
+{
+    float rh = r.x;
+    float p = rh * rh * (0.5f + rh * (0.166666672f + rh * 0.0416666679f));
+    float ql = (r.y + r.y * rh) + p;
+    float th = cr32_f(CR32_EXP256[2 * j]), tl = cr32_f(CR32_EXP256[2 * j + 1]);
+    float2 ph = two_prod32(th, rh);
+    float yh = th + ph.x;  // (|ph| < th: exact error below)
+    return cr32_fast_two_sum(yh, (ph.x - (yh - th)) + (ph.y + (th * ql + (tl + tl * rh))));
 }
 
 float exp_cr32(float x)
@@ -244,18 +257,8 @@ float exp_cr32(float x)
     // the second part in float (under 2^-19), and T = 2^(j/256) as hi + lo.
     float kf = floor(x * cr32_f(CR32_EXP256_C[3]) + 0.5f);
     int k = int(kf);
-    int j = k & 255, e = k >> 8;
-    float a = x - kf * cr32_f(CR32_EXP256_C[0]);  // exact: C1 has 8 bits, |k| < 2^16
-    float2 p2 = two_prod32(kf, cr32_f(CR32_EXP256_C[1]));
-    float2 s = two_sum32(a, -p2.x);
-    float2 r = two_sum32(s.x, (s.y - p2.y) - kf * cr32_f(CR32_EXP256_C[2]));
-    float rh = r.x;
-    float p = rh * rh * (0.5f + rh * (0.166666672f + rh * 0.0416666679f));
-    float ql = (r.y + r.y * rh) + p;
-    float th = cr32_f(CR32_EXP256[2 * j]), tl = cr32_f(CR32_EXP256[2 * j + 1]);
-    float2 ph = two_prod32(th, rh);
-    float yh = th + ph.x;  // (|ph| < th: exact error below)
-    float2 y = cr32_fast_two_sum(yh, (ph.x - (yh - th)) + (ph.y + (th * ql + (tl + tl * rh))));
+    float2 y = cr32_exp256_y(cr32_exp256_reduce(x, kf), k & 255);
+    int e = k >> 8;
     bool ok;
     float res = cr32_round(float3(y.x, y.y, 0.0f), e, 9.094947018e-13f, ok);  // 2^-40 (the subnormal case needs y normalised)
     if (ok) return res;
@@ -272,17 +275,25 @@ float exp2_cr32(float x)
     if (x >= 128.0f) return f32_inf();
     if (x <= -150.0f) return 0.0f;  // (2^-150 is half of 2^-149: to even)
     if (abs(x) < 2.98023223876953125e-8f) return 1.0f;  // |x| < 2^-25
+    float3 l = cr32_f3(CR32_LN2_T[0], CR32_LN2_T[1], CR32_LN2_T[2]);
+    bool ok;
+    {
+        // fast path (M287): 2^(k/256) e^(r ln2), r = x - k/256 exact (|r| <= 2^-9)
+        float kf = floor(x * 256.0f + 0.5f);
+        int k = int(kf);
+        float r = x - kf * 0.00390625f;
+        if (r == 0.0f && (k & 255) == 0)  // 2^e, exact (normal or subnormal)
+            return cr32_round(float3(1.0f, 0.0f, 0.0f), k >> 8, 0.0f, ok);
+        float2 p = two_prod32(r, l.x);
+        float2 y = cr32_exp256_y(cr32_fast_two_sum(p.x, p.y + r * l.y), k & 255);
+        float res = cr32_round(float3(y.x, y.y, 0.0f), k >> 8, 9.094947018e-13f, ok);  // 2^-40
+        if (ok) return res;
+    }
     float kf = floor(x * 64.0f + 0.5f);
     int k = int(kf);
     int j = k & 63, e = k >> 6;
     float r = x - kf * 0.015625f;  // exact (|r| <= 1/128, a multiple of x's ulp)
-    bool ok;
-    if (r == 0.0f && j == 0)  // 2^e, exact (normal or subnormal)
-        return cr32_round(float3(1.0f, 0.0f, 0.0f), e, 0.0f, ok);
-    float3 l = cr32_f3(CR32_LN2_T[0], CR32_LN2_T[1], CR32_LN2_T[2]);
     float2 p = two_prod32(r, l.x);
-    float res = cr32_exp_tail(cr32_fast_two_sum(p.x, p.y + r * l.y), j, e, ok);
-    if (ok) return res;
     float2 q = two_prod32(r, l.y);
     float3 rt = tf_add(float3(p.x, p.y, 0.0f), float3(q.x, q.y, r * l.z));
     return cr32_exp_tail_slow(rt, j, e);
@@ -588,13 +599,19 @@ float3 cr32_expm1_tf(float x)
 // value of e^a / 2 within 2^-50 of a rounding boundary is not ruled out.
 float cr32_exp_half(float a, float sgn)
 {
+    bool ok;
+    {
+        // fast path on M284's (M287)
+        float kf = floor(a * cr32_f(CR32_EXP256_C[3]) + 0.5f);
+        int k = int(kf);
+        float2 y = cr32_exp256_y(cr32_exp256_reduce(a, kf), k & 255);
+        float res = cr32_round(float3(y.x, y.y, 0.0f), (k >> 8) - 1, 9.094947018e-13f, ok);  // 2^-40
+        if (ok) return res;
+    }
     float kf = floor(a * cr32_f(CR32_EXP_INV) + 0.5f);
     int k = int(kf);
     int j = k & 63, e = k >> 6;  // e in [25, 129]
     float3 rt;
-    bool ok;
-    float res = cr32_exp_tail(cr32_exp_reduce(a, kf, rt, false), j, e - 1, ok);
-    if (ok) return res;
     cr32_exp_reduce(a, kf, rt, true);
     float3 t = cr32_f3(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1], CR32_EXP_T[3 * j + 2]);
     float3 y = tf_mul(t, cr32_exp_w(rt));
@@ -1024,27 +1041,20 @@ float erfc_cr32(float x)
     int e = 0;
     if (big)
     {
-        // e^(-x^2) = 2^(j/64 + e) e^r, -x^2 = -(s.x + s.y) = k ln2/64 + r
+        // e^(-x^2) = 2^(j/256 + e) e^r, -x^2 = -(s.x + s.y) = k ln2/256 + r (M287:
+        // M284's fast path; x^2 < 102, so |k| < 2^16)
         float2 s = two_prod32(x, x);
-        float kf = floor(-s.x * cr32_f(CR32_EXP_INV) + 0.5f);
+        float kf = floor(-s.x * cr32_f(CR32_EXP256_C[3]) + 0.5f);
         int k = int(kf);
-        int j = k & 63;
-        e = k >> 6;
-        float ar = -s.x - kf * cr32_f(CR32_EXP_C[0]);  // exact, as in cr32_exp_reduce (x^2 < 102, |k| < 2^14)
-        float2 p2 = two_prod32(kf, cr32_f(CR32_EXP_C[1]));
-        float2 r = ff_add(two_sum32(ar, -p2.x), two_sum32(-s.y, -p2.y - kf * cr32_f(CR32_EXP_C[2])));
-        float2 q = cr32_exp_q(r);
-        // T (1 + q) = T + T q, T = 2^(j/64) to 2^-48, as in cr32_exp_tail
-        float2 tj = cr32_f2(CR32_EXP_T[3 * j], CR32_EXP_T[3 * j + 1]);
-        float2 tq = ff_mul(tj, q);
-        float2 ye = two_sum32(tj.x, tq.x);
-        ye = cr32_fast_two_sum(ye.x, (ye.y + tq.y) + tj.y);
-        y = ff_mul(y, ye);
+        e = k >> 8;
+        float2 r = cr32_exp256_reduce(-s.x, kf);
+        y = ff_mul(y, cr32_exp256_y(ff_add(r, float2(-s.y, 0.0f)), k & 255));
     }
     else
         y = ff_add(float2(1.0f, 0.0f), x < 0.0f ? y : -y);
     bool ok;
-    float r = cr32_round(cr32_norm(float3(y.x, y.y, 0.0f), e), e, 2.273736754e-13f, ok);  // 2^-42
+    // (2^-40 with e^(-x^2), as exp's fast path; 2^-42 without)
+    float r = cr32_round(cr32_norm(float3(y.x, y.y, 0.0f), e), e, big ? 9.094947018e-13f : 2.273736754e-13f, ok);
     if (!ok)
     {
         float3 yt = cr32_erf_series3(b, t);
