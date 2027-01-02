@@ -764,16 +764,6 @@ bool lu_tall(at::ScalarType t) {
   return vkt_kernel_subgroup_size(name.c_str()) > 0;
 }
 
-// The tallest panel getrf_tall takes: kTallRows, or TORCH_VK_LU_TALL_ROWS=n
-// (at most kTallRows).
-int64_t lu_tall_rows() {
-  static const int64_t n = [] {
-    const char* e = std::getenv("TORCH_VK_LU_TALL_ROWS");
-    return std::min<int64_t>(e != nullptr && *e != '\0' ? std::atoll(e) : kTallRows, kTallRows);
-  }();
-  return n;
-}
-
 struct Lu {
   at::Tensor lu;     // [B, m, n]
   at::Tensor piv;    // [B, min(m, n)] int32, 1-based
@@ -862,7 +852,7 @@ void lu_factor_into(const Lu& r, bool pivot) {
     uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows * chunks - 1) / (kGetrfRows * chunks));
     if (m - k <= std::min<int64_t>(lu_panel_rows(), B >= 4 ? 256 : 128)) {
       dispatch(kernel, {op::GETRF_PANEL, unit}, g, 1u, bz);
-    } else if (m - k <= lu_tall_rows() && lu_tall(a.scalar_type())) {
+    } else if (m - k <= kTallRows && lu_tall(a.scalar_type())) {
       GetrfTallParams tp{g.a, g.piv, g.info, g.rows, g.ld, g.sa, g.k, g.b, g.spiv};
       uint32_t rowq = m - k <= 256 ? 1u : m - k <= 512 ? 2u : 4u;
       dispatch(std::string("getrf_tall_") + dtype_label(a.scalar_type()), {unit, rowq}, tp, 1u, bz);
@@ -3136,14 +3126,10 @@ bool eig_packed(int64_t n, int64_t batch) {
 }
 
 // The shifts a chain takes on an unreduced block of N rows (even; at most
-// N / 4, so that the chain fits its windows; TORCH_VK_EIG_SHIFTS caps it).
+// N / 4, so that the chain fits its windows, and 32: APPLY's tile holds a
+// window of 4 m + 4 = 132 rows).
 int64_t eig_shift_count(int64_t N) {
-  static const int64_t cap = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_SHIFTS");
-    // (at most 32: APPLY's tile holds a window of 4 m + 4 = 132 rows)
-    return e == nullptr || *e == '\0' ? int64_t(32) : std::clamp<int64_t>(std::atoll(e), 2, 32);
-  }();
-  int64_t m = std::min<int64_t>({cap, N / 4, std::max<int64_t>(N / 16, 4)});
+  int64_t m = std::min<int64_t>({32, N / 4, std::max<int64_t>(N / 16, 4)});
   return std::max<int64_t>(m - m % 2, 2);
 }
 

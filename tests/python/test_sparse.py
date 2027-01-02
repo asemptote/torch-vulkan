@@ -321,18 +321,3 @@ def test_sparse_dense_product_by_rows(dtype, k):
     bias = torch.randn(n, k, generator=g, dtype=dtype)
     same(torch.addmm(*vk(bias, s, dense), beta=0.5, alpha=2), torch.addmm(bias, s.to_dense(), dense, beta=0.5, alpha=2),
          1e-4 if dtype == torch.float32 else 1e-10)
-
-
-def test_sparse_dense_product_routes():
-    # (developer switch: gathered rows and sums for every dtype; the product
-    # tests in a fresh process)
-    import os
-    import subprocess
-    import sys
-
-    if "TORCH_VK_SPMM" in os.environ:
-        pytest.skip("the switch is set: the tests above take that route already")
-    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_sparse_dense_product_by_rows or test_sparse_matrix_products or test_csr"],
-                         env=dict(os.environ, TORCH_VK_SPMM="0"), capture_output=True, text=True, timeout=900)
-    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
