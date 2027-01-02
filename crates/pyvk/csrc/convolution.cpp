@@ -142,6 +142,21 @@ bool im2col_rows(const at::Tensor& x, const at::Tensor& rows, int64_t rs, const 
   return true;
 }
 
+// Whether conv_forward's batched product over im2col columns writes its
+// result as [N, Co, L] in place (gemmsg.slang's SEG, M273), rather than
+// [Co, N L] and a transposing copy: by default on Intel, where the copy took
+// 2-3% of ResNet-18's training step on the HD 530. TORCH_VK_CONV_SEG=0 or 1
+// forces it (the same bits either way).
+bool conv_segmented_store() {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_CONV_SEG");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return intel;
+}
+
 // shaders/conv4s.slang's Params.
 struct Conv4sParams {
   uint64_t x, w, y, bias;
@@ -1394,6 +1409,15 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
   }
   at::Tensor wg = w.reshape({groups, Cog, Cg * Kp});
   at::Tensor cg = rows.view({groups, Cg * Kp, NL8}).narrow(2, 0, NL);
+  if (groups == 1 && conv_segmented_store()) {
+    // (the product written as [N, Co, L] in place, without the copy below:
+    // the same launch and bits, M273)
+    at::Tensor y = at::empty({N, Co, L}, x.options()), cin;
+    if (bias.has_value() && bias->defined()) cin = bias->view({1, Co, 1}).expand({1, Co, NL});
+    if (gemmsg_segmented(wg, cg, y, cin.defined() ? &cin : nullptr, 1.0)) {
+      return y.view(out_shape);
+    }
+  }
   at::Tensor y = bias.has_value() && bias->defined()
                      ? at::baddbmm(bias->view({groups, Cog, 1}).expand({groups, Cog, NL}), wg, cg)
                      : at::bmm(wg, cg);
