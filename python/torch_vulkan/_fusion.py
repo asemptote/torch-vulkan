@@ -53,11 +53,10 @@ MIN_ROWS = 32  # (fewer rows than this: the reduction stays its own kernel)
 
 aten = torch.ops.aten
 
-# The kernel the fused ops run (csrc/fusion.cpp; docs/log/M208, M250): 0
-# the device's own choice (specialised to each program by vkcore on AMD
-# and Intel GPUs, interpreting it elsewhere; TORCH_VK_FUSED_SPEC), 1 the
-# interpreter, 2 the
-# kernel the driver specialises, 3 the one vkcore specialises (slots).
+# The kernel the fused ops run (csrc/fusion.cpp; docs/log/M250): 0 the
+# device's own choice (specialised to each program by vkcore on AMD and
+# Intel GPUs, interpreting it elsewhere; TORCH_VK_FUSED_SPEC), 1 the
+# interpreter, 3 the one vkcore specialises (slots).
 # Read when a graph is fused (tests set it).
 KERNEL = 0
 
@@ -875,35 +874,13 @@ def _compiler(gm, example_inputs):
     return make_boxed_func(gm.forward)
 
 
-# PCI vendor IDs of GPUs where fused kernels are slower than the ops they
-# replace, so backend "vk" runs the graph's ops as they are: none now.
-# Intel's were (docs/log/M198: the HD 530 ran GPT-2's GELU three to five
-# times slower with the interpreter) until the kernels vkcore specialises
-# to each program (M250), two to three and a half times faster than eager.
-_EAGER_VENDORS = set()
-
-
 def fusion_pays(example_inputs=()):
-    """Whether backend "vk" fuses on the device of the graph whose inputs are
-    `example_inputs` (the first "vk" tensor's device, else the current one):
-    unless its vendor is in _EAGER_VENDORS (none now). ``TORCH_VK_FUSION=1``
-    fuses on every device, ``TORCH_VK_FUSION=0`` on none."""
-    env = os.environ.get("TORCH_VK_FUSION", "")
-    if env in ("0", "1"):
-        return env == "1"
-    index = None
-    for t in example_inputs:
-        if isinstance(t, torch.Tensor) and t.device.type == "vk":
-            index = t.device.index
-            break
-    current = _native.current_device()
-    if index is None or index == current:
-        return _native.vendor_id() not in _EAGER_VENDORS
-    _native.set_device(index)
-    try:
-        return _native.vendor_id() not in _EAGER_VENDORS
-    finally:
-        _native.set_device(current)
+    """Whether backend "vk" fuses the graph whose inputs are
+    `example_inputs`: on every device, unless ``TORCH_VK_FUSION=0``. (Intel
+    GPUs ran the graph's ops as they are until the kernels vkcore
+    specialises to each program, docs/log/M198 and M250; no device does
+    now, so `example_inputs` no longer matters.)"""
+    return os.environ.get("TORCH_VK_FUSION", "") != "0"
 
 
 def vk(gm, example_inputs):
