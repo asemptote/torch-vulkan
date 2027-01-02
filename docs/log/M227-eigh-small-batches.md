@@ -115,7 +115,21 @@ past the matrix, is now kept in range as a precaution (Slang emits it
 under a branch, so it did not run), and `test_eigh_reduce_small` adds
 batches of 13, 257 and 301.
 
-AMD iGPU (680M): tests and timings with PACKED off still to come.
+The cause, confirmed: one run of `eigh` of 5 matrices of 17 rows in
+float32 on the 680M, traced (`TORCH_VK_TRACE=1`), with PACKED forced on
+and SMALL off (`TORCH_VK_EIGH_QL_PACKED=1 TORCH_VK_EIGH_REDUCE_SMALL=0`),
+lost the device in its first QL dispatch: the reduction by panels
+(`latrd`) and its copies ran, and the last kernel recorded was
+`tridiag_f32 [2, 1] grid 1x1x1`, op 2 being PACKED, one workgroup for
+the five matrices. SMALL took no part in it. The run with SMALL alone
+was not made, to spare the GPU a second loss.
+
+AMD iGPU (680M), PACKED off: `every_kernel_builds` under validation and
+the eigh tests pass (98 passed, 12 skipped). Timings, quiet, a fresh
+process each, two rounds, 1024 matrices of 64 rows: float64 306 to 310 ms
+by panels, 272 to 273 with SMALL; float32 119 to 121 by panels, 92
+with SMALL. (An earlier float64 run, 650 against 850 ms, was taken while
+that GPU's fast memory had run out, M266, and is not counted.)
 
 ## Tests
 
