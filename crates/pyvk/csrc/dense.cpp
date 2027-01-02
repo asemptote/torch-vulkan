@@ -1099,13 +1099,23 @@ int64_t qr_groups(int64_t batch) {
 // The whole QR of matrices of at most 64 rows and 64 columns in one dispatch
 // (geqrf.slang's SMALL: unblocked, as geqr2; 64 lanes a matrix, four
 // matrices a workgroup), else panels over many workgroups and products
-// (TORCH_VK_QR_SMALL=0: never; M228).
-bool qr_small(int64_t m, int64_t n) {
-  static const bool on = [] {
+// (TORCH_VK_QR_SMALL=0: never; M228). On AMD GPUs, not for batches of
+// matrices of 48 columns or more that give the panels at least 2^15
+// columns in all: there the panels keep the GPU busy, and SMALL's one
+// workgroup per four matrices was slower (the AMD iGPU, float32: 1024 of
+// 64 x 64 47 ms against 41 by panels, 512 of them 24 against 22; float64
+// 3 to 6% slower; fewer matrices, or fewer columns, faster or the same;
+// M290). TORCH_VK_QR_SMALL=1 takes SMALL there too.
+bool qr_small(int64_t m, int64_t n, int64_t batch) {
+  static const int env = [] {
     const char* e = std::getenv("TORCH_VK_QR_SMALL");
-    return e == nullptr || std::string(e) != "0";
+    return e == nullptr || *e == '\0' ? -1 : std::string(e) != "0" ? 1 : 0;
   }();
-  return on && m <= 64 && n <= 64;
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || m > 64 || n > 64) {
+    return false;
+  }
+  return env == 1 || !(amd && n >= 48 && batch * n >= (int64_t(1) << 15));
 }
 
 // In-place geqrf of a3 [B, m, n]; returns tau [B, min(m, n)]. Each panel is
@@ -1120,7 +1130,7 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
     return tau;
   }
   std::string kernel = std::string("geqrf_") + dtype_label(a3.scalar_type());
-  if (qr_small(m, n)) {
+  if (qr_small(m, n, B)) {
     // every column in one dispatch, 64 lanes a matrix, 4 matrices a
     // workgroup, at most about 2^26 / (m n^2) matrices a dispatch (256 of
     // 64 x 64; M228)

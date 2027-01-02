@@ -264,6 +264,17 @@ def _check_async_ops(rank, fail):
         z = torch.tanh(z @ x) * 0.5
     if not _same(y, z):
         fail.append("device work queued during async collectives")
+    # the same tensor, then a view of it, all-reduced again before any
+    # wait: each call reads the sums of the one before (docs/log/M258)
+    c = parts[2][rank].clone()
+    ws = [dist.all_reduce(c, async_op=True), dist.all_reduce(c, async_op=True),
+          dist.all_reduce(c[100:2000], async_op=True)]
+    for w in ws:
+        w.wait()
+    r = _ref([_ref(parts[2], "sum")] * WORLD, "sum")
+    r[100:2000] = _ref([r[100:2000]] * WORLD, "sum")
+    if not _same(c, r):
+        fail.append("async all_reduce of a tensor being all-reduced")
     # a broadcast and an all-gather in flight at once, waited in reverse
     b = parts[0][rank].clone()
     outs = [torch.empty_like(b) for _ in range(WORLD)]

@@ -191,6 +191,63 @@ impl Runtime {
         result
     }
 
+    /// Submits the work recorded so far; returns the timeline value that
+    /// signals its end (for [`Self::read_after`] and [`Self::write_after`]).
+    pub fn flush(&self) -> Result<u64> {
+        self.stream.lock().unwrap().flush()
+    }
+
+    /// Blocks until the batch with timeline value `value` (from
+    /// [`Self::flush`]) has finished, without holding the stream: other
+    /// threads go on queueing and submitting work meanwhile.
+    pub fn wait_for(&self, value: u64) -> Result<()> {
+        let Some((ctx, timeline)) = self.stream.lock().unwrap().waiter(value)? else { return Ok(()) };
+        let semaphores = [timeline];
+        let values = [value];
+        unsafe { ctx.wait_semaphores(&ash::vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values), u64::MAX)? };
+        Ok(())
+    }
+
+    /// [`Self::read`] of memory whose last writer was submitted by timeline
+    /// value `value`, without waiting for the work queued since: mapped
+    /// memory is copied once that batch has finished. The caller vouches
+    /// that nothing queued after it writes this memory (the vk process
+    /// group's buckets: docs/log/M258). Unmapped memory is read as
+    /// [`Self::read`] does, after all the queued work.
+    pub fn read_after(&self, address: u64, dst: &mut [u8], value: u64) -> Result<()> {
+        let n = dst.len() as u64;
+        if n == 0 {
+            return Ok(());
+        }
+        let src = self.view(address, n)?;
+        if !src.mapped {
+            return self.read(address, dst);
+        }
+        self.wait_for(value)?;
+        unsafe { std::ptr::copy_nonoverlapping(src.host_ptr(), dst.as_mut_ptr(), dst.len()) };
+        Ok(())
+    }
+
+    /// [`Self::write`] to memory whose last user was submitted by timeline
+    /// value `value`, without waiting for the work queued since: mapped
+    /// memory is written once that batch has finished (commands queued
+    /// afterwards are submitted after the write, and so see it). The caller
+    /// vouches that nothing queued after `value` uses this memory. Unmapped
+    /// memory is written as [`Self::write`] does.
+    pub fn write_after(&self, address: u64, src: &[u8], value: u64) -> Result<()> {
+        let n = src.len() as u64;
+        if n == 0 {
+            return Ok(());
+        }
+        let dst = self.view(address, n)?;
+        if !dst.mapped {
+            return self.write(address, src);
+        }
+        self.wait_for(value)?;
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.host_ptr(), src.len()) };
+        Ok(())
+    }
+
     /// Queues a copy of `bytes` bytes of pool memory from GPU address `src`
     /// to `dst` (each within one block).
     pub fn copy(&self, dst: u64, src: u64, bytes: u64) -> Result<()> {

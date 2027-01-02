@@ -1022,11 +1022,28 @@ bool pointwise_on() {
   return on;
 }
 
+// Whether conv_pointwise repeats the weight for each sample (a contiguous
+// [N, Co, C], for bmm's ordinary batched product reading x in place) where
+// the broadcast one does not run in place: over L positions, on AMD's GPUs
+// from 14 x 14 (M265: on the 680M MobileNetV2's 1 x 1 forwards at batch 8
+// took 4.5 ms so against 9.8 for the columns route's transposing copies and
+// product; 1.8-3.9 times as fast from 14 x 14, mixed at 7 x 7).
+// TORCH_VK_CONV1X1_BMM=1: everywhere, at any L (for tests); 0: never.
+bool pointwise_repeat(int64_t L) {
+  VK_PER_DEVICE(int, mode, [] {
+    const char* env = std::getenv("TORCH_VK_CONV1X1_BMM");
+    if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) return env[0] - '0';
+    return vkt_vendor_id() == 0x1002 ? 2 : 0;
+  }());
+  return mode == 1 || (mode == 2 && L >= 196);
+}
+
 // Whether conv_pointwise takes a convolution of this shape: 1 x 1, stride 1,
 // no padding, one group, and 8 to 16 output channels (MobileNet's narrow
 // projections, and the input gradients of its expansions, M93), or more
 // where bmm runs a broadcast weight's batch in place over the L positions
-// (broadcast_bmm_in_place, M244). Fewer than 8: the few-outputs kernel.
+// (broadcast_bmm_in_place, M244) or takes the weight repeated
+// (pointwise_repeat, M265). Fewer than 8: the few-outputs kernel.
 bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
                      const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
   int64_t s = x.dim() - 2, Co = w.size(0), L = 1;
@@ -1035,7 +1052,7 @@ bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef s
     if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return false;
     L *= x.size(2 + d);
   }
-  return Co <= 16 || broadcast_bmm_in_place(L);
+  return Co <= 16 || broadcast_bmm_in_place(L) || pointwise_repeat(L);
 }
 
 // A 1 x 1 convolution of pointwise_shape:
@@ -1043,7 +1060,10 @@ bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef s
 // the bias as its beta, in place of the few-outputs kernel, which sums all C
 // channels in each thread (M93), or of the positions layout's single
 // product, which transposes x into its columns and the result back (M244).
-// Undefined where it does not apply.
+// Where the broadcast weight's batch would not run in place (bmm's one
+// product of the batches side by side, the same transposing copies), the
+// weight repeated per sample where pointwise_repeat: the same sums in the
+// same order (M265). Undefined where it does not apply.
 at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
                           int64_t groups) {
@@ -1060,6 +1080,7 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   for (int64_t d = 0; d < s; ++d) L *= x.size(2 + d);
   at::Tensor xm = x.contiguous().view({N, C, L});
   at::Tensor wm = w.reshape({1, Co, C}).expand({N, Co, C});
+  if (N > 1 && !broadcast_bmm_in_place(L) && pointwise_repeat(L)) wm = wm.contiguous();
   at::Tensor y = bias.has_value() && bias->defined()
                      ? at::baddbmm(bias->view({1, Co, 1}).expand({N, Co, L}), wm, xm)
                      : at::bmm(wm, xm);
