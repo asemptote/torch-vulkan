@@ -19,14 +19,30 @@ static const double LOG_PI = 1.1447298858494002l;
 
 bool sign_bit(double x) { return (bit_cast<uint64_t>(x) >> 63) != 0; }
 
+// ln(1 + x) by Goldberg: log(u) x / (u - 1) with u = 1 + x, the quotient
+// cancelling the rounding of 1 + x. Intel's driver (Mesa ANV, HD 530)
+// rewrites (1 + x) - 1 as x, and (1 + x) == 1 as x == 0, in some shaders
+// despite NoContraction (docs/log/M282): that dropped the correction (up to
+// 1e8 ulps near 0) and the u == 1 exit. So u - 1 comes from u's bits, exact
+// for u in [1/2, 2) as the subtraction is, and the exit tests that. Outside
+// [1/2, 2) the correction is not needed: 1 + x is exact below 1/2, and
+// above 2 its rounding moves log(u) by less than an ulp. (The quotient there
+// also lost x / (u - 1) for u near the largest float, where the GPU's
+// 1 / (u - 1) is subnormal and flushed.)
 double log1p64(double x)
 {
     if (isnan(x) || x == f64_inf()) return x;
     if (x < -1.0l) return f64_nan();
     if (x == -1.0l) return -f64_inf();
     double u = 1.0l + x;
-    if (u == 1.0l) return x;              // |x| below half an ULP of 1
-    return log64(u) * (x / (u - 1.0l));   // Goldberg: cancels the rounding of 1 + x
+    uint64_t ub = bit_cast<uint64_t>(u);
+    uint64_t m = ub & 0x000fffffffffffffull;  // u = (1 + m 2^-52) 2^e
+    uint64_t e = ub >> 52;
+    bool near1 = e == 0x3feull || e == 0x3ffull;
+    double d = e == 0x3ffull ? double(m) * 2.220446049250313e-16l  // u in [1, 2): m 2^-52
+                             : (double(m) - 4503599627370496.0l) * 1.1102230246251565e-16l;  // [1/2, 1): (m - 2^52) 2^-53
+    if (near1 && d == 0.0l) return x;     // |x| below half an ULP of 1
+    return log64(u) * (near1 ? x / d : 1.0l);  // (one log64: two copies ran 30% slower)
 }
 
 double log10_64(double x)
