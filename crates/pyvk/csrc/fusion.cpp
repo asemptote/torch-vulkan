@@ -70,29 +70,30 @@ std::vector<uint32_t> op_set(at::IntArrayRef program) {
   return spec;
 }
 
-// Which fused kernel runs a program: 1 interprets it (PROG=interp), 2 the
-// kernel specialised to it by the driver (PROG=spec, docs/log/M208), 3 the
+// Which fused kernel runs a program: 1 interprets it (PROG=interp), 3 the
 // kernel unrolled into slots and specialised to it by vkcore before the
-// driver sees it (PROG=slots, M250); 0 chooses. TORCH_VK_FUSED_SPEC=0, 1
-// or 2 chooses 1, 2 or 3 everywhere; otherwise PROG=slots on AMD and Intel
-// GPUs, where it was measured (an AMD iGPU and the HD 530: M250), the
-// interpreter elsewhere (NVIDIA, Mali and lavapipe have not been timed).
+// driver sees it (PROG=slots, docs/log/M250); 0 chooses. (2, the kernel the
+// driver specialised, PROG=spec of M208, is gone: slots replaced it.)
+// TORCH_VK_FUSED_SPEC=0 or 2 chooses 1 or 3 everywhere; otherwise
+// PROG=slots on AMD and Intel GPUs, where it was measured (an AMD iGPU and
+// the HD 530: M250), the interpreter elsewhere (NVIDIA, Mali and lavapipe
+// have not been timed).
 int64_t fused_kernel(int64_t kernel) {
-  TORCH_CHECK(kernel >= 0 && kernel <= 3, "fused kernels: kernel ", kernel, " is not 0, 1, 2 or 3");
+  TORCH_CHECK(kernel == 0 || kernel == 1 || kernel == 3, "fused kernels: kernel ", kernel, " is not 0, 1 or 3");
   if (kernel != 0) return kernel;
   static const int64_t env = [] {
     const char* e = std::getenv("TORCH_VK_FUSED_SPEC");
-    if (e == nullptr || *e == 0) return int64_t{0};
+    if (e == nullptr) return int64_t{0};
     if (std::strcmp(e, "0") == 0) return int64_t{1};
     if (std::strcmp(e, "2") == 0) return int64_t{3};
-    return int64_t{2};
+    return int64_t{0};
   }();
   if (env != 0) return env;
   VK_PER_DEVICE(bool, measured, vkt_vendor_id() == 0x1002 || vkt_vendor_id() == 0x8086);
   return measured ? 3 : 1;
 }
 
-// The specialisation constants of shaders/_fused.slang's PROG=spec and slots: op_set's
+// The specialisation constants of shaders/_fused.slang's PROG=slots: op_set's
 // six words, then the header (6), the inputs' modes (7), the outputs'
 // registers (8), the reduced register (9), and from 16 one word per op.
 std::vector<uint32_t> program_spec(at::IntArrayRef program, int64_t red_reg) {
@@ -173,7 +174,6 @@ std::vector<at::Tensor> run_fused(const char* op, const char* kernel, at::Tensor
   p.n = static_cast<uint32_t>(n);
   switch (where.empty() ? fused_kernel(kernel_choice) : 3) {
     case 1: launch(std::string(kernel) + label + "_interp", op_set(program), p); break;
-    case 2: launch(std::string(kernel) + label + "_spec", program_spec(program, red_reg), p); break;
     default: launch(std::string(kernel) + label + "_slots", program_spec(program, red_reg), p); break;
   }
   if (kernel_dtype != dtype) {
@@ -274,8 +274,8 @@ std::vector<at::Tensor> fused_row(at::TensorList inputs, at::IntArrayRef program
 }  // namespace vk
 
 TORCH_LIBRARY_FRAGMENT(torch_vulkan, m) {
-  // (kernel: 0 chooses, 1 the interpreter, 2 the kernel the driver
-  // specialises to the program, 3 the one vkcore does; docs/log/M208, M250)
+  // (kernel: 0 chooses, 1 the interpreter, 3 the kernel vkcore specialises
+  // to the program; docs/log/M250)
   m.def("fused_elementwise(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int kernel=0) "
         "-> Tensor[]");
   m.def("fused_reduce(Tensor[] inputs, int[] program, int[] sizes, int nout, ScalarType dtype, int reg, int kind, "
