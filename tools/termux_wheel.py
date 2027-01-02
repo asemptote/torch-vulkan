@@ -92,7 +92,7 @@ def main():
         "Root-Is-Purelib: false\n"
         f"Tag: {tag}\n"
     ).encode()
-    # torch.compile's backend="vk_graphs" is found through this entry point.
+    # torch.compile finds backend="vk" and "vk_graphs" through these entry points.
     groups = meta.get("entry-points", {})
     if groups:
         files[f"{dist_info}/entry_points.txt"] = "".join(
