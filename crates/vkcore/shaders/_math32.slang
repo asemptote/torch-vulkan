@@ -199,49 +199,97 @@ float expm1_32(float x)
     return um1 * x / log32(u);  // Kahan: cancels the rounding of exp32(x)
 }
 
-// erf for 0 <= x < 2: 2/sqrt(pi) x e^{-x^2} sum (2x^2)^n / (1*3*...*(2n+1)).
-float erf_series32(float x)
+// erf and erfc to about 1 ulp (M283), straight-line: no loops, one exp.
+//   |x| < 0.75:     erf = x + x Q(x^2), Q near-minimax of degree 6 (fitted to 0.921875).
+//   x >= 0.46875:   erfc(x) = e^{-x^2} R(u) / (1 + 2x), u = (x - 4) / (x + 4),
+//                   R of degree 10 (after Juffa's erfcf). e^{-x^2}, R and the
+//                   quotient are each carried as hi + lo, so only the final
+//                   product rounds; 2^k is applied last, in two halves.
+//   elsewhere erf = 1 - erfc, and erfc = 1 - x - x Q(x^2) or 2 - erfc(-x).
+// Worst errors over every float32 input: see M283.
+float erf_q32(float z)
 {
-    float t = 2.0f * x * x, term = 1.0f, sum = 1.0f;
-    for (int n = 1; n < 60; n++)
-    {
-        term *= t / float(2 * n + 1);
-        sum += term;
-        if (term < 1e-8f * sum) break;
-    }
-    return M32_TWO_OVER_SQRT_PI * x * exp32(-x * x) * sum;
+    float p = 8.370097930e-05f;
+    p = p * z - 8.142704028e-04f;
+    p = p * z + 5.201032385e-03f;
+    p = p * z - 2.685939893e-02f;
+    p = p * z + 1.128369570e-01f;
+    p = p * z - 3.761263490e-01f;
+    return p * z + 1.283791661e-01f;
 }
 
-// erfc for x >= 0.5 by its continued fraction, evaluated backwards.
-float erfc_cf32(float x)
+// erfc(a) for 0.46875 <= a <= 10.1
+float erfc_big32(float a)
 {
-    int terms = min(120, 10 + int(50.0f / (x * x)));
-    float f = x;
-    for (int n = terms; n >= 1; n--)
-        f = x + (0.5f * float(n)) / f;
-    return exp32(-x * x) * M32_INV_SQRT_PI / f;
+    // e^{-a^2} = 2^k e^{rh + rl}, |rh| <= ln(2)/2; e^{rh + rl} = eh + el
+    float2 s = two_prod32(a, a);
+    float k = floor(-1.44269504088896f * s.x + 0.5f);
+    float t = -s.x - k * 0.693359375f;  // exact
+    float c = -(k * -2.12194440e-4f + s.y);
+    float2 rr = two_sum32(t, c);  // t can be the smaller
+    float rh = rr.x, rl = rr.y;
+    float p = 1.9875691500e-4f;
+    p = p * rh + 1.3981999507e-3f;
+    p = p * rh + 8.3334519073e-3f;
+    p = p * rh + 4.1665795894e-2f;
+    p = p * rh + 1.6666665459e-1f;
+    p = p * rh + 5.0000001201e-1f;
+    float w = p * rh * rh + rh;
+    float eh = 1.0f + w;
+    float el = (w - (eh - 1.0f)) + rl * eh;
+    // u = (a - 4) / (a + 4) = uh + ul: a + 4 = gh + gl, and a - 4 = (gh - 8) + gl exactly
+    float2 g = two_sum32(a, 4.0f);
+    float nh = g.x - 8.0f;
+    float uh = nh / g.x;
+    float2 tp = two_prod32(uh, g.x);
+    float ul = ((nh - tp.x) - tp.y + g.y * (1.0f - uh)) / g.x;
+    // R(u) = Rh + Rl, with R'(uh) ul from a degree-4 fit of the derivative
+    float r = 1.490885625e-04f;
+    r = r * uh + 5.546030588e-03f;
+    r = r * uh - 1.648014598e-02f;
+    r = r * uh + 3.690984473e-02f;
+    r = r * uh - 6.631144136e-02f;
+    r = r * uh + 9.377394617e-02f;
+    r = r * uh - 1.010380313e-01f;
+    r = r * uh + 6.809456646e-02f;
+    r = r * uh + 1.537956484e-02f;
+    r = r * uh - 1.396210790e-01f;
+    r = r * uh;
+    float rd = 1.252072930e+00f;
+    rd = rd * uh - 4.070867896e-01f;
+    rd = rd * uh + 4.081963748e-02f;
+    rd = rd * uh + 2.678730525e-02f;
+    rd = rd * uh - 1.350268126e-01f;
+    float Rh = 1.232995152e+00f + r;
+    float Rl = (r - (Rh - 1.232995152e+00f)) + (-3.332022303e-08f + ul * rd);
+    // q = R / (1 + 2a) = qh + ql
+    float2 dd = two_sum32(1.0f, 2.0f * a);
+    float qh = Rh / dd.x;
+    float2 qd = two_prod32(qh, dd.x);
+    float ql = ((Rh - qd.x) - qd.y + Rl - qh * dd.y) / dd.x;
+    // e q with one rounding, then 2^k
+    float2 y = two_prod32(eh, qh);
+    float v = y.x + (y.y + (eh * ql + el * qh));
+    int ki = int(k);
+    return ldexp(ldexp(v, ki / 2), ki - ki / 2);
 }
 
 float erf32(float x)
 {
     if (isnan(x)) return x;
-    float a = abs(x), r;
-    if (a < 2.0f) r = erf_series32(a);
-    else if (a > 4.0f) r = 1.0f;
-    else r = 1.0f - erfc_cf32(a);
+    float a = abs(x);
+    if (a < 0.75f) return x + x * erf_q32(x * x);
+    float r = a > 3.92f ? 1.0f : 1.0f - erfc_big32(a);
     return x < 0.0f ? -r : r;
 }
 
 float erfc32(float x)
 {
     if (isnan(x)) return x;
-    if (x < 0.5f)
-    {
-        if (x < -4.0f) return 2.0f;
-        return x < -0.5f ? 2.0f - erfc_cf32(-x) : 1.0f - erf32(x);
-    }
-    if (x > 10.1f) return 0.0f;
-    return erfc_cf32(x);
+    if (x >= 0.46875f) return x > 10.1f ? 0.0f : erfc_big32(x);
+    if (x < -0.921875f) return x < -4.0f ? 2.0f : 2.0f - erfc_big32(-x);
+    float2 h = two_sum32(1.0f, -x);
+    return h.x + (h.y - x * erf_q32(x * x));
 }
 
 // Winitzki's approximation, then Halley steps on erf(x) - y.

@@ -1022,11 +1022,28 @@ bool pointwise_on() {
   return on;
 }
 
+// Whether conv_pointwise repeats the weight for each sample (a contiguous
+// [N, Co, C], for bmm's ordinary batched product reading x in place) where
+// the broadcast one does not run in place: over L positions, on AMD's GPUs
+// from 14 x 14 (M265: on the 680M MobileNetV2's 1 x 1 forwards at batch 8
+// took 4.5 ms so against 9.8 for the columns route's transposing copies and
+// product; 1.8-3.9 times as fast from 14 x 14, mixed at 7 x 7).
+// TORCH_VK_CONV1X1_BMM=1: everywhere, at any L (for tests); 0: never.
+bool pointwise_repeat(int64_t L) {
+  VK_PER_DEVICE(int, mode, [] {
+    const char* env = std::getenv("TORCH_VK_CONV1X1_BMM");
+    if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) return env[0] - '0';
+    return vkt_vendor_id() == 0x1002 ? 2 : 0;
+  }());
+  return mode == 1 || (mode == 2 && L >= 196);
+}
+
 // Whether conv_pointwise takes a convolution of this shape: 1 x 1, stride 1,
 // no padding, one group, and 8 to 16 output channels (MobileNet's narrow
 // projections, and the input gradients of its expansions, M93), or more
 // where bmm runs a broadcast weight's batch in place over the L positions
-// (broadcast_bmm_in_place, M244). Fewer than 8: the few-outputs kernel.
+// (broadcast_bmm_in_place, M244) or takes the weight repeated
+// (pointwise_repeat, M265). Fewer than 8: the few-outputs kernel.
 bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
                      const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
   int64_t s = x.dim() - 2, Co = w.size(0), L = 1;
@@ -1035,7 +1052,7 @@ bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef s
     if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return false;
     L *= x.size(2 + d);
   }
-  return Co <= 16 || broadcast_bmm_in_place(L);
+  return Co <= 16 || broadcast_bmm_in_place(L) || pointwise_repeat(L);
 }
 
 // A 1 x 1 convolution of pointwise_shape:
@@ -1043,7 +1060,10 @@ bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef s
 // the bias as its beta, in place of the few-outputs kernel, which sums all C
 // channels in each thread (M93), or of the positions layout's single
 // product, which transposes x into its columns and the result back (M244).
-// Undefined where it does not apply.
+// Where the broadcast weight's batch would not run in place (bmm's one
+// product of the batches side by side, the same transposing copies), the
+// weight repeated per sample where pointwise_repeat: the same sums in the
+// same order (M265). Undefined where it does not apply.
 at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
                           int64_t groups) {
@@ -1060,6 +1080,7 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   for (int64_t d = 0; d < s; ++d) L *= x.size(2 + d);
   at::Tensor xm = x.contiguous().view({N, C, L});
   at::Tensor wm = w.reshape({1, Co, C}).expand({N, Co, C});
+  if (N > 1 && !broadcast_bmm_in_place(L) && pointwise_repeat(L)) wm = wm.contiguous();
   at::Tensor y = bias.has_value() && bias->defined()
                      ? at::baddbmm(bias->view({1, Co, 1}).expand({N, Co, L}), wm, xm)
                      : at::bmm(wm, xm);
@@ -2070,6 +2091,22 @@ bool rows_at_stride1(int64_t C, int64_t L) {
   return false;
 }
 
+// Whether a 2-D weight gradient at stride 1 that would take the columns
+// route below (not rows_at_stride1's) builds im2col rows instead and reads
+// them transposed in the columns' product (M267). On an AMD RDNA GPU from
+// 100 output positions (the 680M, batch 8: 64 channels at 56 x 56 in 3.9 ms
+// against 5.5 in float32, 3.3 against 5.4 in bfloat16; at 7 x 7 no clear
+// gain). TORCH_VK_GW_ROWS_T=0 or 1 forces it (1: at any size).
+bool rows_transposed(int64_t L) {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_GW_ROWS_T");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(uint32_t, vendor, vkt_vendor_id());
+  return vendor == 0x1002 && L >= 100;
+}
+
 at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize, at::IntArrayRef stride,
                             const std::vector<std::pair<int64_t, int64_t>>& pad, at::IntArrayRef dilation,
                             int64_t groups) {
@@ -2153,6 +2190,18 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
       }
       at::Tensor gt = g.reshape({N, Co, L}).permute({0, 2, 1}).reshape({NL, Co});
       return at::mm(rows.narrow(1, 0, NL), gt).t().reshape(wsize);
+    }
+  }
+  if (groups == 1 && s == 2 && Kp > 1 && rows_transposed(L)) {
+    // gw [Co, C K] = g [Co, N L] @ rows^T: the product in the columns' order
+    // below, with its B operand the im2col rows [C K, N L] read transposed in
+    // place, instead of columns [N L, C K] gathered by a generic strided copy
+    // at well under copy speed (M267). The same k = N L, in the same order.
+    int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
+    at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
+    if (im2col_rows(x, rows, NL8, k, stride, pad, dilation, out)) {
+      at::Tensor gg = g.reshape({N, Co, L}).permute({1, 0, 2}).reshape({Co, NL});
+      return at::mm(gg, rows.narrow(1, 0, NL).t()).view(wsize);
     }
   }
   at::Tensor cols = im2col_view(pad_spatial(x, pad), k, stride, dilation, out);      // [N, L, C*K]

@@ -97,6 +97,46 @@ extern "C" {
     fn vkt_set_fp16_arithmetic(enabled: i32);
     fn vkt_fp16_arithmetic() -> i32;
     fn vkt_prepare_capture();
+    fn vkt_locate(data: *const std::ffi::c_void, address: *mut u64, device: *mut i32) -> i32;
+}
+
+/// The GPU address and runtime of vk data pointer `data`.
+fn locate(data: usize) -> PyResult<(u64, Arc<Runtime>)> {
+    let (mut address, mut device) = (0u64, 0i32);
+    if unsafe { vkt_locate(data as *const std::ffi::c_void, &mut address, &mut device) } != 0 {
+        return Err(PyRuntimeError::new_err("torch_vulkan: not a vk data pointer"));
+    }
+    Ok((address, runtime_on(device as usize).map_err(PyRuntimeError::new_err)?))
+}
+
+/// Submits the work queued so far on the device holding vk data pointer
+/// `data`; returns the timeline value that signals its end (the vk process
+/// group: docs/log/M258).
+#[pyfunction]
+fn flush_for(py: Python<'_>, data: usize) -> PyResult<u64> {
+    let (_, rt) = locate(data)?;
+    py.detach(|| rt.flush().map_err(|e| e.to_string())).map_err(PyRuntimeError::new_err)
+}
+
+/// Copies `n` bytes from vk data pointer `src` to host address `dst` once
+/// the batch with timeline value `value` has finished, not waiting for the
+/// work queued since where the memory is mapped (vkcore's
+/// `Runtime::read_after`). The caller vouches that nothing queued after
+/// `value` writes those bytes.
+#[pyfunction]
+fn read_after(py: Python<'_>, src: usize, dst: usize, n: usize, value: u64) -> PyResult<()> {
+    let (address, rt) = locate(src)?;
+    py.detach(|| rt.read_after(address, unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n) }, value).map_err(|e| e.to_string())).map_err(PyRuntimeError::new_err)
+}
+
+/// Copies `n` bytes from host address `src` to vk data pointer `dst` once
+/// the batch with timeline value `value` has finished (vkcore's
+/// `Runtime::write_after`). The caller vouches that nothing queued after
+/// `value` uses those bytes.
+#[pyfunction]
+fn write_after(py: Python<'_>, dst: usize, src: usize, n: usize, value: u64) -> PyResult<()> {
+    let (address, rt) = locate(dst)?;
+    py.detach(|| rt.write_after(address, unsafe { std::slice::from_raw_parts(src as *const u8, n) }, value).map_err(|e| e.to_string())).map_err(PyRuntimeError::new_err)
 }
 
 /// The operation codes the kernels take (`crates/vkcore/shaders/opcodes.txt`),
@@ -470,6 +510,9 @@ fn shutdown() {
 fn _native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     unsafe { vkt_register_backend() };
     m.add_function(wrap_pyfunction!(synchronize, m)?)?;
+    m.add_function(wrap_pyfunction!(flush_for, m)?)?;
+    m.add_function(wrap_pyfunction!(read_after, m)?)?;
+    m.add_function(wrap_pyfunction!(write_after, m)?)?;
     m.add_function(wrap_pyfunction!(py_device_count, m)?)?;
     m.add_function(wrap_pyfunction!(py_current_device, m)?)?;
     m.add_function(wrap_pyfunction!(py_set_device, m)?)?;
