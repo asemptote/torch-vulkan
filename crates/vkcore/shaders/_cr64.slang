@@ -203,16 +203,18 @@ double cr64_round_any(double2 s, double eps, out bool ok)
 
 // e^r for r = hi + mid + lo (the slow path, |r| < 2^-13.5): Horner with
 // 1/7!..1/9! in double, 1/4!..1/6! in double-double, the rest triple
+// (The slow paths' loops stay loops: unrolled, they made the whole kernel
+// slower on the Intel HD 530, log 2.6 times and exp 1.3 times, M288.)
 double3 cr64_exp_w(double3 r)
 {
     double rh = r.x;
     double v = cr64_d(CR64_INV_FACT[3 * 7]) + rh * (cr64_d(CR64_INV_FACT[3 * 8]) + rh * cr64_d(CR64_INV_FACT[3 * 9]));
     double2 w = double2(v, 0.0l);
-    [ForceUnroll]
+    [loop]
     for (int k = 6; k >= 4; k--)
         w = dd_add(cr64_inv_fact(k).xy, dd_mul(r.xy, w));
     double3 wt = td_of(w);
-    [ForceUnroll]
+    [loop]
     for (int k = 3; k >= 0; k--)
         wt = td_add(cr64_inv_fact(k), td_mul(r, wt));
     return wt;
@@ -323,12 +325,12 @@ double2 cr64_expm1_q(double2 r)
 double3 cr64_expm1_slow(double x)
 {
     double v = 0.0l;
-    [ForceUnroll]
+    [loop]
     for (int k = 13; k >= 8; k--)
         v = cr64_d(CR64_INV_FACT[3 * k]) + x * v;
     double2 w = double2(v, 0.0l);
     double2 xx = double2(x, 0.0l);
-    [ForceUnroll]
+    [loop]
     for (int k = 7; k >= 4; k--)
         w = dd_add(cr64_inv_fact(k).xy, dd_mul(xx, w));
     double3 xt = double3(x, 0.0l, 0.0l);
@@ -381,14 +383,14 @@ double3 cr64_log1p_slow(double2 z)
 {
     double zh = z.x;
     double v = 0.0l;
-    [ForceUnroll]
+    [loop]
     for (int k = 21; k >= 14; k--)
     {
         double c = cr64_d(CR64_INV_K[3 * k - 3]);
         v = ((k & 1) != 0 ? c : -c) + zh * v;
     }
     double2 w = double2(v, 0.0l);
-    [ForceUnroll]
+    [loop]
     for (int k = 13; k >= 5; k--)
     {
         double2 c = cr64_inv_k(k).xy;
@@ -486,9 +488,8 @@ double log_cr64(double x) { return cr64_log_k(x, 0); }
 
 // ---------------------------------------------------------------- x^y
 
-// pow's slow path: y ln x and e^t in triple-double. A call, not inlined: with
-// it inlined the fast path ran 4 times slower on the HD 530 (M288).
-[noinline] double pow_cr64_slow(double x, double y, double kf, int k)
+// pow's slow path: y ln x and e^t in triple-double
+double pow_cr64_slow(double x, double y, double kf, int k)
 {
     double3 lt = cr64_ln(x, true);
     double3 tt3 = td_mul(double3(y, 0.0l, 0.0l), lt);
