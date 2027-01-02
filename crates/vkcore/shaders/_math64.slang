@@ -5,8 +5,9 @@
 // Taylor/atanh series carried far enough that truncation error is far below
 // one ULP. Expect results within a few ULP of a correctly rounded libm.
 //
-// sin/cos/tan reduce arguments with a 3-part Cody-Waite pi/2 for |x| < 1e6
-// (exact up to ~1.6e6), and by Payne-Hanek beyond.
+// sin/cos/tan reduce arguments with a 4-part Cody-Waite pi/2 for |x| < 1e6
+// (pi/2 to about 150 bits, the tail in exact two-sums, M281), and by
+// Payne-Hanek beyond.
 //
 // Literals carry the `l` suffix: unsuffixed literals are float32 in Slang.
 
@@ -16,9 +17,10 @@ static const double LN2_LO = 1.90821492927058770002e-10l;  // ln 2 - LN2_HI
 static const double INV_LN2 = 1.4426950408889634l;
 static const double SQRT2 = 1.4142135623730951l;
 static const double TWO_OVER_PI = 0.6366197723675814l;
-static const double PIO2_1 = 1.57079632673412561417e+00l;  // first 33 bits of pi/2
-static const double PIO2_2 = 6.07710050630396597660e-11l;  // next 33 bits
-static const double PIO2_3 = 2.02226624871116645580e-21l;  // next 53 bits
+static const double PIO2_1 = 1.57079632673412561417e+00l;  // first 33 bits of pi/2 (31 nonzero)
+static const double PIO2_2 = 6.07710050630396597660e-11l;  // next 33 bits (32 nonzero)
+static const double PIO2_3 = 2.02226624871116645580e-21l;  // next 33 bits (28 nonzero)
+static const double PIO2_3T = 8.47842766036889956997e-32l; // pi/2 - PIO2_1 - PIO2_2 - PIO2_3
 
 double f64_inf() { return bit_cast<double>(0x7ff0000000000000ull); }
 double f64_nan() { return bit_cast<double>(0x7ff8000000000000ull); }
@@ -263,7 +265,17 @@ double reduce_pio2(double x, out int quadrant)
         return reduce_pio2_large(x, quadrant);
     double k = round(x * TWO_OVER_PI);
     quadrant = int(int64_t(k) & 3);
-    return ((x - k * PIO2_1) - k * PIO2_2) - k * PIO2_3;
+    // |k| < 2^20, so k * PIO2_1/2/3 are exact and so is x - k * PIO2_1
+    // (Sterbenz). The first three parts alone give pi/2 to only 99 bits,
+    // which cost up to 1e6 ulps where x is within 1e-15 of a multiple of
+    // pi/2 (M219): the two remaining subtractions are exact two-sums and the
+    // fourth part goes into their tail.
+    double a = x - k * PIO2_1, b = k * PIO2_2, c = k * PIO2_3;
+    double s1 = a - b, bb = s1 - a;
+    double e1 = (a - (s1 - bb)) - (b + bb);  // a - b = s1 + e1
+    double s2 = s1 - c, cc = s2 - s1;
+    double e2 = (s1 - (s2 - cc)) - (c + cc);  // s1 - c = s2 + e2
+    return s2 + ((e1 + e2) - k * PIO2_3T);
 }
 
 double sin64(double x)
@@ -272,7 +284,8 @@ double sin64(double x)
     int q;
     double r = reduce_pio2(x, q);
     double v = (q & 1) == 0 ? sin_poly(r) : cos_poly(r);
-    return (q & 2) == 0 ? v : -v;
+    v = (q & 2) == 0 ? v : -v;
+    return x == 0.0 ? x : v;  // (sin -0 = -0)
 }
 
 double cos64(double x)
@@ -290,7 +303,8 @@ double tan64(double x)
     int q;
     double r = reduce_pio2(x, q);
     double s = sin_poly(r), c = cos_poly(r);
-    return (q & 1) == 0 ? s / c : -c / s;
+    double t = (q & 1) == 0 ? s / c : -c / s;
+    return x == 0.0 ? x : t;  // (tan -0 = -0)
 }
 
 double tanh64(double x)
@@ -300,7 +314,7 @@ double tanh64(double x)
     if (ax > 22.0l) return x > 0.0l ? 1.0l : -1.0l;
     double t = expm1_64(2.0l * ax);
     double r = t / (t + 2.0l);
-    return x < 0.0l ? -r : r;
+    return x == 0.0l ? x : x < 0.0l ? -r : r;  // (tanh -0 = -0)
 }
 
 double sigmoid64(double x)

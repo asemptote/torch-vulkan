@@ -1,4 +1,5 @@
 // axis T: f32=float f64=double f16=float bf16=float
+// axis L: l8=8 l16=16 l32=32
 //
 // Batched GEMM with register tiles and subgroup broadcasts, for GPUs with
 // subgroup size control, shuffles and broadcasts: C[b] = alpha * A[b] @ B[b]
@@ -20,9 +21,23 @@
 //
 // vkcore creates the pipeline with a required subgroup size (kernels.rs
 // SUBGROUP_KERNELS: 16 lanes for float32, 8 for float64, whose lanes then
-// have twice the registers), every subgroup full; the kernel is instantiated
-// for 8, 16 and 32 lanes and picks the size it runs with. On the UHD 620 at
-// n = 2048: float32 about 2.2x gemm.slang, float64 about 1.35x.
+// have twice the registers), every subgroup full. The kernel is built once
+// per subgroup size (axis L: gemmsg_f32_l16 runs 16 lanes), each with the
+// shared memory its block needs: built once for all three and picking the
+// size at run time, it declared 32 lanes' 16 KiB everywhere, and on the
+// HD 530, where 16 lanes use 4 KiB, a subslice's 64 KiB then held only 4
+// workgroups, 32 of its 56 threads; with 4 KiB, convolutions' products
+// took 18-21% less time and ResNet-18's and MobileNetV2's training steps
+// about 9% less (M249).
+// On the UHD 620 at n = 2048: float32 about 2.2x gemm.slang, float64 about
+// 1.35x.
+//
+// With 16 lanes the tile is also one of three shapes (TILE, chosen by
+// csrc/linalg.cpp's sg_tile for the product's m and n): 32 x 64 (MR 4,
+// NR 4), 64 x 32 (8, 2) or 128 x 16 (16, 1), so that few columns don't fill
+// tiles mostly with padding (a 1 x 1 convolution's weight gradient with 16
+// input channels ran 2.6x as fast on 128 x 16, M249). Each element of C is
+// summed over k in the same order whatever the tile.
 //
 // B stored along k (b_sk = 1, as W.t() in x @ W.t(): a Linear's forward)
 // is staged k-first instead (KM): consecutive threads read consecutive k
@@ -90,6 +105,9 @@ struct Params
     int b_sk, b_sn, b_sb;
     int c_sm, c_sn, c_sb;
     int cin_sm, cin_sn, cin_sb;
+    uint seg;      // SEG: columns in segments of seg
+    int c_sseg;    // SEG: C's step between segments (its column step within one is c_sn)
+    int cin_sseg;  // SEG: Cin's
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -107,11 +125,31 @@ T param(slot64 bits)
 [vk::constant_id(1)] const int SPLIT = 0;
 [vk::constant_id(2)] const int VEC = 0;  // B's block read in fours (M240)
 [vk::constant_id(3)] const int PREFETCH = 1;  // the next block's loads during this one's multiply-adds (M240)
+[vk::constant_id(4)] const int TILE = 0;  // with 16 lanes: MR x NR 4 x 4, 8 x 2 or 16 x 1 (M249)
+// C's (and Cin's) columns in segments of p.seg: column j at (j / seg) sseg +
+// (j % seg) sn, so that a convolution's product over the batch's positions,
+// j = n L + l, writes [N, Co, L] in place (M273). Only the stores move.
+[vk::constant_id(5)] const int SEG = 0;
+
+int col_offset(uint col, int sn, int sseg)
+{
+    if (SEG != 0)
+    {
+        uint q = col / p.seg;
+        return int(q) * sseg + int(col - q * p.seg) * sn;
+    }
+    return int(col) * sn;
+}
 
 #define WG 128
 // B's S x S NR block, within Vulkan's guaranteed 16 KiB of shared memory
-// (float64 with 32 lanes takes NR = 2; csrc/linalg.cpp mirrors the tile shapes).
-#if defined(T_f64)
+// (float64 with 32 lanes takes NR = 2; csrc/linalg.cpp mirrors the tile
+// shapes): this instance's lanes' only (M249).
+#if defined(L_l8)
+#define BS_MAX 256
+#elif defined(L_l16)
+#define BS_MAX 1024
+#elif defined(T_f64)
 #define BS_MAX 2048
 #else
 #define BS_MAX 4096
@@ -327,44 +365,40 @@ void run<let S : int, let NR : int, let MR : int, let KM : int>(uint t, uint lan
             }
             T v = alpha * acc[i][j];
             if (USE_CIN != 0)  // beta == 0 must ignore Cin entirely (it may hold NaN)
-                v += beta * LD(p.cin[batch * p.cin_sb + int(row) * p.cin_sm + int(col) * p.cin_sn]);
-            p.c[batch * p.c_sb + int(row) * p.c_sm + int(col) * p.c_sn] = STO(v);
+                v += beta * LD(p.cin[batch * p.cin_sb + int(row) * p.cin_sm + col_offset(col, p.cin_sn, p.cin_sseg)]);
+            p.c[batch * p.c_sb + int(row) * p.c_sm + col_offset(col, p.c_sn, p.c_sseg)] = STO(v);
         }
     }
+}
+
+// B stored along k (KM) or not, the layout being known only at run time.
+void run_layout<let S : int, let NR : int, let MR : int>(uint t, uint lane, uint2 grp, uint z)
+{
+    if (p.b_sk == 1 && p.b_sn != 1)
+        run<S, NR, MR, 1>(t, lane, grp, z);
+    else
+        run<S, NR, MR, 0>(t, lane, grp, z);
 }
 
 [shader("compute")]
 [numthreads(WG, 1, 1)]
 void main(uint3 tid: SV_GroupThreadID, uint3 gid: SV_GroupID)
 {
-    uint S = WaveGetLaneCount(), lane = WaveGetLaneIndex();
-    uint z = gid.z;
-    if (p.b_sk == 1 && p.b_sn != 1)
-    {
-        if (S == 8)
-            run<8, 4, 8, 1>(tid.x, lane, gid.xy, z);
-        else if (S == 16)
-            run<16, 4, 4, 1>(tid.x, lane, gid.xy, z);
-#if defined(T_f64)
-        else
-            run<32, 2, 8, 1>(tid.x, lane, gid.xy, z);
-#else
-        else
-            run<32, 4, 8, 1>(tid.x, lane, gid.xy, z);
-#endif
-    }
+    uint lane = WaveGetLaneIndex();
+#if defined(L_l8)
+    run_layout<8, 4, 8>(tid.x, lane, gid.xy, gid.z);
+#elif defined(L_l16)
+#if !defined(T_f64)
+    if (TILE == 1)
+        run_layout<16, 2, 8>(tid.x, lane, gid.xy, gid.z);
+    else if (TILE == 2)
+        run_layout<16, 1, 16>(tid.x, lane, gid.xy, gid.z);
     else
-    {
-        if (S == 8)
-            run<8, 4, 8, 0>(tid.x, lane, gid.xy, z);
-        else if (S == 16)
-            run<16, 4, 4, 0>(tid.x, lane, gid.xy, z);
-#if defined(T_f64)
-        else
-            run<32, 2, 8, 0>(tid.x, lane, gid.xy, z);
-#else
-        else
-            run<32, 4, 8, 0>(tid.x, lane, gid.xy, z);
 #endif
-    }
+        run_layout<16, 4, 4>(tid.x, lane, gid.xy, gid.z);
+#elif defined(T_f64)
+    run_layout<32, 2, 8>(tid.x, lane, gid.xy, gid.z);
+#else
+    run_layout<32, 4, 8>(tid.x, lane, gid.xy, gid.z);
+#endif
 }

@@ -213,6 +213,8 @@ const char* storage_label(at::ScalarType t);
 // Whether 16-bit kernels may take four contiguous values per access where
 // their operands allow (TORCH_VK_VEC16; on by default on Intel, M243).
 bool vector16_enabled();
+// float32 likewise (TORCH_VK_VEC32; on by default on Intel, M264).
+bool vector32_enabled();
 
 // Whether float16 matrix products and convolutions may multiply and add in
 // float16 (TORCH_VK_FP16_ARITHMETIC=1, torch_vulkan.set_fp16_arithmetic):
@@ -365,6 +367,12 @@ bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c)
 // The same on gemmsg.slang's 16-bit instances, with the bits of the float32
 // route at::bmm(a, b).sum(0) on widened copies (linalg.cpp, M192).
 bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c);
+// y [N, m, L] = a [1, m, k] @ b [1, k, N L] (+ beta cin broadcast along
+// the columns), the product's column n L + l stored at y[n, :, l]: at::bmm's
+// launch and bits on gemmsg with the stores moved; false where that product
+// would not be one float32 gemmsg launch (linalg.cpp, M273).
+bool gemmsg_segmented(const at::Tensor& a, const at::Tensor& b, const at::Tensor& y, const at::Tensor* cin,
+                      double beta);
 // Runs it; false if it cannot (the caller then takes another path).
 bool gemv4(const Gemv4& g);
 

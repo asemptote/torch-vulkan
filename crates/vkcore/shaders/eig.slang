@@ -19,6 +19,17 @@
 //               substitution, one thread per k; small pivots are replaced by
 //               smin (aux2[z].x), as LAPACK's ztrevc does
 //
+// HESSENBERG and QR several matrices a workgroup, for small matrices (M229):
+//   HESS_PACKED HESSENBERG, SL = 64 lanes a matrix (n <= 64), SM = WG / SL
+//               matrices a workgroup; each sum over the matrix's lanes by
+//               the same tree as HESSENBERG's (whose lanes past n add
+//               zeros), so the same results bit for bit. pad = the batch
+//   QR_PACKED   QR the same way: every matrix's sweeps advance a step at a
+//               time in lockstep (a deflation scan, or a rotation: its
+//               Givens, rows, columns), so that the workgroup's barriers
+//               stay uniform; each matrix's arithmetic QR's, in its order
+//               (the same bits). pad = the batch
+//
 // HESSENBERG by columns, as LAPACK's gehd2, for large matrices (M222): the
 // same arithmetic as HESSENBERG's, column p.k at a time, in three
 // dispatches over workgroups (x: a block, y: the matrix), so that none
@@ -28,6 +39,8 @@
 //               column k written; Z (at z) set to I at k = 0
 //   LEFT        H <- P^H H on columns k+1.., a thread a column
 //   RIGHT       H <- H P and Z <- Z P on columns k+1.., a thread a row
+//   LEFT_SPREAD, RIGHT_SPREAD  LEFT and RIGHT, each column's (row's) sum
+//               over 16 (32) lanes of a workgroup (M226)
 //   NORMALISE   each column of the n x n matrix at aux scaled to unit norm,
 //               its largest component real (geev's), a thread a column
 //   VECTOR_ROWS VECTORS for rows p.k .. p.budget - 1 of every column, a
@@ -268,6 +281,67 @@ void right(uint t, uint zi, uint bx)
             row[j] -= cmul(w, cconj(v[j]));
 }
 
+// LEFT and RIGHT with each column's (row's) sum spread over lanes, so many
+// more workgroups share a column step (M226). LEFT_SPREAD: a workgroup 16
+// columns, each summed by 16 lanes over every 16th row, those 16 partial
+// sums then added in a fixed order (a tree in shared memory), the column
+// updated by the same lanes. RIGHT_SPREAD: a workgroup 8 rows, each summed
+// by 32 lanes over every 32nd column (the reads along a row, coalesced).
+// No sums cross workgroups: each result is the same from run to run.
+void left_spread(uint t, uint zi, uint bx)
+{
+    uint n = p.n, k = p.k;
+    T tau = p.aux2[zi];
+    if (tau.x == S(0) && tau.y == S(0))
+        return;
+    T* h = p.a + zi * n * n;
+    T* v = p.aux + zi * n;
+    uint c = t % 16, g = t / 16;
+    uint j0 = k + 1 + bx * 16 + c, j = min(j0, n - 1);
+    T w = czero();
+    for (uint i = k + 1 + g; i < n; i += 16)
+        w += cmul(cconj(v[i]), h[i * n + j]);
+    sval[t] = w;
+    barrier();
+    for (uint s = 8; s > 0; s >>= 1)
+    {
+        if (g < s)
+            sval[t] += sval[t + 16 * s];
+        barrier();
+    }
+    w = cmul(cconj(tau), sval[c]);
+    if (j0 < n)
+        for (uint i = k + 1 + g; i < n; i += 16)
+            h[i * n + j] -= cmul(v[i], w);
+}
+
+void right_spread(uint t, uint zi, uint bx)
+{
+    uint n = p.n, k = p.k;
+    T tau = p.aux2[zi];
+    if (tau.x == S(0) && tau.y == S(0))
+        return;
+    T* v = p.aux + zi * n;
+    uint l = t % 32, rr = t / 32;
+    uint r0 = bx * 8 + rr, r = min(r0, 2 * n - 1);
+    T* row = r < n ? p.a + zi * n * n + r * n : p.z + zi * n * n + (r - n) * n;
+    T w = czero();
+    for (uint j = k + 1 + l; j < n; j += 32)
+        w += cmul(row[j], v[j]);
+    sval[t] = w;
+    barrier();
+    for (uint s = 16; s > 0; s >>= 1)
+    {
+        if (l < s)
+            sval[t] += sval[t + s];
+        barrier();
+    }
+    w = cmul(sval[rr * 32], tau);
+    if (r0 < 2 * n)
+        for (uint j = k + 1 + l; j < n; j += 32)
+            row[j] -= cmul(w, cconj(v[j]));
+}
+
 // Column c of X (at aux): x / |x|, times conj(x_m) / |x_m| for its first
 // largest |x_m| (as geev's).
 void normalise(uint t, uint zi, uint bx)
@@ -471,6 +545,236 @@ void qr(uint t, uint zi)
     {
         p.state[4 * zi] = hi;
         p.state[4 * zi + 1] = its;
+    }
+}
+
+// ---------------------------------------------------------------- packed: several matrices a workgroup (M229)
+
+#define SL 64          // lanes a matrix (n <= SL)
+#define SM (WG / SL)   // matrices a workgroup
+groupshared uint s_act[SM];
+
+// The sum of each matrix's SL lanes, in reduce_sum_real's order for lanes
+// at or past n holding zeros (its first two levels add zeros)
+S seg_sum_real(uint t, uint l, S v)
+{
+    rval[t] = v;
+    barrier();
+    for (uint s = SL / 2; s > 0; s >>= 1)
+    {
+        if (l < s)
+            rval[t] += rval[t + s];
+        barrier();
+    }
+    S r = rval[t - l];
+    barrier();
+    return r;
+}
+
+void hess_packed(uint t, uint g)
+{
+    uint n = p.n, l = t % SL, zi = g * SM + t / SL;
+    bool live = zi < p.pad;
+    uint zc = live ? zi : 0;
+    T* h = p.a + zc * n * n;
+    T* q = p.z + zc * n * n;
+    T* v = p.aux + zc * n;
+    if (live)
+        for (uint e = l; e < n * n; e += SL)
+            q[e] = (e / n == e % n) ? cone() : czero();
+    barrier();
+    for (uint k = 0; k + 2 < n; k++)
+    {
+        // zlarfg on x = h[k+1 .. n, k] (HESSENBERG's)
+        S part = S(0);
+        uint i0 = k + 2 + l;
+        if (live && i0 < n)
+            part = norm2(h[min(i0, n - 1) * n + k]);  // (indices kept in range: see qr's note on lavapipe)
+        S xnorm2 = seg_sum_real(t, l, part);
+        T alpha = h[(k + 1) * n + k];
+        bool go = live && !(xnorm2 == S(0) && alpha.y == S(0));  // (else H(k) = I)
+        S beta = (alpha.x < S(0) ? S(1) : S(-1)) * sqrt(norm2(alpha) + xnorm2);
+        T tau = T((beta - alpha.x) / beta, -alpha.y / beta);
+        T scale = cdiv(cone(), alpha - T(beta, S(0)));
+        uint iv = k + 1 + l;
+        if (go && iv < n)
+            v[iv] = iv == k + 1 ? cone() : cmul(h[min(iv, n - 1) * n + k], scale);
+        barrier();
+        // Left: H <- P^H H on columns k+1..
+        T ctau = cconj(tau);
+        uint j = min(k + 1 + l, n - 1);
+        if (go && k + 1 + l < n)
+        {
+            T w = czero();
+            for (uint i = k + 1; i < n; i++)
+                w += cmul(cconj(v[i]), h[i * n + j]);
+            w = cmul(ctau, w);
+            for (uint i = k + 1; i < n; i++)
+                h[i * n + j] -= cmul(v[i], w);
+        }
+        barrier();
+        if (go && l == 0)
+        {
+            h[(k + 1) * n + k] = T(beta, S(0));
+            for (uint i = k + 2; i < n; i++)
+                h[i * n + k] = czero();
+        }
+        // Right: H <- H P and Z <- Z P on columns k+1.. of every row.
+        if (go)
+            for (uint r = l; r < 2 * n; r += SL)
+            {
+                T* row = r < n ? h + r * n : q + (r - n) * n;
+                T w = czero();
+                for (uint jj = k + 1; jj < n; jj++)
+                    w += cmul(row[jj], v[jj]);
+                w = cmul(w, tau);
+                for (uint jj = k + 1; jj < n; jj++)
+                    row[jj] -= cmul(w, cconj(v[jj]));
+            }
+        barrier();
+    }
+}
+
+void qr_packed(uint t, uint g)
+{
+    uint n = p.n, ln = t % SL, slot = t / SL, zi = g * SM + slot;
+    bool live = zi < p.pad;
+    uint zc = live ? zi : 0;
+    T* h = p.a + zc * n * n;
+    T* q = p.z + zc * n * n;
+#if defined(T_c64)
+    const S eps = S(5.9604644775390625e-8);
+#else
+    const S eps = S(1.1102230246251565e-16);
+#endif
+    int hi = live ? p.state[4 * zc] : -1;
+    int its = live ? p.state[4 * zc + 1] : 0;
+    uint sweep = 0;
+    bool rotating = false;  // (in a sweep, at row k; else the next step is a scan)
+    int l = 0, k = 0, lf = 0;
+    T mu = czero();
+    S c = S(1);
+    T s = czero();
+    for (;;)
+    {
+        // a step while any matrix of the workgroup has one to take
+        bool act = live && hi >= 0 && (rotating || sweep < p.budget);
+        if (ln == 0)
+            s_act[slot] = act ? 1u : 0u;
+        barrier();
+        bool any = false;
+        for (uint i = 0; i < SM; i++)
+            any = any || s_act[i] != 0u;
+        barrier();
+        if (!any)
+            break;
+        bool scan = act && !rotating, rot = act && rotating;
+        // (1, reads) scan: the lowest l with a negligible subdiagonal, as
+        // QR's; rotation: the Givens rotation at row k
+        if (scan)
+        {
+            lf = 0;
+            for (int m = hi; m > 0; m--)
+            {
+                uint u = uint(max(m, 1));
+                T sub = h[u * n + u - 1];
+                S near = abs1(h[(u - 1) * n + u - 1]) + abs1(h[u * n + u]);
+                if (abs1(sub) <= eps * near || abs1(sub) < S(1.17549435e-38))
+                {
+                    lf = m;
+                    break;
+                }
+            }
+        }
+        if (rot)
+        {
+            uint col = k == l ? uint(max(l, 0)) : uint(max(k - 1, 0));
+            T f = h[uint(max(k, 0)) * n + col] - (k == l ? mu : czero());
+            T gg = h[uint(max(min(k + 1, hi), 0)) * n + col];
+            givens(f, gg, c, s);
+        }
+        barrier();
+        // (2, writes) scan: deflate, or start a sweep; rotation: rows k, k + 1
+        bool fresh = false;
+        if (scan)
+        {
+            sweep++;
+            if (lf == hi)
+            {
+                if (ln == 0 && hi > 0)
+                    h[hi * n + hi - 1] = czero();
+                hi--;
+                its = 0;
+            }
+            else
+            {
+                if (ln == 0 && lf > 0)
+                    h[lf * n + lf - 1] = czero();
+                l = lf;
+                fresh = true;
+            }
+        }
+        if (rot)
+        {
+            uint uk = uint(max(k, 0)), col0 = k == l ? uint(max(l, 0)) : uint(max(k - 1, 0));
+            T ns = -cconj(s);
+            for (uint j = col0 + ln; j < n; j += SL)
+            {
+                T x = h[uk * n + j], y = h[(uk + 1) * n + j];
+                h[uk * n + j] = c * x + cmul(s, y);
+                h[(uk + 1) * n + j] = cmul(ns, x) + c * y;
+            }
+        }
+        barrier();
+        // (3) a fresh sweep's shift (QR's Wilkinson shift); rotation: columns
+        // k, k + 1 of H's rows to min(k + 2, hi) and of Z, the bulge's zero
+        if (fresh)
+        {
+            uint u = uint(max(hi, 1));
+            T a = h[(u - 1) * n + u - 1], b = h[(u - 1) * n + u], cc = h[u * n + u - 1], d = h[u * n + u];
+            its++;
+            if (its % 10 == 0)
+            {
+                mu = d + T(S(0.75) * abs1(cc), S(0));
+            }
+            else
+            {
+                T half = (a - d) * S(0.5);
+                T disc = cmul(half, half) + cmul(b, cc);
+                S r = cabs(disc);
+                T root = T(sqrt(max(S(0.5) * (r + disc.x), S(0))), S(0));
+                S im = sqrt(max(S(0.5) * (r - disc.x), S(0)));
+                root.y = disc.y < S(0) ? -im : im;
+                if (half.x * root.x + half.y * root.y < S(0))
+                    root = -root;
+                T den = half + root;
+                mu = (den.x == S(0) && den.y == S(0)) ? d : d - cdiv(cmul(b, cc), den);
+            }
+            k = l;
+            rotating = l < hi;
+        }
+        if (rot)
+        {
+            uint uk = uint(max(k, 0)), row1 = uint(max(min(k + 2, hi), 0));
+            T cs = cconj(s);
+            for (uint r = ln; r < (row1 + 1) + n; r += SL)
+            {
+                T* row = r <= row1 ? h + r * n : q + (r - row1 - 1) * n;
+                T x = row[uk], y = row[uk + 1];
+                row[uk] = c * x + cmul(cs, y);
+                row[uk + 1] = c * y - cmul(s, x);
+            }
+            if (k > l && ln == 0)
+                h[(uk + 1) * n + uk - 1] = czero();
+            k++;
+            rotating = k < hi;
+        }
+        barrier();
+    }
+    if (live && ln == 0)
+    {
+        p.state[4 * zc] = hi;
+        p.state[4 * zc + 1] = its;
     }
 }
 
@@ -726,11 +1030,15 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     case EIG_REFLECT: reflect(lid.x, gid.y); break;
     case EIG_LEFT: left(lid.x, gid.y, gid.x); break;
     case EIG_RIGHT: right(lid.x, gid.y, gid.x); break;
+    case EIG_LEFT_SPREAD: left_spread(lid.x, gid.y, gid.x); break;
+    case EIG_RIGHT_SPREAD: right_spread(lid.x, gid.y, gid.x); break;
     case EIG_NORMALISE: normalise(lid.x, gid.y, gid.x); break;
     case EIG_VECTOR_ROWS: vector_rows(lid.x, gid.y, gid.x); break;
     case EIG_SCAN: scan(lid.x, gid.x); break;
     case EIG_CHASE: chase(lid.x, gid.x); break;
     case EIG_APPLY: apply(lid.x, gid.x); break;
+    case EIG_HESS_PACKED: hess_packed(lid.x, gid.x); break;
+    case EIG_QR_PACKED: qr_packed(lid.x, gid.x); break;
     default: vectors(lid.x, gid.x); break;  // EIG_VECTORS
     }
 }

@@ -152,22 +152,62 @@ bool vector16_on() {
   return on;
 }
 
+// float32 unary and binary kernels likewise (unary_f32v, binary_f32v, M264):
+// four values per 16-byte access, every operand present 16-byte aligned. On
+// by default on Intel, where measured faster (the HD 530); TORCH_VK_VEC32=1
+// (0) turns them on (off) everywhere.
+bool vector32_on() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_VEC32");
+    if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
+    return vkt_vendor_id() == 0x8086;
+  }());
+  return on;
+}
+
+// 16-bit ones eight values per 16-byte access where their operands allow
+// (f16w, bf16w: a multiple of 8 values, every operand 16-byte aligned; M264),
+// where the four-value ones are on. On by default on Intel, where measured
+// faster (the HD 530); TORCH_VK_VEC16W=1 (0) turns them on (off) everywhere.
+bool vector16w_on() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_VEC16W");
+    if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
+    return vkt_vendor_id() == 0x8086;
+  }());
+  return on;
+}
+
+// The vector version's suffix ("v": four values per access, "w": eight
+// 16-bit values) where kernel has one that its operands allow, with dims and
+// itemsize rewritten for it; nullptr otherwise.
 template <size_t K>
-bool vector16(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
-              std::array<int64_t, K>& itemsize) {
+const char* vector_suffix(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
+                          std::array<int64_t, K>& itemsize) {
   std::string_view name(kernel);
-  if (K != 3 || !(name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
-      dims.ndim() != 1 || dims.size[0] % 4 != 0 || dims.size[0] / 4 >= (int64_t(1) << 31) || !vector16_on()) {
-    return false;
+  bool wide = name == "unary_f32" || name == "binary_f32";
+  if (K != 3 ||
+      !(wide || name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
+      dims.ndim() != 1 || dims.size[0] % 4 != 0 || dims.size[0] / 4 >= (int64_t(1) << 31) ||
+      !(wide ? vector32_on() : vector16_on())) {
+    return nullptr;
   }
-  for (size_t k = 0; k < K; ++k) {
-    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % 8 != 0 || itemsize[k] != 2)) {
-      return false;
+  int64_t item = wide ? 4 : 2;
+  int64_t per = 4;
+  if (!wide && dims.size[0] % 8 == 0 && vector16w_on()) {
+    per = 8;
+    for (size_t k = 0; k < K; ++k) {
+      if (base[k] != 0 && base[k] % 16 != 0) per = 4;
     }
   }
-  dims.size[0] /= 4;
-  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? 8 : itemsize[k];
-  return true;
+  for (size_t k = 0; k < K; ++k) {
+    if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % (per * item) != 0 || itemsize[k] != item)) {
+      return nullptr;
+    }
+  }
+  dims.size[0] /= per;
+  for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? per * item : itemsize[k];
+  return per == 8 ? "w" : "v";
 }
 
 // A contiguous copy (move.slang's MOVE_COPY) of 1-, 2- or 4-byte elements,
@@ -213,8 +253,8 @@ void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::ar
     launch_dims<K>(wide, spec, dims, base, itemsize, bits);
     return;
   }
-  if (vector16<K>(kernel, dims, base, itemsize)) {
-    launch_dims<K>((std::string(kernel) + "v").c_str(), spec, dims, base, itemsize, bits);
+  if (const char* suffix = vector_suffix<K>(kernel, dims, base, itemsize)) {
+    launch_dims<K>((std::string(kernel) + suffix).c_str(), spec, dims, base, itemsize, bits);
     return;
   }
   launch_dims<K>(kernel, spec, dims, base, itemsize, bits);
@@ -242,6 +282,7 @@ std::vector<uint64_t> pack_params(c10::ArrayRef<c10::Scalar> params, at::ScalarT
 // (vector16_on, for the other files' four-value kernels: normgrad.cpp's,
 // M260)
 bool vector16_enabled() { return vector16_on(); }
+bool vector32_enabled() { return vector32_on(); }
 
 void launch_strided(const char* kernel, std::vector<uint32_t> spec, const at::Tensor& out, const at::Tensor* a,
                     const at::Tensor* b, c10::ArrayRef<c10::Scalar> params) {

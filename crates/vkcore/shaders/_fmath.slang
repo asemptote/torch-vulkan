@@ -63,10 +63,18 @@ float m_hyp_cr(float x, int kind)
     return m_tanh_cr(x);
 }
 // sin (kind 0) and cos (1), and tan: correctly rounded for the ops (M213,
-// M215); m_sin, m_cos and m_tan (a few ulps) stay for the backward, complex
-// and special kernels
+// M215); m_sin and m_cos (about 1 ulp) and m_tan (a few) stay for the
+// backward, complex and special kernels
 [noinline] float m_trig_cr(float x, int kind) { return trig_cr32(x, kind); }
 [noinline] float m_tan_cr(float x) { return tan_cr32(x); }
+// atan: correctly rounded for the op (M216); the fast m_atan stays
+[noinline] float m_atan_cr(float x) { return atan_cr32(x); }
+// asin (kind 0) and acos (1): correctly rounded for the ops (M217), one call
+// for the two; m_asin and m_acos stay for the backward and complex kernels
+[noinline] float m_acs_cr(float x, int kind) { return acs_cr32(x, kind); }
+// atan2: correctly rounded for the op (M218); m_atan2 stays for the complex
+// kernels
+[noinline] float m_atan2_cr(float y, float x) { return atan2_cr32(y, x); }
 // asinh (kind 0), acosh (1) and atanh (2): correctly rounded (M212), one
 // call for the three (M175); m_asinh, m_acosh and m_atanh stay
 [noinline] float m_ahyp_cr(float x, int kind) { return ahyp_cr32(x, kind); }
@@ -118,7 +126,12 @@ float reduce_pio2_32(float x, out int n)
         return reduce_pio2_32_large(x, n);
     float k = round(x * 0.636619772367581f);
     n = int(k);
-    return ((x - k * 1.5703125f) - k * 4.837512969970703125e-4f) - k * 7.54978995489188216e-8f;  // (Cephes: k c1, k c2 exact)
+    // pi/2 in four parts, the first three of 8, 11 and 15 bits, so k c1,
+    // k c2 and k c3 are exact for |k| < 2^9 (Cephes' three, with c3 a full
+    // float, left up to about 2^-38 of k pi/2: 478 ulps of sin and cos
+    // within 10^-8 of a multiple of pi, M214); now under 2^-53
+    return (((x - k * 1.5703125f) - k * 4.837512969970703125e-4f) - k * 7.549897418357432e-08f)
+           - k * -1.074634630414406e-12f;
 }
 float m_sin(float x)
 {
@@ -126,7 +139,8 @@ float m_sin(float x)
     int n;
     float r = reduce_pio2_32(x, n);
     float v = (n & 1) == 0 ? sin_poly32(r) : cos_poly32(r);
-    return (n & 2) == 0 ? v : -v;
+    v = (n & 2) == 0 ? v : -v;
+    return x == 0.0f ? x : v;  // (sin -0 = -0: the reduction's x - 0 k loses the sign)
 }
 float m_cos(float x)
 {
@@ -142,7 +156,8 @@ float m_tan(float x)
     int n;
     float r = reduce_pio2_32(x, n);
     float s = sin_poly32(r), c = cos_poly32(r);
-    return (n & 1) == 0 ? m_div32(s, c) : -m_div32(c, s);  // (correctly rounded quotients: #54)
+    float t = (n & 1) == 0 ? m_div32(s, c) : -m_div32(c, s);  // (correctly rounded quotients: #54)
+    return x == 0.0f ? x : t;  // (tan -0 = -0)
 }
 float m_asin(float x) { return abs(x) <= 1.0f ? asin32(x) : m_nan(); }
 // acos via asin, keeping relative accuracy near x = 1 (as Cephes' acosf).
@@ -485,6 +500,8 @@ double m_sin(double x) { return sin64(x); }
 double m_cos(double x) { return cos64(x); }
 double m_trig_cr(double x, int kind) { return kind == 0 ? m_sin(x) : m_cos(x); }
 double m_tan_cr(double x) { return m_tan(x); }
+double m_atan_cr(double x) { return m_atan(x); }
+double m_acs_cr(double x, int kind) { return kind == 0 ? m_asin(x) : m_acos(x); }
 double m_tan(double x) { return tan64(x); }
 double m_asin(double x) { return asin64(x); }
 double m_acos(double x) { return acos64(x); }
@@ -508,6 +525,7 @@ double m_lgamma(double x) { return lgamma64(x); }
 double m_digamma(double x) { return digamma64(x); }
 double m_sinc(double x) { return sinc64(x); }
 double m_atan2(double y, double x) { return atan2_64(y, x); }
+double m_atan2_cr(double y, double x) { return m_atan2(y, x); }
 
 double m_scale2(double x, int k)
 {
