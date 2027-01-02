@@ -2724,27 +2724,38 @@ print(" ".join(digests))
 """
 
 
-def test_norm_rows_in_registers_same_bits():
+def test_norm_rows_in_registers_and_subgroup_sums_same_bits():
     # Layer norm and RMS norm with each thread's values of a row kept in
-    # registers, read once (TORCH_VK_NORM_ROWS=1, layernorm.slang's ROWS; by
-    # default on Intel, M275), give the same bits as the passes over memory
-    # (=0): forward (output, mean, rstd) and backward (input, weight and bias
-    # gradients), row lengths around each ROWS step (256, 512, 1024, 2048,
-    # 4096 values) and past the last, odd lengths, float32, float16,
-    # bfloat16 (and float64), without parameters, with parameters of x's type
-    # and with float32 parameters for 16-bit x. Not forced on AMD, where it
-    # stays off until timed there.
+    # registers, read once (TORCH_VK_NORM_ROWS=1, layernorm.slang's ROWS;
+    # M275), and with the row sums' steps below the subgroup size taken by
+    # subgroup shuffles (TORCH_VK_NORM_SG=1, layernormsg.slang, for rows of
+    # up to 3072 values; M276), both on by default on Intel, give the same bits as the passes over memory
+    # and the sums in shared memory (both =0), alone and together: forward
+    # (output, mean, rstd) and backward (input, weight and bias gradients),
+    # row lengths around each ROWS step (256, 512, 1024, 2048, 4096 values)
+    # and past the last, odd lengths, float32, float16, bfloat16 (and
+    # float64), without parameters, with parameters of x's type and with
+    # float32 parameters for 16-bit x. Not forced on AMD, where both stay
+    # off until timed there.
     if tv._native.vendor_id() == 0x1002:
-        pytest.skip("not forced on AMD: M275's path is off there until timed")
+        pytest.skip("not forced on AMD: M275's and M276's paths are off there until timed")
+    sg = tv._native.kernel_subgroup_size("layernormsg_f32") != 0
     outs = []
-    for mode in ("0", "1"):
-        out = subprocess.run([sys.executable, "-c", NORM_ROWS_SCRIPT], env=dict(os.environ, TORCH_VK_NORM_ROWS=mode),
-                             capture_output=True, text=True, timeout=900)
+    for rows, sums in (("0", "0"), ("1", "0"), ("0", "1"), ("1", "1")):
+        env = dict(os.environ, TORCH_VK_NORM_ROWS=rows, TORCH_VK_NORM_SG=sums)
+        if sums == "1":
+            env["TORCH_VK_TRACE"] = "1"
+        out = subprocess.run([sys.executable, "-c", NORM_ROWS_SCRIPT], env=env, capture_output=True, text=True,
+                             timeout=900)
         assert out.returncode == 0, out.stderr[-2000:]
+        if sums == "1":
+            # (where the device cannot run it with a fixed subgroup size, the
+            # shared-memory kernels)
+            assert ("layernormsg_" in out.stderr) == sg
         outs.append(last_line(out.stdout).split())
-    first = next((i for i, (a, b) in enumerate(zip(*outs)) if a != b), None)
-    assert outs[0] == outs[1], f"first differing case: {first}"
-
+    for i in range(1, len(outs)):
+        first = next((j for j, (a, b) in enumerate(zip(outs[0], outs[i])) if a != b), None)
+        assert outs[0] == outs[i], f"run {i}: first differing case: {first}"
 
 STRIDE2_SCRIPT = r"""
 import torch, torch.nn.functional as F, torch_vulkan as tv
