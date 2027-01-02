@@ -7,9 +7,9 @@ REPORT_DIR holds the reports of tools/ci/shard.py (--shard-report), any
 number of configurations. For each configuration, every part 1..N must have
 reported, all of them must have collected the same tests, and the tests they
 ran must be those exactly once each. OUT gets the measured times, by
-configuration, in durations.json's form: copy it over tools/ci/durations.json
-when the parts' times have drifted apart (a test missing from that file
-counts as the median test, so new tests need no update).
+configuration, in durations.json's form (the tests of a second or more, and
+"*", the mean of the others): copy it over tools/ci/durations.json when the
+parts' times have drifted apart. New tests need no update: they count as "*".
 """
 
 import argparse
@@ -55,7 +55,10 @@ def main():
         times = [sum(r["times"].values()) for r in sorted(reports, key=lambda r: r["shard"])]
         print(f"{config}: {count} tests in {len(reports)} parts, each ran exactly once; "
               f"seconds per part: {', '.join(f'{t:.0f}' for t in times)}")
-        durations[config] = {t: round(s, 2) for r in reports for t, s in r["times"].items()}
+        times = {t: s for r in reports for t, s in r["times"].items()}
+        quick = [s for s in times.values() if s < 1]
+        durations[config] = {t: round(s, 1) for t, s in times.items() if s >= 1}
+        durations[config]["*"] = round(sum(quick) / max(len(quick), 1), 3)
 
     if args.durations:
         args.durations.write_text(json.dumps(durations, indent=1, sort_keys=True) + "\n")

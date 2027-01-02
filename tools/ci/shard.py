@@ -5,9 +5,11 @@
 The parts are contiguous runs of the collected tests in the order of their
 ids, so one file's tests stay together and every job draws the same
 boundaries whatever order pytest collected in; their lengths are about equal
-in the times of tools/ci/durations.json (under the key --shard-config; a test
-not listed there counts as the median listed test). A part keeps pytest's
-order for its own tests.
+in the times of tools/ci/durations.json (under the key --shard-config: the
+tests of a second or more, and "*", the mean time of the others, which is
+also what a new test counts as). No part is empty: a test longer than a fair
+share gets a part of its own, and the rest share the others. A part keeps
+pytest's order for its own tests.
 
 The report records a hash of every test id collected and the tests this part
 ran, with their times: tools/ci/check_shards.py checks from the reports of
@@ -43,15 +45,20 @@ def pytest_configure(config):
 
 def parts(ids, durations, n):
     """Each id's part (0 to n-1): the ids, in order, in n runs of about equal
-    time, a test going to the part its midpoint falls in."""
-    known = [durations[i] for i in ids if i in durations]
-    default = statistics.median(known) if known else 1.0
+    time. A part ends before the test that would take it past an equal share
+    of the time left by more than half that test, or when only as many tests
+    are left as parts after it."""
+    known = [t for i, t in durations.items() if i != "*"]
+    default = durations.get("*", statistics.median(known) if known else 1.0)
     times = [durations.get(i, default) for i in ids]
-    total = sum(times) or 1.0
-    out, start = {}, 0.0
-    for i, t in zip(ids, times):
-        out[i] = min(n - 1, int(n * (start + t / 2) / total))
-        start += t
+    out, k, acc, left = {}, 0, 0.0, sum(times)
+    share = left / n
+    for j, (i, t) in enumerate(zip(ids, times)):
+        if k < n - 1 and acc > 0 and (acc + t / 2 > share or len(ids) - j == n - 1 - k):
+            k, acc, share = k + 1, 0.0, left / (n - 1 - k)
+        out[i] = k
+        acc += t
+        left -= t
     return out
 
 

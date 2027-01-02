@@ -3,7 +3,7 @@
 #
 # The work runs in parallel jobs: `build` makes the wheel once; `rust` runs
 # clippy and vkcore's tests; `pytest` runs tests/python in parts
-# (tools/ci/shard.py), six with 8-lane subgroups and four with 16-lane
+# (tools/ci/shard.py), six with 8-lane subgroups and five with 16-lane
 # subgroups and no float64; `opinfo` checks the CPU dtype-error table and runs
 # the OpInfo sweep. `test`, the check main requires, passes when all of them
 # pass and the parts together ran every collected test exactly once
@@ -178,7 +178,9 @@ jobs:
           tools/ci/build_cache.sh save ~/build-outputs
 
   # tests/python in parts of about equal time (tools/ci/durations.json), each
-  # job installing the wheel from `build`.
+  # job installing the wheel from `build`. The longest part is bounded by the
+  # longest test (test_factorisations_in_pieces_match, about 27 minutes with
+  # 8 lanes), which has one to itself.
   pytest:
     name: pytest (${{ matrix.lanes }} lanes, ${{ matrix.shard }}/${{ matrix.shards }})
     needs: build
@@ -195,10 +197,11 @@ jobs:
           - { lanes: 8, shard: 4, shards: 6 }
           - { lanes: 8, shard: 5, shards: 6 }
           - { lanes: 8, shard: 6, shards: 6 }
-          - { lanes: 16, shard: 1, shards: 4 }
-          - { lanes: 16, shard: 2, shards: 4 }
-          - { lanes: 16, shard: 3, shards: 4 }
-          - { lanes: 16, shard: 4, shards: 4 }
+          - { lanes: 16, shard: 1, shards: 5 }
+          - { lanes: 16, shard: 2, shards: 5 }
+          - { lanes: 16, shard: 3, shards: 5 }
+          - { lanes: 16, shard: 4, shards: 5 }
+          - { lanes: 16, shard: 5, shards: 5 }
     steps:
       - uses: actions/checkout@v4
 
