@@ -21,6 +21,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -73,6 +74,98 @@ struct SplitKParams {
   int32_t cin_sm, cin_sn, cin_sb;
 };
 static_assert(sizeof(SplitKParams) == 80, "must match shaders/splitk.slang");
+
+int64_t env_int(const char* name, int64_t fallback);
+
+// Work a matrix product's dispatch does at most, in multiply-adds (float64
+// and int64 ones counted 16 times: most GPUs run them at 1/4 to 1/64 of the
+// float32 rate): 2^33 times the device's float32 lanes over 96 (at least 1:
+// the HD 530, lavapipe and devices that report no compute units), 2^29 on
+// Arm GPUs (Mali). About 0.1 s a dispatch or less: on the HD 530 float32
+// products ran 94 G multiply-adds a second (2^33 in 91 ms) and float64 13
+// G (41 ms); on an AMD iGPU of 12 compute units (8) float32 484 G (142 ms)
+// and float64 48 G (90 ms); a Mali-G31 runs about 2 G (0.25 s). A longer
+// dispatch cannot be cut by the stream's bound on a submission's time
+// (vkcore's pacing.rs), and GPU watchdogs reset the device past 2 s on
+// Windows (0.5 s under Linux's panfrost): 2048^3 in float64 took 661 ms in
+// one dispatch on the HD 530, 4096^3 would take 5 s (M279). The testing
+// switch TORCH_VK_GEMM_DISPATCH_WORK=n sets it on every device.
+int64_t gemm_dispatch_work() {
+  static const int64_t forced = env_int("TORCH_VK_GEMM_DISPATCH_WORK", 0);
+  if (forced > 0) return forced;
+  VK_PER_DEVICE(int64_t, work, [] {
+    uint32_t vendor = vkt_vendor_id();
+    if (vendor == 0x13B5) return int64_t(1) << 29;
+    int64_t lanes = vendor == 0x1002 ? 64 : vendor == 0x10DE || vendor == 0x8086 ? 128 : 0;
+    return (int64_t(1) << 33) * std::max<int64_t>(static_cast<int64_t>(vkt_compute_units()) * lanes / 96, 1);
+  }());
+  return work;
+}
+
+// Element sizes in bytes of a product's operands (GemmParams' a, b, c and
+// cin), for the pieces' addresses.
+struct GemmBytes {
+  int64_t a, b, c, cin;
+};
+
+// Queues `run` (one dispatch of a matrix product p's kernel over gx x gy x
+// gz workgroups: tiles of tile_m rows of C along y, zper workgroups along z
+// per matrix of the batch, as split-k's pieces of k) in pieces whose work,
+// batch m n k multiply-adds (x16 for float64 and int64), stays within
+// gemm_dispatch_work(): whole matrices of the batch, else whole tiles' rows
+// of one matrix. A piece is the same kernel, specialisation constants and
+// tiles, its A, C and Cin addresses moved to its first matrix and row, m its
+// rows: each element of C sums the same products in the same order as in
+// one dispatch, the same bits (no piece splits k). Columns are never split:
+// a tile's row that passes the limit alone (n k in the billions) runs whole.
+void gemm_pieces(const GemmParams& p, int64_t gx, int64_t gy, int64_t gz, int64_t zper, int64_t tile_m,
+                 const GemmBytes& e, at::ScalarType t,
+                 const std::function<void(const GemmParams&, uint32_t, uint32_t, uint32_t)>& run) {
+  int64_t batch = gz / zper, scale = t == at::kDouble || t == at::kLong ? 16 : 1, cap = gemm_dispatch_work();
+  int64_t per_row = int64_t(p.n) * int64_t(p.k) * scale, per_matrix = per_row * int64_t(p.m);
+  if (per_matrix * batch <= cap || per_row == 0 || (batch == 1 && gy == 1)) {
+    run(p, static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(gz));
+    return;
+  }
+  auto moved = [&](int64_t b0, int64_t r0) {
+    GemmParams q = p;
+    q.a += static_cast<uint64_t>((b0 * p.a_sb + r0 * p.a_sm) * e.a);
+    q.b += static_cast<uint64_t>(b0 * p.b_sb * e.b);
+    q.c += static_cast<uint64_t>((b0 * zper * p.c_sb + r0 * p.c_sm) * e.c);
+    if (p.cin != 0) q.cin += static_cast<uint64_t>((b0 * p.cin_sb + r0 * p.cin_sm) * e.cin);
+    return q;
+  };
+  if (per_matrix <= cap) {
+    int64_t most = cap / per_matrix;
+    for (int64_t b0 = 0; b0 < batch; b0 += most) {
+      int64_t bl = std::min(most, batch - b0);
+      run(moved(b0, 0), static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(bl * zper));
+    }
+    return;
+  }
+  int64_t rows = std::max<int64_t>(cap / per_row / tile_m, 1) * tile_m;
+  for (int64_t b0 = 0; b0 < batch; b0++) {
+    for (int64_t r0 = 0; r0 < int64_t(p.m); r0 += rows) {
+      GemmParams q = moved(b0, r0);
+      q.m = static_cast<uint32_t>(std::min<int64_t>(rows, int64_t(p.m) - r0));
+      run(q, static_cast<uint32_t>(gx), static_cast<uint32_t>(ceil_div(int64_t(q.m), tile_m)),
+          static_cast<uint32_t>(zper));
+    }
+  }
+}
+
+// The element sizes of gemm_params(a, b, c, cin)'s operands.
+GemmBytes gemm_bytes(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, const at::Tensor* cin) {
+  return {static_cast<int64_t>(a.element_size()), static_cast<int64_t>(b.element_size()),
+          static_cast<int64_t>(c.element_size()), cin != nullptr ? static_cast<int64_t>(cin->element_size()) : 0};
+}
+
+// gemm_pieces for a kernel whose only parameters are p.
+void dispatch_gemm(const std::string& kernel, const std::vector<uint32_t>& spec, const GemmParams& p, int64_t gx,
+                   int64_t gy, int64_t gz, int64_t zper, int64_t tile_m, const GemmBytes& e, at::ScalarType t) {
+  gemm_pieces(p, gx, gy, gz, zper, tile_m, e, t,
+              [&](const GemmParams& q, uint32_t x, uint32_t y, uint32_t z) { dispatch(kernel, spec, q, x, y, z); });
+}
 
 // shaders/gemmcm.slang's tiles (its axis TILE): label, BM, BN.
 struct CoopTile {
@@ -714,7 +807,7 @@ namespace {
 // results are the same from run to run. Returns false where the workspace
 // would be too large to address (the caller then runs the product whole).
 bool split_k_gemm(const std::string& kernel, std::vector<uint32_t> spec, size_t split_spec, GemmParams p, int64_t gx,
-                  int64_t gy, int64_t splits, int64_t kc, const at::Tensor& c, const at::Tensor* cin, double alpha,
+                  int64_t gy, int64_t tile_m, const GemmBytes& e, int64_t splits, int64_t kc, const at::Tensor& c, const at::Tensor* cin, double alpha,
                   double beta, at::ScalarType partial) {
   int64_t batch = c.size(0), m = c.size(1), n = c.size(2);
   if (batch * splits > kMaxGroups || batch * splits * m * n > (int64_t(1) << 28)) {
@@ -731,7 +824,10 @@ bool split_k_gemm(const std::string& kernel, std::vector<uint32_t> spec, size_t 
   q.c_sn = 1;
   spec[0] = 0;
   spec[split_spec] = 1;
-  dispatch(kernel, spec, q, static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(batch * splits));
+  GemmBytes ew = e;
+  ew.c = static_cast<int64_t>(c10::elementSize(partial));
+  ew.cin = 0;
+  dispatch_gemm(kernel, spec, q, gx, gy, batch * splits, splits, tile_m, ew, c.scalar_type());
   split_k_finish(ws, splits, c, use_cin ? cin : nullptr, alpha, beta);
   return true;
 }
@@ -830,10 +926,11 @@ bool coop_gemm(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor&
   std::vector<uint32_t> spec = {p.cin != 0 ? 1u : 0u, coop_mode(a), coop_mode(b), 0u, static_cast<uint32_t>(group),
                                 t == at::kFloat ? 1u : 0u};  // (C_F32)
   int64_t kc = 0, splits = split_pieces(plan.splits, k, kc);
-  if (splits > 1 && split_k_gemm(kernel, spec, 3, p, gx, gy, splits, kc, c, cin, alpha, beta, at::kFloat)) {
+  if (splits > 1 && split_k_gemm(kernel, spec, 3, p, gx, gy, tile.bm, gemm_bytes(a, b, c, cin), splits, kc, c, cin, alpha, beta,
+                                   at::kFloat)) {
     return true;
   }
-  dispatch(kernel, spec, p, static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(batch));
+  dispatch_gemm(kernel, spec, p, gx, gy, batch, 1, tile.bm, gemm_bytes(a, b, c, cin), t);
   return true;
 }
 
@@ -891,7 +988,8 @@ bool coop_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c)
   std::string kernel = std::string(t == at::kHalf ? "gemmcm_f16_" : "gemmcm_bf16_") + tile.label;
   int64_t group = gemm_group() >= 0 ? gemm_group() : 0;
   std::vector<uint32_t> spec = {0u, coop_mode(a), coop_mode(b), 0u, static_cast<uint32_t>(group), 0u};
-  return split_k_gemm(kernel, spec, 3, p, gx, gy, batch * splits, kc, c3, nullptr, 1.0, 0.0, at::kFloat);
+  return split_k_gemm(kernel, spec, 3, p, gx, gy, tile.bm, gemm_bytes(a, b, c3, nullptr), batch * splits, kc, c3, nullptr,
+                      1.0, 0.0, at::kFloat);
 }
 
 namespace {
@@ -961,9 +1059,8 @@ bool gemm4s(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor& c_
   GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
   p.alpha = pack_param(alpha, at::kFloat);  // (the kernel scales in float32)
   p.beta = pack_param(beta, at::kFloat);
-  dispatch(std::string("gemm4s_") + (half_math ? "f16h" : storage_label(t)), {p.cin != 0 ? 1u : 0u}, p,
-           static_cast<uint32_t>(ceil_div(n, tile_n)), static_cast<uint32_t>(ceil_div(m, kTile4sM)),
-           static_cast<uint32_t>(batch));
+  dispatch_gemm(std::string("gemm4s_") + (half_math ? "f16h" : storage_label(t)), {p.cin != 0 ? 1u : 0u}, p,
+                ceil_div(n, tile_n), ceil_div(m, kTile4sM), batch, 1, kTile4sM, gemm_bytes(a, b, c, cin), t);
   return true;
 }
 
@@ -1085,10 +1182,11 @@ bool gemmsg16(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, con
   std::vector<uint32_t> spec = gemmsg_spec(p, t, tile.id);
   // (split as the float32 product would be: float32 partial sums, added up
   // and rounded once by splitk's 16-bit instance, M171)
-  if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, at::kFloat)) {
+  if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, tile_m, gemm_bytes(a, b, c, cin), splits, kc, c, cin, alpha, beta,
+                                   at::kFloat)) {
     return true;
   }
-  dispatch(kernel, spec, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(batch));
+  dispatch_gemm(kernel, spec, p, sx, sy, batch, 1, tile_m, gemm_bytes(a, b, c, cin), t);
   return true;
 }
 
@@ -1140,13 +1238,14 @@ bool gemmsg_bmm_sum(const at::Tensor& a, const at::Tensor& b, const at::Tensor& 
   GemmParams p = gemm_params(a, b, prod, nullptr, 1.0, 0.0);
   std::vector<uint32_t> spec = gemmsg_spec(p, t, tile.id);  // (no Cin)
   if (splits > 1) {
-    if (!split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, prod, nullptr, 1.0, 0.0, at::kFloat)) {
+    if (!split_k_gemm(kernel, spec, 1, p, sx, sy, tile_m, gemm_bytes(a, b, prod, nullptr), splits, kc, prod, nullptr, 1.0,
+                      0.0, at::kFloat)) {
       return false;
     }
   } else {
     p.kc = static_cast<uint32_t>(ceil_div(k, 32) * 32);  // (one piece: all of k)
     spec[1] = 1;
-    dispatch(kernel, spec, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(batch));
+    dispatch_gemm(kernel, spec, p, sx, sy, batch, 1, tile_m, gemm_bytes(a, b, prod, nullptr), t);
   }
   c.copy_(prod.sum(0));
   return true;
@@ -1203,10 +1302,11 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
       int64_t splits = split_pieces(
           sg_wanted_splits(sg_groups, k),
           k, kc, kSgSplitAlign);
-      if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, splits, kc, c, cin, alpha, beta, c.scalar_type())) {
+      if (splits > 1 && split_k_gemm(kernel, spec, 1, p, sx, sy, tile_m, gemm_bytes(a, b, c, cin), splits, kc, c, cin,
+                                       alpha, beta, c.scalar_type())) {
         return true;
       }
-      dispatch(kernel, spec, p, static_cast<uint32_t>(sx), static_cast<uint32_t>(sy), static_cast<uint32_t>(batch));
+      dispatch_gemm(kernel, spec, p, sx, sy, batch, 1, tile_m, gemm_bytes(a, b, c, cin), c.scalar_type());
       return true;
     }
   }
@@ -1231,12 +1331,12 @@ bool gemm_whole(const at::Tensor& a, const at::Tensor& b, const at::Tensor& c, c
   GemmParams p = gemm_params(a, b, c, cin, alpha, beta);
   bool use_cin = p.cin != 0;
   if (gemm4_type && prefer_gemm4() && gemm4_layout(a, b, n, k) && (m + kTile4M - 1) / kTile4M <= kMaxGroups) {
-    dispatch(std::string("gemm4_") + dtype_label(c.scalar_type()), {use_cin ? 1u : 0u}, p, static_cast<uint32_t>((n + kTile4N - 1) / kTile4N),
-             static_cast<uint32_t>((m + kTile4M - 1) / kTile4M), static_cast<uint32_t>(batch));
+    dispatch_gemm(std::string("gemm4_") + dtype_label(c.scalar_type()), {use_cin ? 1u : 0u}, p, ceil_div(n, kTile4N),
+                  ceil_div(m, kTile4M), batch, 1, kTile4M, gemm_bytes(a, b, c, cin), c.scalar_type());
     return true;
   }
-  dispatch(std::string("gemm_") + dtype_label(c.scalar_type()), {use_cin ? 1u : 0u}, p,
-           static_cast<uint32_t>(gx), static_cast<uint32_t>(gy), static_cast<uint32_t>(batch));
+  dispatch_gemm(std::string("gemm_") + dtype_label(c.scalar_type()), {use_cin ? 1u : 0u}, p, gx, gy, batch, 1, kTile,
+                gemm_bytes(a, b, c, cin), c.scalar_type());
   return true;
 }
 
@@ -1711,8 +1811,13 @@ bool gemmsg_segmented(const at::Tensor& a, const at::Tensor& b, const at::Tensor
   p.cin_sseg = 0;
   std::vector<uint32_t> spec = gemmsg_spec(p.g, at::kFloat, tile.id);
   spec.push_back(1);  // SEG
-  dispatch(gemmsg_kernel(dtype_label(at::kFloat), lanes), spec, p, static_cast<uint32_t>(sx),
-           static_cast<uint32_t>(sy), 1u);
+  std::string kernel = gemmsg_kernel(dtype_label(at::kFloat), lanes);
+  gemm_pieces(p.g, sx, sy, 1, 1, tile_m, gemm_bytes(a, b, c, cin), at::kFloat,
+              [&](const GemmParams& g, uint32_t x, uint32_t y, uint32_t z) {
+                auto q = p;
+                q.g = g;
+                dispatch(kernel, spec, q, x, y, z);
+              });
   return true;
 }
 

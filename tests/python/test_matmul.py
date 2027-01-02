@@ -672,6 +672,71 @@ def test_coopmat_coverage():
 # (2^-20 of the products' magnitudes, as the 16-bit tests allow).
 PRECISION_BOUND = {"medium": 2**-7 + 2**-16 + 2**-20, "high": 2**-14 + 2**-20}
 
+DISPATCH_PIECES_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+torch.manual_seed(0)
+caps = tv._native.capabilities()
+dtypes = [torch.float32, torch.int32] + ([torch.float64] if caps & 1 else [])
+dtypes += [torch.float16, torch.bfloat16] if caps & 4 else []
+def digest(x):
+    return hashlib.sha256(x.cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:16]
+lines = []
+for dt in dtypes + [torch.complex64, "high"]:
+    if dt == "high":  # (float32 on bfloat16 parts, where the device has them)
+        if not caps & 32:
+            continue
+        torch.set_float32_matmul_precision("high")
+        dt = torch.float32
+    def rand(*shape):
+        x = torch.randn(*shape, dtype=torch.complex64 if dt == torch.complex64 else torch.float32)
+        return ((x * 20).round().to(dt) if dt == torch.int32 else x.to(dt)).to("vk")
+    one = 1 if dt == torch.int32 else 0.5
+    out = []
+    for m, k, n in [(300, 200, 500), (333, 70, 129), (45, 3000, 40)]:
+        a, b = rand(m, k), rand(k, n)
+        out += [a @ b, a.t().contiguous().t() @ b, a @ b.t().contiguous().t()]
+    a, b, bias = rand(260, 90, ), rand(90, 310), rand(310)
+    out.append(torch.addmm(bias, a, b, beta=one, alpha=2 if dt == torch.int32 else 1.5))
+    x = rand(400, 300)
+    out.append(x[3:390, 5:95] @ x[:90, 1:290])  # (strided views)
+    a, b, c = rand(50, 20, 30), rand(50, 30, 10), rand(10)  # (many small matrices: pieces of the batch)
+    out += [torch.bmm(a, b), torch.baddbmm(c, a, b, beta=one)]
+    a, b = rand(3, 200, 150), rand(3, 150, 170)  # (rows of each matrix)
+    out.append(torch.bmm(a, b))
+    if dt in (torch.float32, torch.float16, torch.bfloat16):
+        w = rand(48, 24, 3, 3)
+        out.append(F.conv2d(rand(2, 24, 40, 40), w, padding=1))  # (convolutions' products)
+    lines.append(f"{dt} " + " ".join(digest(o) for o in out))
+    torch.set_float32_matmul_precision("highest")
+print(tv.fallback_counts())
+print(tv._native.dispatch_count())
+print("\n".join(lines))
+"""
+
+
+@pytest.mark.parametrize("env", [{}, dict(TORCH_VK_GEMM="tiled"), dict(TORCH_VK_GEMM="float4"),
+                                 dict(TORCH_VK_SPLIT_K="3")])
+def test_products_in_dispatch_pieces_same_bits(env):
+    # TORCH_VK_GEMM_DISPATCH_WORK=n (M279) caps the multiply-adds of a
+    # product's dispatch (x16 for float64 and int64): past it, the same
+    # kernel runs on pieces of the batch, else of whole tiles' rows, at
+    # offsets of A, C and Cin. At 2^16 nearly every product here runs a piece
+    # per tile row (or per few matrices of a batch), in every route (by
+    # default gemmsg.slang or gemmcm.slang, else gemm.slang's tiles,
+    # gemm4.slang or gemm4s.slang, and split k): the same bits as whole.
+    def run(extra):
+        out = subprocess.run([sys.executable, "-c", DISPATCH_PIECES_SCRIPT], env=dict(os.environ, **env, **extra),
+                             capture_output=True, text=True, timeout=900)
+        assert out.returncode == 0, out.stderr[-3000:]
+        lines = out.stdout.strip().splitlines()
+        assert lines[0] == "{}", f"ran on the CPU: {lines[0]}"
+        return int(lines[1]), lines[2:]
+    (n_whole, whole), (n_pieces, pieces) = run({}), run(dict(TORCH_VK_GEMM_DISPATCH_WORK=str(2**16)))
+    assert len(whole) >= 3 and n_pieces > n_whole + 100, (n_whole, n_pieces)
+    for w, p in zip(whole, pieces, strict=True):
+        assert w == p, f"whole: {w}\npieces: {p}"
+
+
 PRECISION_SCRIPT = r"""
 import os, sys, torch, torch_vulkan as tv
 precision, bound = sys.argv[1], float(sys.argv[2])
