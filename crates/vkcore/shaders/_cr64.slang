@@ -495,6 +495,7 @@ double log_cr64(double x) { return cr64_log_k(x, 0); }
 // fewer) is left to the slow path's nearest, as the CPU's pow.
 double pow_cr64(double x, double y)
 {
+    if (x == 1.0l) return 1.0l;  // (also (-1)^y for even y, after the caller's negation)
     if (abs(y) > 1.180591620717411303424e21l)  // |y| > 2^70: |y ln x| > 2^17 for x != 1
         return (x > 1.0l) == (y > 0.0l) ? f64_inf() : 0.0l;
     double2 l = cr64_ln(x, false).xy;
