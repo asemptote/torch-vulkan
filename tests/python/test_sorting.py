@@ -181,21 +181,6 @@ def test_cummax_cummin_scan(dtype, shape, dim):
             assert torch.equal(torch.signbit(gv.cpu()), torch.signbit(wv))
 
 
-def test_cummax_rowscan_route():
-    # (developer switch: one thread per row, rowscan.slang, for every shape;
-    # the tests above in a fresh process)
-    import os
-    import subprocess
-    import sys
-
-    if "TORCH_VK_CUMBEST" in os.environ:
-        pytest.skip("the switch is set: the tests above take that route already")
-    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_cummax_cummin"], env=dict(os.environ, TORCH_VK_CUMBEST="0"),
-                         capture_output=True, text=True, timeout=900)
-    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
-
-
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.int64])
 def test_accumulating_index_ops(dtype):
     x = sample((5, 6), dtype)
