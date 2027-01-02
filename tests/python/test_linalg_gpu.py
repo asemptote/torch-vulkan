@@ -320,6 +320,30 @@ def test_eigh_small_route():
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(6, 4, 4), (5, 17, 17), (3, 33, 33), (2, 64, 64), (13, 64, 64), (257, 64, 64),
+                                   (300, 64, 64), (301, 17, 17)])
+def test_eigh_reduce_small(dtype, shape):
+    # the tridiagonal reduction of up to 64 rows in one dispatch, four
+    # matrices a workgroup (latrd.slang's SMALL, M227); 300 of 64 rows: two
+    # dispatches of at most 256 matrices. Batches that leave the last
+    # workgroup, and of QL's PACKED the last lanes, partly filled, the last
+    # matrix at the end of its own allocation: a lane past a matrix's rows
+    # once read beyond it (a select's load) and lost the AMD iGPU's device
+    if shape[0] > 256 and dtype != torch.float32:
+        pytest.skip("one dtype is enough for the largest batch")
+    gen = make_complex if dtype.is_complex else make
+    a = hermitian(gen(shape, dtype, 3), False)
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    with on_gpu():
+        w, v = torch.linalg.eigh(a.to("vk"))
+    w, v = w.cpu(), v.cpu()
+    check_close(w, torch.linalg.eigvalsh(a), real, 100)
+    eye = torch.eye(shape[-1], dtype=dtype).expand_as(a)
+    check_close(v.mH @ v, eye, real, 100)
+    check_close(a @ v, v * w.unsqueeze(-2).to(dtype), real, 100)
+
+
 def hermitian(a, upper):
     t = a.triu(1) if upper else a.tril(-1)
     return t + t.mH + torch.diag_embed(a.diagonal(0, -2, -1).real.to(a.dtype))
@@ -621,7 +645,9 @@ def test_matrix_exp(dtype):
     ("TORCH_VK_EIGH_QL", "1", "test_eigh_tridiagonal or test_eigh_blocked_scaled"),
     ("TORCH_VK_SVD_JACOBI", "1", "test_svd_bidiagonal"),
     ("TORCH_VK_SVD_SMALL", "0", "test_svd or test_lstsq"),
-], ids=["eigh_ql", "svd_jacobi", "svd_rounds"])
+    ("TORCH_VK_EIGH_REDUCE_SMALL", "0", "test_eigh"),
+    ("TORCH_VK_EIGH_QL_PACKED", "0", "test_eigh"),
+], ids=["eigh_ql", "svd_jacobi", "svd_rounds", "eigh_reduce_steps", "eigh_ql_workgroups"])
 def test_forced_routes(switch, value, sel):
     # (the developer switches that force the other route for every size: QL
     # instead of divide and conquer, Jacobi instead of bidiagonalisation, and
@@ -643,13 +669,17 @@ def test_forced_routes(switch, value, sel):
 @pytest.mark.parametrize("switches", [{"TORCH_VK_QR_GROUPS": "1"},
                                       {"TORCH_VK_QR_STEP": "0"},
                                       {"TORCH_VK_QR_STEP": "0", "TORCH_VK_QR_GROUPS": "1"},
-                                      {"TORCH_VK_QR_SMALL": "0"}],
-                         ids=["one_group", "two_dispatches", "two_dispatches_one_group", "small_by_panels"])
+                                      {"TORCH_VK_QR_SMALL": "0"},
+                                      {"TORCH_VK_QR_SMALL": "1"}],
+                         ids=["one_group", "two_dispatches", "two_dispatches_one_group", "small_by_panels",
+                              "small_always"])
 def test_qr_panel_routes(switches):
     # (developer switches: the QR panel on one workgroup per matrix, taking
     # every chunk of 256 rows (M180), and with two dispatches per column, DOT
     # and UPD, rather than one (M181); small matrices by the panels instead
-    # of SMALL (M228); the QR tests above in a fresh process)
+    # of SMALL (M228), and SMALL for every batch, as on AMD GPUs it is not
+    # for many matrices of 48 columns or more (M290); the QR tests above in
+    # a fresh process)
     import os
     import subprocess
     import sys

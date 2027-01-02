@@ -32,6 +32,8 @@ import weakref
 
 import torch
 import torch.distributed as dist
+
+from . import _native
 from torch._C._distributed_c10d import (
     AllgatherOptions,
     AllreduceCoalescedOptions,
@@ -184,7 +186,7 @@ _IN_PLACE = {
 }
 
 
-def _reduce_in_place(t, got, op, rank, world):
+def _reduce_in_place(t, part, op, rank, world):
     """The reduction of ``_reduce`` written straight into ``t`` (rank
     ``rank``'s own values), one device pass fewer: (p0 + p1) + p2 + ... in
     rank order, where rank 0 and rank 1 hold p0 or p1 and the first
@@ -193,7 +195,8 @@ def _reduce_in_place(t, got, op, rank, world):
     other of the two, then t op= p2, p3, ... Returns False where this does
     not apply: other ranks, 16-bit floats (which accumulate in float32),
     bool, and MIN and MAX (whose choice between -0 and +0 may depend on
-    the order of the arguments)."""
+    the order of the arguments). ``part(q)`` is rank q's values on the
+    device."""
     op = _red_op(op)
     name = _IN_PLACE.get(op)
     if name is None or rank > 1 or t.dtype in _FLOAT16 or t.dtype == torch.bool:
@@ -204,10 +207,94 @@ def _reduce_in_place(t, got, op, rank, world):
         return False
     fn = getattr(t, name)
     for q in [1 - rank] + list(range(2, world)):
-        fn(_from_bytes(got[q], t).to(t.device))
+        fn(part(q))
     if op == ReduceOp.RedOpType.AVG:
         t.div_(world)
     return True
+
+
+# ---------------------------------------------------------------- host copies
+#
+# An all-reduce's tensor goes to the host and the peers' values come back
+# to the device (docs/log/M258). A plain ``.cpu()`` or ``.to("vk")``
+# waits for all the work queued on the device, the rest of the backward
+# included. Instead, the caller records a timeline value when it issues the
+# all-reduce (everything that wrote the tensor was queued before it), and
+# the communication thread copies the tensor out of the device's mapping
+# once that batch has finished; the peers' values go into receive buffers
+# kept from one call to the next, each written once the sums that last
+# read it have finished. Unmapped memory is copied as before, after all the
+# queued work.
+
+# Receive buffers kept per device, size and peer: a new one is used while
+# the sums reading the last one may still be queued.
+_RECV_RING = 2
+
+
+def _flush(t):
+    """Submits the work queued on ``t``'s device; the timeline value that
+    signals its end."""
+    return _native.flush_for(t.data_ptr())
+
+
+def _fast_copies(t):
+    return t.is_contiguous() and t.numel() > 0 and not t.is_conj() and not t.is_neg()
+
+
+class _HostCopies:
+    """A group's buffers for its all-reduces' host copies, and what its own
+    device work has written: per device, (lo, hi, value) for each range of
+    device memory written by work that the batch ``value`` ends."""
+
+    def __init__(self):
+        self._send, self._recv, self._written = {}, {}, {}
+
+    def send(self, t, after):
+        """``t``'s bytes, in a CPU uint8 tensor kept for reuse, once the
+        batch ``after`` has finished, and the group's own earlier work
+        writing those bytes (an all-reduce of the same tensor, say)."""
+        n = t.numel() * t.element_size()
+        lo, hi = t.data_ptr(), t.data_ptr() + n
+        written = self._written.setdefault(t.device, [])
+        wait = max([after] + [v for (l, h, v) in written if l < hi and lo < h])
+        # (later calls were issued after this one, so the batch they wait
+        # for ends everything up to this one's: an entry for work submitted
+        # by then is no longer needed)
+        written[:] = [w for w in written if w[2] > after]
+        buf = self._send.get(n)
+        if buf is None:
+            buf = self._send[n] = torch.empty(n, dtype=torch.uint8)
+        _native.read_after(t.data_ptr(), buf.data_ptr(), n, wait)
+        return buf
+
+    def recv(self, t, slot, data, used):
+        """The bytes ``data`` (a CPU uint8 tensor) in a receive buffer for
+        ``t``'s device, size and ``slot``, read as a tensor like ``t``; the
+        buffer is appended to ``used`` (for ``finished``)."""
+        n = t.numel() * t.element_size()
+        ring = self._recv.setdefault((t.device, n, slot), [])
+        if len(ring) < _RECV_RING:
+            # (a new buffer's memory may still be in use by queued work, as
+            # the pool reuses memory in stream order: wait for all of it)
+            buf = torch.empty(n, dtype=torch.uint8, device=t.device)
+            entry = [buf, _flush(buf)]
+        else:
+            entry = ring.pop(0)
+        ring.append(entry)
+        buf, last = entry
+        data = data.contiguous()
+        _native.write_after(buf.data_ptr(), data.data_ptr(), n, last)
+        used.append(entry)
+        return buf.view(t.dtype).view(t.shape)
+
+    def finished(self, t, used):
+        """Submits the reduction just queued into ``t`` from the buffers
+        ``used``, and records what it writes and reads."""
+        value = _flush(t)
+        n = t.numel() * t.element_size()
+        self._written.setdefault(t.device, []).append((t.data_ptr(), t.data_ptr() + n, value))
+        for entry in used:
+            entry[1] = value
 
 
 # ---------------------------------------------------------------- transports
@@ -535,6 +622,7 @@ class VkProcessGroup(dist.ProcessGroup):
         if dist.is_gloo_available():
             self._gloo = dist.ProcessGroupGloo(dist.PrefixStore("gloo", store), rank, world, timeout)
         self._transport = _choose_transport(dist.PrefixStore("vk", store), rank, world, timeout)
+        self._copies = _HostCopies()
         self._comm = _CommThread(f"vk-pg-{rank}") if _async_default() else None
         weakref.finalize(self, VkProcessGroup._close, self._comm, self._transport)
 
@@ -575,12 +663,31 @@ class VkProcessGroup(dist.ProcessGroup):
         return [t if r == self._rank else _from_bytes(b, t).to(t.device)
                 for r, b in enumerate(got)]
 
-    def _allreduce_now(self, tensors, op):
+    def _allreduce_now(self, tensors, op, after=None):
+        """All-reduce ``tensors``; ``after`` (from ``_issue``) is the
+        timeline value by which everything that wrote them was submitted,
+        or None to copy them as a plain ``.cpu()`` does."""
         for t in tensors:
-            got = self._transport.allgather(_to_bytes(t))
-            if not _reduce_in_place(t, got, op, self._rank, self._world):
-                t.copy_(_reduce(self._parts(t, got), op, self._world))
+            if after is None or t.device != tensors[0].device or not _fast_copies(t):
+                got = self._transport.allgather(_to_bytes(t))
+                part = lambda q: _from_bytes(got[q], t).to(t.device)  # noqa: E731,B023
+                if not _reduce_in_place(t, part, op, self._rank, self._world):
+                    t.copy_(_reduce(self._parts(t, got), op, self._world))
+                continue
+            got = self._transport.allgather(self._copies.send(t, after))
+            used = []
+            part = lambda q: self._copies.recv(t, q, got[q], used)  # noqa: E731,B023
+            if not _reduce_in_place(t, part, op, self._rank, self._world):
+                parts = [t if r == self._rank else part(r) for r in range(self._world)]
+                t.copy_(_reduce(parts, op, self._world))
+            self._copies.finished(t, used)
         return tensors
+
+    @staticmethod
+    def _issue(tensors):
+        """The timeline value by which the work queued so far on the
+        tensors' device (everything that wrote them) is submitted."""
+        return _flush(tensors[0]) if tensors and tensors[0].numel() > 0 else None
 
     def _allgather_now(self, outs, t):
         got = self._transport.allgather(_to_bytes(t))
@@ -616,13 +723,15 @@ class VkProcessGroup(dist.ProcessGroup):
         if not _vk(tensors):
             return self._cpu().allreduce(tensors, opts)
         op = opts.reduceOp
-        return self._run(lambda: self._allreduce_now(tensors, op))
+        after = self._issue(tensors)
+        return self._run(lambda: self._allreduce_now(tensors, op, after))
 
     def allreduce_coalesced(self, tensors, opts=AllreduceCoalescedOptions()):
         if not _vk(tensors):
             return self._cpu().allreduce_coalesced(tensors, opts)
         op = opts.reduceOp
-        return self._run(lambda: self._allreduce_now(tensors, op))
+        after = self._issue(tensors)
+        return self._run(lambda: self._allreduce_now(tensors, op, after))
 
     def reduce(self, tensors, opts=ReduceOptions()):
         if not _vk(tensors):
