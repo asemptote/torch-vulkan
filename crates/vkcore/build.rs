@@ -302,8 +302,10 @@ fn main() {
         }
     }
 
-    // Run slangc on every stale variant, a bounded number at a time: each
-    // instance peaks near 400 MB, and hundreds at once exhaust memory. Beyond
+    // Run slangc on every stale variant, a bounded number at a time: most
+    // instances peak near 400 MB, a few at 2-7 GB (fused_row's and fused's
+    // slots variants, unary's 16-bit vector ones; neighbours in this order, so
+    // they tend to run together), and hundreds at once exhaust memory. Beyond
     // one per logical CPU the build is no faster (measured: 4 jobs 30 s, 8
     // jobs 24 s, 12-16 jobs 23-25 s for 233 variants on a 4-core laptop).
     // VKCORE_SLANGC_JOBS overrides the count.

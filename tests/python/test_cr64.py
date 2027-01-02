@@ -1,5 +1,5 @@
-"""Correctly rounded float64 exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh, tanh
-and erf (shaders/_cr64.slang, #54): a sample
+"""Correctly rounded float64 exp, exp2, expm1, log, log2, log10, log1p, sinh, cosh, tanh,
+erf and pow (shaders/_cr64.slang, #54, #391): a sample
 of inputs, the special values and the edges of the ranges, against mpmath's
 result rounded once. tools/dev/cr64_check.py checks larger samples.
 
@@ -99,3 +99,41 @@ def test_special_values(fn):
     torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)
     num = ~torch.isnan(want)  # (a NaN's sign means nothing)
     assert torch.equal(torch.signbit(got[num]), torch.signbit(want[num]))  # (log(1) = +0, expm1(-0) = -0, ...)
+
+
+def test_pow_correctly_rounded():
+    # float64 pow (#391, M288): e^(y ln x) in double-double with Ziv's test. Bases
+    # over the whole range with small exponents, moderate bases with large ones,
+    # bases near 1 with |y| up to 1e6 (where y ln x loses most), negative bases
+    # with integer exponents; results kept normal (mpmath's float() rounds once
+    # only there)
+    mpmath = pytest.importorskip("mpmath")
+    rng = np.random.default_rng(5)
+    k = 800
+    x = np.concatenate([np.exp(rng.uniform(-700, 700, k)), rng.uniform(0, 10, k), 1 + rng.uniform(-1e-3, 1e-3, k),
+                        -np.exp(rng.uniform(-20, 20, k)), np.exp(rng.uniform(-10, 10, k)), [2.0, 3.0, 0.5, 10.0]])
+    y = np.concatenate([rng.uniform(-3, 3, k), rng.uniform(-60, 60, k), rng.uniform(-1e6, 1e6, k),
+                        rng.integers(-60, 61, k).astype(np.float64), rng.integers(-64, 65, k).astype(np.float64),
+                        [0.5, 0.5, 0.5, -1.0]])
+    mpmath.mp.prec = 200
+    want = np.array([float(mpmath.power(mpmath.mpf(a), mpmath.mpf(b))) for a, b in zip(x.tolist(), y.tolist())])
+    keep = np.isfinite(want) & (np.abs(want) >= 2.2250738585072014e-308)
+    x, y, want = x[keep], y[keep], want[keep]
+    with on_gpu():
+        got = torch.pow(torch.from_numpy(x).to("vk"), torch.from_numpy(y).to("vk")).cpu().numpy()
+    bad = np.nonzero(got != want)[0]
+    assert bad.size == 0, [(x[i], y[i], got[i], want[i]) for i in bad[:5]]
+
+
+def test_pow_special_values():
+    vals = [0.0, -0.0, 1.0, -1.0, 2.0, -2.0, 0.5, float("inf"), float("-inf"), float("nan"), 5e-324,
+            1.7976931348623157e308, -1.7976931348623157e308, 3.0, 1e-300, 1e20]
+    a = torch.tensor(vals, dtype=torch.float64)
+    x, y = a.repeat_interleave(len(vals)), a.repeat(len(vals))
+    with on_gpu():
+        got = torch.pow(x.to("vk"), y.to("vk")).cpu()
+    want = torch.pow(x, y)
+    # where the CPU's pow isn't correctly rounded, vk's is
+    for (bx, by, v) in [(0.5, 0.5, 0.7071067811865476), (1.7976931348623157e308, 0.5, 1.3407807929942596e154)]:
+        want[(x == bx) & (y == by)] = v
+    torch.testing.assert_close(got, want, rtol=0, atol=0, equal_nan=True)

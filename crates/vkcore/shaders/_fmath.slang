@@ -62,9 +62,11 @@ float m_hyp_cr(float x, int kind)
     if (kind == 1) return m_cosh_cr(x);
     return m_tanh_cr(x);
 }
-// sin (kind 0) and cos (1): correctly rounded for the ops (M213); m_sin and
-// m_cos (about 1 ulp) stay for the backward, complex and special kernels
+// sin (kind 0) and cos (1), and tan: correctly rounded for the ops (M213,
+// M215); m_sin and m_cos (about 1 ulp) and m_tan (a few) stay for the
+// backward, complex and special kernels
 [noinline] float m_trig_cr(float x, int kind) { return trig_cr32(x, kind); }
+[noinline] float m_tan_cr(float x) { return tan_cr32(x); }
 // atan: correctly rounded for the op (M216); the fast m_atan stays
 [noinline] float m_atan_cr(float x) { return atan_cr32(x); }
 // asin (kind 0) and acos (1): correctly rounded for the ops (M217), one call
@@ -184,7 +186,7 @@ float m_tanh(float x)
 }
 
 // 1 / (1 + e^-x), the division correctly rounded, as the CPU's (#54).
-float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + m_exp_cr(-x)); }  // (the exp op's e^-x, #54)
+float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + m_exp(-x)); }  // (the CPU's formula, with the ~1-ulp exp: M286)
 
 // Cephes' sinhf and coshf; e^|x| / 2 as (e^(|x|/2) / 2) e^(|x|/2) where e^|x| overflows.
 float m_sinh(float x)
@@ -497,6 +499,7 @@ double m_log1p(double x) { return log1p64(x); }
 double m_sin(double x) { return sin64(x); }
 double m_cos(double x) { return cos64(x); }
 double m_trig_cr(double x, int kind) { return kind == 0 ? m_sin(x) : m_cos(x); }
+double m_tan_cr(double x) { return m_tan(x); }
 double m_atan_cr(double x) { return m_atan(x); }
 double m_acs_cr(double x, int kind) { return kind == 0 ? m_asin(x) : m_acos(x); }
 double m_tan(double x) { return tan64(x); }
@@ -779,6 +782,10 @@ FT m_pow(FT x, FT y)
     else if (y == floor(y) && abs(y) <= FT(64) && (y >= FT(4) || y <= FT(-3)))
         r = ipow32(x, int(y));  // (nearly correctly rounded, as the CPU's pow: #54)
 #endif
+#if defined(T_f64) || defined(FMATH_F64)
+    else
+        r = pow_cr64(x, y);  // (#391, M288: squaring and y log x in float64 were up to 1,900 ulps off)
+#else
     else if (y == floor(y) && abs(y) <= FT(64))
     {
         FT base = y > FT(0) ? x : FT(1) / x;
@@ -792,18 +799,7 @@ FT m_pow(FT x, FT y)
         }
     }
     else
-    {
-#if defined(T_f64) || defined(FMATH_F64)
-        double l = log64(x);
-        double t = y * l;
-        double tl = fma(y, l, -t);
-        // (the correction only where exp(t) is finite and nonzero: for a huge
-        // t, its rounding error tl is huge too, and 1 + tl can be negative)
-        r = exp64(t);
-        if (r != 0.0l && !isinf(r)) r *= 1.0l + tl;
-#else
         r = pow32(x, y);
 #endif
-    }
     return neg ? -r : r;
 }

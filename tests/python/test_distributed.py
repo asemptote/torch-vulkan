@@ -265,14 +265,6 @@ def _check_async_ops(rank, fail):
         z = torch.tanh(z @ x) * 0.5
     if not _same(y, z):
         fail.append("device work queued during async collectives")
-    # an error on the communication thread reaches the caller's wait()
-    # (both ranks raise: after the exchange, as AVG of integers is refused)
-    i = torch.ones(8, dtype=torch.int32, device="vk")
-    try:
-        dist.all_reduce(i, op=dist.ReduceOp.AVG)
-        fail.append("all_reduce AVG of int32 did not raise")
-    except (ValueError, RuntimeError):
-        pass
     # the same tensor, then a view of it, all-reduced again before any
     # wait: each call reads the sums of the one before (docs/log/M258)
     c = parts[2][rank].clone()
@@ -284,6 +276,14 @@ def _check_async_ops(rank, fail):
     r[100:2000] = _ref([r[100:2000]] * WORLD, "sum")
     if not _same(c, r):
         fail.append("async all_reduce of a tensor being all-reduced")
+    # an error on the communication thread reaches the caller's wait()
+    # (both ranks raise: after the exchange, as AVG of integers is refused)
+    i = torch.ones(8, dtype=torch.int32, device="vk")
+    try:
+        dist.all_reduce(i, op=dist.ReduceOp.AVG)
+        fail.append("all_reduce AVG of int32 did not raise")
+    except (ValueError, RuntimeError):
+        pass
     # a broadcast and an all-gather in flight at once, waited in reverse
     b = parts[0][rank].clone()
     outs = [torch.empty_like(b) for _ in range(WORLD)]
@@ -331,13 +331,18 @@ def test_processes(transport, world, asynchronous, tmp_path):
     assert fails == [""] * world, "\n".join(f"rank {r}: {f}" for r, f in enumerate(fails) if f)
 
 
-def _lost_peer_worker(rank, world, store_uri, result_dir, flags, delay):
-    """Rank 1 is late by ``delay`` s to its all-reduce, or (delay None)
-    exits without making it; rank 0 must then fail within the timeout,
-    not hang."""
+def _lost_peer_worker(rank, world, store_uri, result_dir, case, flags):
+    """Rank 1 is late to an all-reduce ("late"), exits before making it
+    ("lost"), or exits after DDP's set-up, so that rank 0's backward
+    all-reduces its gradients alone ("ddp"). Rank 0 must be waited for,
+    or fail with an error within the timeout, never hang or go on with
+    unreduced values (the communication thread's error reaching wait():
+    #366 lost it). ``flags``: the shared-memory control words (docs/log/M259)
+    or the store's messages."""
     import time
 
     os.environ["TORCH_VK_DIST_TRANSPORT"] = "shm"
+    os.environ["TORCH_VK_DIST_ASYNC"] = "1"
     os.environ["TORCH_VK_DIST_SHM_FLAGS"] = flags
     out = ""
     try:
@@ -345,41 +350,102 @@ def _lost_peer_worker(rank, world, store_uri, result_dir, flags, delay):
 
         dist.init_process_group("vk", init_method=store_uri, rank=rank, world_size=world,
                                 timeout=datetime.timedelta(seconds=6))
-        x = torch.full((1000,), float(rank + 1), device="vk")
-        if rank == 1:
-            if delay is None:
-                os._exit(0)
-            time.sleep(delay)
         start = time.monotonic()
         try:
-            dist.all_reduce(x)
-            out = f"ok {x[0].item()}"
+            if case == "ddp":
+                torch.manual_seed(0)
+                m = torch.nn.Linear(16, 4).to("vk")
+                ddp = torch.nn.parallel.DistributedDataParallel(m)
+                if rank == 1:
+                    os._exit(0)
+                start = time.monotonic()
+                ddp(torch.ones(2, 16, device="vk")).sum().backward()
+                out = "ok (backward returned)"
+            else:
+                x = torch.full((1000,), float(rank + 1), device="vk")
+                if rank == 1:
+                    if case == "lost":
+                        os._exit(0)
+                    time.sleep(2.0)
+                start = time.monotonic()
+                dist.all_reduce(x)
+                out = f"ok {x[0].item()}"
         except Exception as e:  # noqa: BLE001
             out = f"raised after {time.monotonic() - start:.1f} s: {e}"
-        if delay is not None:
+        if case == "late":
             dist.destroy_process_group()
     except Exception:
         out = traceback.format_exc()
     with open(os.path.join(result_dir, f"rank{rank}.txt"), "w") as f:
         f.write(out)
-    if delay is None:
+    if case != "late":
         os._exit(0)  # (skip the group's teardown, which would wait for the lost rank)
 
 
 @pytest.mark.parametrize("flags", ["1", "0"])
-@pytest.mark.parametrize("delay", [2.0, None])
-def test_lost_or_late_peer(flags, delay, tmp_path):
-    """A late peer is waited for; a peer that exits makes the other rank
-    fail with an error within the timeout (docs/log/M259)."""
+@pytest.mark.parametrize("case", ["late", "lost", "ddp"])
+def test_lost_or_late_peer(case, flags, tmp_path):
+    """A late peer is waited for; a peer that exits makes the other rank's
+    all-reduce, or DDP's backward, raise within the timeout."""
     store = tmp_path / "store"
-    mp.spawn(_lost_peer_worker, args=(2, store.as_uri(), str(tmp_path), flags, delay), nprocs=2)
+    mp.spawn(_lost_peer_worker, args=(2, store.as_uri(), str(tmp_path), case, flags), nprocs=2)
     r0 = (tmp_path / "rank0.txt").read_text()
-    if delay is not None:
+    if case == "late":
         assert r0 == "ok 3.0", r0
         assert (tmp_path / "rank1.txt").read_text() == "ok 3.0"
     else:
         assert r0.startswith("raised after"), r0
         assert float(r0.split()[2]) < 30, r0
+
+
+def _failed_bucket_worker(rank, store_path, result_dir):
+    """DDP on CPU tensors over a process group whose all-reduce Work is
+    the vk group's ``_FutureWork`` with a failed future: backward must raise
+    the collective's error. (Handing DDP the failed future itself crashed
+    its reducer in ``parseCppCommHookResult``: ``Future.set_exception``
+    leaves the C++ future completed with the exception as its value.)"""
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    from torch_vulkan.distributed import _done, _FutureWork
+
+    class _Failing(dist.ProcessGroup):
+        def __init__(self):
+            super().__init__(0, 1)
+
+        def getBackendName(self):
+            return "failing"
+
+        def broadcast(self, tensors, opts):
+            return _done(tensors)
+
+        def allgather(self, outputs, inputs, opts=None):
+            for out, inp in zip(outputs, inputs):
+                for o in out:
+                    o.copy_(inp[0])
+            return _done(outputs)
+
+        def allreduce(self, tensors, opts=None):
+            fut = torch.futures.Future()
+            fut.set_exception(RuntimeError("peer 1 lost"))
+            return _FutureWork(fut)
+
+    dist.init_process_group("gloo", store=dist.FileStore(store_path, 1), rank=0, world_size=1)
+    ddp = DDP(torch.nn.Linear(8, 4), process_group=_Failing())
+    try:
+        ddp(torch.randn(2, 8)).sum().backward()
+        out = "backward returned"
+    except RuntimeError as e:
+        out = f"raised: {e}"
+    with open(os.path.join(result_dir, "out.txt"), "w") as f:
+        f.write(out)
+    os._exit(0)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs PyTorch built with Gloo")
+def test_ddp_sees_a_failed_bucket(tmp_path):
+    mp.spawn(_failed_bucket_worker, args=(str(tmp_path / "store"), str(tmp_path)), nprocs=1)
+    out = (tmp_path / "out.txt").read_text()
+    assert out.startswith("raised:") and "peer 1 lost" in out, out
 
 
 def test_backend_registered():

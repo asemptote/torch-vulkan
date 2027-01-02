@@ -115,3 +115,13 @@ def test_atan2_special_values(dtype):
         got = torch.atan2(a.to("vk"), b.to("vk"))
     check(got, torch.atan2(a, b), equal_nan=True, **tolerance(dtype))
 
+
+
+def test_gelu_backward_float32_near_float64():
+    # gelu's backward uses the fast float32 erf (about 1 ulp, M283), not the correctly rounded one
+    x = torch.cat([uniform(1 << 16, -6, 6, torch.float32, 3), uniform(4096, -1, 1, torch.float32, 4)])
+    gy = uniform(len(x), -2, 2, torch.float32, 5)
+    with on_gpu():
+        got = torch.ops.aten.gelu_backward(gy.to("vk"), x.to("vk")).cpu()
+    want = torch.ops.aten.gelu_backward(gy.double(), x.double())
+    torch.testing.assert_close(got.double(), want, rtol=1e-6, atol=1e-7)
