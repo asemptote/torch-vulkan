@@ -40,7 +40,11 @@ Every float32 input against the correctly rounded result
 (`tools/dev/cr32_check.py exp`) on the Intel HD 530: 0 wrong (730 decided
 by mpmath).
 
-CHECKS
+The same on the AMD Radeon 680M: 0 wrong (730 decided by mpmath). The
+tests for the correctly rounded functions, the maths tests, the CPU
+rounding tests and the element-wise tests (`test_cr32.py`, `test_math.py`,
+`test_cpu_rounding.py`, `test_elementwise.py`): 441 passed, 1 skipped on
+the HD 530; on the 680M, with a few more test files, 505 passed, 3 skipped.
 
 ## Speed
 
