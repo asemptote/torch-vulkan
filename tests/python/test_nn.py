@@ -718,6 +718,56 @@ def test_broadcast_bmm_in_place(mode):
         assert launches and not any("im2col" in s or " move_" in s for s in launches), launches
 
 
+CONV1X1_BMM_SCRIPT = """
+import hashlib, sys, torch, torch.nn.functional as F, torch_vulkan as tv
+sys.path.insert(0, %r)
+from _util import make
+# 1 x 1 convolutions' outputs and gradients, one hash per case
+for n, c, co, hw, bias in [(3, 24, 40, 9, True), (2, 16, 12, 15, False), (1, 8, 32, 7, True), (4, 40, 64, 14, False)]:
+    for dtype in (torch.float32, torch.float16, torch.bfloat16):
+        x = make((n, c, hw, hw), torch.float32).to(dtype).to("vk").requires_grad_()
+        w = make((co, c, 1, 1), torch.float32, 1).to(dtype).to("vk").requires_grad_()
+        b = make((co,), torch.float32, 2).to(dtype).to("vk").requires_grad_() if bias else None
+        y = F.conv2d(x, w, b)
+        y.backward(make(tuple(y.shape), torch.float32, 3).to(dtype).to("vk"))
+        h = hashlib.sha256()
+        for t in (y, x.grad, w.grad) + ((b.grad,) if bias else ()):
+            h.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        print(n, c, co, hw, dtype, h.hexdigest()[:16])
+print("ok")
+"""
+
+
+def test_conv1x1_bmm_same_bits():
+    # TORCH_VK_CONV1X1_BMM=1: 1 x 1 convolutions' forwards and input
+    # gradients by bmm with the weight repeated per sample, reading x in
+    # place (M265; by default on AMD's GPUs from 14 x 14); =0: the columns
+    # route. The same sums in the same order: the same bits, in every dtype.
+    # (TORCH_VK_BCAST_BMM=0 in both, so that Intel's broadcast product in
+    # place does not take them first.) A trace of the forward with 1 must
+    # show no copies of x or y: one move (the weight repeated), no im2col.
+    runs = {}
+    for mode in ("0", "1"):
+        env = dict(os.environ, TORCH_VK_CONV1X1_BMM=mode, TORCH_VK_BCAST_BMM="0")
+        out = subprocess.run([sys.executable, "-c", CONV1X1_BMM_SCRIPT % os.path.dirname(__file__)], env=env,
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert last_line(out.stdout) == "ok"
+        runs[mode] = out.stdout
+    assert runs["0"] == runs["1"], (runs["0"], runs["1"])
+    script = ("import sys, torch, torch.nn.functional as F, torch_vulkan as tv\n"
+              "x = torch.randn(2, 16, 20, 20).to('vk'); w = torch.randn(40, 16, 1, 1).to('vk')\n"
+              "tv.synchronize(); print('--', file=sys.stderr, flush=True)\n"
+              "F.conv2d(x, w); tv.synchronize()\n")
+    out = subprocess.run([sys.executable, "-c", script],
+                         env=dict(os.environ, TORCH_VK_CONV1X1_BMM="1", TORCH_VK_BCAST_BMM="0", TORCH_VK_TRACE="1"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    launches = [s for s in out.stderr.split("--\n", 1)[-1].splitlines() if s.startswith("[torch_vulkan] ")]
+    moves = [s for s in launches if " move_" in s]
+    assert launches and not any("im2col" in s for s in launches) and len(moves) <= 1, launches
+
+
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16,
                                    pytest.param(torch.float64, marks=pytest.mark.float64)], ids=str)
 def test_conv_pointwise_dtypes(dtype):
@@ -1154,19 +1204,25 @@ def test_conv_float64():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16] + ([torch.float64] if HAS_FLOAT64 else []))
-@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced"])
+@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced", "taps_in_chunks", "odd"])
 def test_conv_rows_kernel(dtype, case):
     # 2-D convolutions' rows by shaders/im2col.slang (M90): padding read as
     # zeros (symmetric, and asymmetric 'same' for an even kernel), stride and
     # dilation, strided inputs (channels-last; a slice with an offset), one
-    # sample (the per-sample rows) and a batch (positions), each element size
-    n = 1 if case == "one_sample" else 3
-    x = make((n, 5, 13, 11), torch.float32, 1)
-    w = make((24, 5, 4, 3) if case == "same" else (24, 5, 3, 3), torch.float32, 2)
-    b = make((24,), torch.float32, 3)  # (past the few-outputs route)
+    # sample (the per-sample rows) and a batch (positions), each element size;
+    # and (M272) a 7 x 7 kernel over 5000 positions, its 49 taps in 13 chunks
+    # of 4 (the last of 1) a thread; and odd sizes throughout (3 x 7 x 9 x 7
+    # positions and 37 outputs: partial workgroups and tiles)
+    n = 1 if case == "one_sample" else 2 if case == "taps_in_chunks" else 3
+    x = make((n, 4, 50, 50) if case == "taps_in_chunks" else (n, 7, 9, 7) if case == "odd" else (n, 5, 13, 11),
+             torch.float32, 1)
+    co = 37 if case == "odd" else 24
+    w = make((co, 5, 4, 3) if case == "same" else (co, 4, 7, 7) if case == "taps_in_chunks" else
+             (co, 7, 3, 3) if case == "odd" else (co, 5, 3, 3), torch.float32, 2)
+    b = make((co,), torch.float32, 3)  # (past the few-outputs route)
     kw = dict(same=dict(padding="same", dilation=(2, 1)), strided=dict(stride=(2, 3), padding=(2, 1), dilation=2),
               channels_last=dict(padding=1), one_sample=dict(padding=(1, 2), stride=2),
-              sliced=dict(padding=(0, 1)))[case]
+              sliced=dict(padding=(0, 1)), taps_in_chunks=dict(stride=2, padding=3), odd=dict(padding=1))[case]
     xr, wr, br = (t.to(dtype).double() for t in (x, w, b))
     xv = x.to(dtype).to("vk")
     if case == "channels_last":
@@ -2642,6 +2698,102 @@ def test_direct_conv_wide():
     if outs[0] == "skip":
         pytest.skip("no 16-lane subgroups with shuffles")
     assert outs[0] == outs[1]
+
+
+SEG_CONV_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+torch.manual_seed(0)
+h, launched = hashlib.sha1(), 0
+for dtype in (torch.float32, torch.bfloat16):
+    for n, cin, cout, hw, stride, dil, bias in [(3, 24, 40, (13, 11), 1, 1, True), (8, 64, 64, (7, 7), 1, 1, False),
+                                               (5, 32, 48, (9, 17), 2, 2, True), (2, 16, 24, (30, 40), 2, 1, False),
+                                               (3, 19, 37, (11, 9), 1, 1, True), (2, 21, 33, (5, 3), 1, 1, False)]:
+        x = torch.randn((n, cin) + hw).to(dtype).to("vk")
+        w = (torch.randn(cout, cin, 3, 3) / 16).to(dtype).to("vk")
+        b = torch.randn(cout).to(dtype).to("vk") if bias else None
+        before = tv._native.dispatch_count()
+        y = F.conv2d(x, w, b, stride, dil, dil)
+        launched += tv._native.dispatch_count() - before
+        g = torch.randn(y.shape).to(dtype).to("vk")
+        dx = torch.ops.aten.convolution_backward(g, x, w, None, [stride] * 2, [dil] * 2, [dil] * 2, False, [0, 0], 1,
+                                                 [True, False, False])[0]
+        for t in (y, dx):
+            h.update(t.cpu().float().numpy().tobytes())
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(launched, h.hexdigest())
+"""
+
+
+def test_conv_segmented_store():
+    # im2col convolutions' products written as [N, Co, L] in place
+    # (TORCH_VK_CONV_SEG=1, gemmsg.slang's SEG; by default on Intel, M273):
+    # the same bits as the product and its transposing copy (=0), forward
+    # with and without bias and input gradient, odd and 7 x 7 outputs,
+    # stride and dilation, odd channel and position counts (partial tiles:
+    # 37 rows, 297 columns); no more launches
+    outs = []
+    for mode in ("0", "1"):
+        out = subprocess.run([sys.executable, "-c", SEG_CONV_SCRIPT], env=dict(os.environ, TORCH_VK_CONV_SEG=mode),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        outs.append(last_line(out.stdout).split())
+    assert outs[0][1] == outs[1][1]
+    assert int(outs[1][0]) <= int(outs[0][0])
+
+
+NORM_ROWS_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+torch.manual_seed(0)
+h, digests = hashlib.sha1(), []
+dtypes = [torch.float32, torch.float16, torch.bfloat16] + ([torch.float64] if tv._native.capabilities() & 1 else [])
+for dtype in dtypes:
+    for n in [1, 3, 255, 256, 257, 511, 512, 513, 777, 1023, 1024, 1025, 2047, 2048, 2049, 3001, 4095, 4096, 4097,
+              5000]:
+        m = 5 if n < 2048 else 3
+        x = (torch.randn(m, n) * 3 + 1).to(dtype)
+        x[0, :: max(1, n // 7)] = 0.0
+        g = torch.randn(m, n).to(dtype)
+        for params in ("none", "own", "float32"):
+            pt = dtype if params == "own" else torch.float32
+            w = (torch.randn(n) + 1).to(pt).to("vk") if params != "none" else None
+            b = torch.randn(n).to(pt).to("vk") if params != "none" else None
+            if params == "float32" and dtype in (torch.float32, torch.float64):
+                continue
+            xv = x.to("vk").requires_grad_()
+            y, mean, rstd = torch.ops.aten.native_layer_norm(xv, [n], w, b, 1e-5)
+            gx, gw, gb = torch.ops.aten.native_layer_norm_backward(g.to("vk"), xv, [n], mean, rstd, w, b,
+                                                                  [True, w is not None, b is not None])
+            r = F.rms_norm(xv, (n,), w, 1e-6)
+            (rx,) = torch.autograd.grad(r, xv, g.to("vk"))
+            for t in (y, mean, rstd, gx, gw, gb, r, rx):
+                if t is not None:
+                    h.update(t.detach().cpu().double().numpy().tobytes())
+            digests.append(h.hexdigest()[:8])
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(" ".join(digests))
+"""
+
+
+def test_norm_rows_in_registers_same_bits():
+    # Layer norm and RMS norm with each thread's values of a row kept in
+    # registers, read once (TORCH_VK_NORM_ROWS=1, layernorm.slang's ROWS; by
+    # default on Intel, M275), give the same bits as the passes over memory
+    # (=0): forward (output, mean, rstd) and backward (input, weight and bias
+    # gradients), row lengths around each ROWS step (256, 512, 1024, 2048,
+    # 4096 values) and past the last, odd lengths, float32, float16,
+    # bfloat16 (and float64), without parameters, with parameters of x's type
+    # and with float32 parameters for 16-bit x. Not forced on AMD, where it
+    # stays off until timed there.
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: M275's path is off there until timed")
+    outs = []
+    for mode in ("0", "1"):
+        out = subprocess.run([sys.executable, "-c", NORM_ROWS_SCRIPT], env=dict(os.environ, TORCH_VK_NORM_ROWS=mode),
+                             capture_output=True, text=True, timeout=900)
+        assert out.returncode == 0, out.stderr[-2000:]
+        outs.append(last_line(out.stdout).split())
+    first = next((i for i, (a, b) in enumerate(zip(*outs)) if a != b), None)
+    assert outs[0] == outs[1], f"first differing case: {first}"
 
 
 STRIDE2_SCRIPT = r"""

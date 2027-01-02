@@ -1,9 +1,10 @@
 """Correctly rounded float32 exp, log, exp2, log2, log10, expm1, log1p, sinh,
-cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos, atan, asin and acos
-(shaders/_cr32.slang, #54): a sample of inputs, the special values and the
-edges of the ranges, against the correctly rounded result (float64 rounded
-once, mpmath where float64 alone could round the wrong way).
-tools/dev/cr32_check.py checks every float32."""
+cosh, tanh, asinh, acosh, atanh, erf, erfc, sin, cos, tan, atan, asin, acos
+and atan2 (shaders/_cr32.slang, #54): a sample of inputs, the special values
+and the edges of the ranges, against the correctly rounded result (float64
+rounded once, mpmath where float64 alone could round the wrong way).
+tools/dev/cr32_check.py checks every float32, tools/dev/cr32_atan2_check.py
+larger sets of atan2's pairs."""
 
 import os
 import sys
@@ -17,6 +18,7 @@ from _util import on_gpu
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "tools", "dev"))
 cr32_check = pytest.importorskip("cr32_check")  # (needs mpmath)
+import cr32_atan2_check  # noqa: E402
 
 
 def sample(fn, n=1 << 20, seed=0):
@@ -36,7 +38,7 @@ def sample(fn, n=1 << 20, seed=0):
         # 17.5, and around 0 (the 2^-12 shortcut, expm1's series below 2^-5)
         x = np.concatenate([x[np.isfinite(x) & (np.abs(x) < 160)], unif(-90, 90, n // 4), unif(-20, 20, n // 8),
                             unif(-2.0**-10, 2.0**-10, n // 8), unif(-0.07, 0.07, n // 8)])
-    elif fn in ("sin", "cos"):
+    elif fn in ("sin", "cos", "tan"):
         # every magnitude (the reduction's 64/pi window moves with the
         # exponent), the usual range, around 0 (the 2^-12 shortcut) and
         # near multiples of pi/64 (the table's steps, and the small results)
@@ -145,6 +147,7 @@ EDGES = {
     # (16367173 2^72), the extremes, either sign
     "sin": TRIG_EDGES,
     "cos": TRIG_EDGES,
+    "tan": TRIG_EDGES,  # (pi/2's neighbours the largest results below 2^12; main's worst, 757 ulps, at 252.898)
     # 2^-12 (the shortcut) and around it, 1/128 (the first table step), 1,
     # 2^26 (the switch to pi/2) and around them, the extremes, either sign
     "atan": [b + d | sign for b in (0x39800000, 0x3c000000, 0x3f800000, 0x4c800000, 0x7f7fffff, 0x00000001)
@@ -205,4 +208,22 @@ def test_float16_bfloat16_through_float32(fn):
         with on_gpu():
             got = getattr(torch, fn)(x.to(dt).to("vk")).cpu()
         want = getattr(torch, fn)(x.to(dt).double()).to(dt)
+        assert (got.float() - want.float()).abs().le(want.float().abs() * torch.finfo(dt).eps).all()
+
+
+@pytest.mark.parametrize("name", cr32_atan2_check.SETS)
+def test_atan2_correctly_rounded(name):
+    # 2^16 pairs of each of the checker's sets (seeded), the special values among them
+    with on_gpu():
+        lines, bad, total, _ = cr32_atan2_check.check(name, 169 if name == "special" else 1 << 16, seed=1)
+    assert bad == 0, lines
+
+
+def test_atan2_float16_bfloat16_through_float32():
+    y = torch.linspace(-10, 10, 1000)
+    x = torch.linspace(-3, 7, 1000).flip(0)
+    for dt in (torch.float16, torch.bfloat16):
+        with on_gpu():
+            got = torch.atan2(y.to(dt).to("vk"), x.to(dt).to("vk")).cpu()
+        want = torch.atan2(y.to(dt).double(), x.to(dt).double()).to(dt)
         assert (got.float() - want.float()).abs().le(want.float().abs() * torch.finfo(dt).eps).all()

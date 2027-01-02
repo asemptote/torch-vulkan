@@ -271,6 +271,7 @@ GEQRF DOT 0
 GEQRF UPD 1
 GEQRF START 2
 GEQRF STEP 3
+GEQRF SMALL 4
 
 # shaders/special.slang (unary first; ZETA and later take a second operand)
 SPECIAL I0 0
@@ -323,6 +324,8 @@ EIG CHASE 9
 EIG APPLY 10
 EIG LEFT_SPREAD 11
 EIG RIGHT_SPREAD 12
+EIG HESS_PACKED 13
+EIG QR_PACKED 14
 
 # shaders/pool.slang
 POOL MAX_FORWARD 0
@@ -384,6 +387,7 @@ OPTIM ADAGRAD 3
 # shaders/tridiag.slang
 TRIDIAG QL 0
 TRIDIAG ROT 1
+TRIDIAG PACKED 2
 STEDC PREP 0
 STEDC ROT 1
 STEDC SECULAR 2
@@ -393,6 +397,7 @@ STEDC VEC 4
 # shaders/latrd.slang
 LATRD SYMV 0
 LATRD FIN 1
+LATRD SMALL 2
 
 # shaders/nms.slang
 NMS MASK 0

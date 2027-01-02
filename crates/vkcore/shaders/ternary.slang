@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float
+// axis T: f32=float f64=double i32=int i64=I64 f16=float bf16=float f16w=float bf16w=float
 //
 // Three-input element-wise ops, strided with broadcasting:
 //   TERNARY_LERP:     a + w (b - a), w = c (or alpha with C_SCALAR);
@@ -9,14 +9,31 @@
 //                     HAS_HI; NaN in a propagates (floats)
 
 // f16 and bf16 read and write 16-bit tensors and compute as f32 does
-// (_store16.slang).
+// (_store16.slang). f16w and bf16w are f16 and bf16 on contiguous operands,
+// eight values per 16-byte access (uint4, two to a word; launch.cpp picks
+// them, p.n counting the groups of eight): the same conversions and bits,
+// an eighth of the accesses (M274).
+#if defined(T_f16w)
+#define T_f16 1
+#define VEC8 1
+#elif defined(T_bf16w)
+#define T_bf16 1
+#define VEC8 1
+#endif
 #if defined(T_f16) || defined(T_bf16)
 #define T_f32 1
 #include "_store16.slang"
+#if defined(VEC8)
+#define OUT_T uint4
+#define A_T uint4
+#define B_T uint4
+#define C_T uint4
+#else
 #define OUT_T S16
 #define A_T S16
 #define B_T S16
 #define C_T S16
+#endif
 #define LOAD(x) load16(x)
 #define STORE(x) store16(x)
 #else
@@ -90,6 +107,27 @@ T apply(T a, T b, T c)
 [numthreads(64, 1, 1)]
 void main(uint3 id: SV_DispatchThreadID)
 {
+#if defined(VEC8)
+    const bool no_b = OP == TERNARY_CLAMP && HAS_LO == 0;
+    const bool no_c = C_SCALAR != 0 || (OP == TERNARY_CLAMP && HAS_HI == 0);
+    for (uint i = id.x; i < p.n; i += p.stride)
+    {
+        uint4 aw = p.a[i], bw = uint4(0), cw = uint4(0), r = uint4(0);
+        if (!no_b)
+            bw = p.b[i];
+        if (!no_c)
+            cw = p.c[i];
+        // One apply() in a loop over the eight halves (see unary.slang).
+        for (int j = 0; j < 8; j++)
+        {
+            T a = LOAD(part16(aw[j >> 1], j));
+            T b = no_b ? a : LOAD(part16(bw[j >> 1], j));
+            T c = C_SCALAR != 0 ? scalar() : (no_c ? a : LOAD(part16(cw[j >> 1], j)));
+            r[j >> 1] |= half16(STORE(apply(a, b, c)), j);
+        }
+        p.out[i] = r;
+    }
+#else
     for (uint i = id.x; i < p.n; i += p.stride)
     {
         Offsets4 o = offsets4(i);
@@ -98,4 +136,5 @@ void main(uint3 id: SV_DispatchThreadID)
         T c = C_SCALAR != 0 ? scalar() : ((OP == TERNARY_CLAMP && HAS_HI == 0) ? a : LOAD(p.c[o.c]));
         p.out[o.o] = STORE(apply(a, b, c));
     }
+#endif
 }

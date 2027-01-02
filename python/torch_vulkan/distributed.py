@@ -1,4 +1,4 @@
-"""A ``torch.distributed`` backend for vk tensors (#252, docs/log/M253, M254).
+"""A ``torch.distributed`` backend for vk tensors (#252, docs/log/M253 to M255).
 
 ``import torch_vulkan`` registers it as ``"vk"``::
 
@@ -17,8 +17,9 @@ on one machine, and through Gloo's byte-moving collectives on ``uint8``
 tensors otherwise (``TORCH_VK_DIST_TRANSPORT=shm`` or ``gloo`` chooses).
 CPU tensors go to an ordinary Gloo group, so CPU collectives keep working.
 
-Stage 1 of M253: every collective completes before it returns (the Work is
-already done), and all-reduce is an all-gather followed by the sum.
+Collectives on vk tensors run on a communication thread (M255): each
+returns a Work at once, and DDP's backward goes on while bytes travel.
+All-reduce is an all-gather followed by the sum (stage 1 of M253).
 """
 
 import contextlib
@@ -31,6 +32,8 @@ import weakref
 
 import torch
 import torch.distributed as dist
+
+from . import _native
 from torch._C._distributed_c10d import (
     AllgatherOptions,
     AllreduceCoalescedOptions,
@@ -129,6 +132,127 @@ def _reduce(parts, op, world):
     for p in parts[1:]:
         acc = fn(acc, p)
     return acc
+
+
+_IN_PLACE = {
+    ReduceOp.RedOpType.SUM: "add_",
+    ReduceOp.RedOpType.AVG: "add_",
+    ReduceOp.RedOpType.PRODUCT: "mul_",
+    ReduceOp.RedOpType.BAND: "bitwise_and_",
+    ReduceOp.RedOpType.BOR: "bitwise_or_",
+    ReduceOp.RedOpType.BXOR: "bitwise_xor_",
+}
+
+
+def _reduce_in_place(t, part, op, rank, world):
+    """The reduction of ``_reduce`` written straight into ``t`` (rank
+    ``rank``'s own values), one device pass fewer: (p0 + p1) + p2 + ... in
+    rank order, where rank 0 and rank 1 hold p0 or p1 and the first
+    operation is commutative (IEEE addition and multiplication, and the
+    bitwise operations, give the same bits either way round), so t op= the
+    other of the two, then t op= p2, p3, ... Returns False where this does
+    not apply: other ranks, 16-bit floats (which accumulate in float32),
+    bool, and MIN and MAX (whose choice between -0 and +0 may depend on
+    the order of the arguments). ``part(q)`` is rank q's values on the
+    device."""
+    op = _red_op(op)
+    name = _IN_PLACE.get(op)
+    if name is None or rank > 1 or t.dtype in _FLOAT16 or t.dtype == torch.bool:
+        return False
+    if op == ReduceOp.RedOpType.AVG and not (t.dtype.is_floating_point or t.dtype.is_complex):
+        raise ValueError(f"vk process group: AVG needs a floating-point tensor, not {t.dtype}")
+    if op == ReduceOp.RedOpType.PREMUL_SUM:
+        return False
+    fn = getattr(t, name)
+    for q in [1 - rank] + list(range(2, world)):
+        fn(part(q))
+    if op == ReduceOp.RedOpType.AVG:
+        t.div_(world)
+    return True
+
+
+# ---------------------------------------------------------------- host copies
+#
+# An all-reduce's tensor goes to the host and the peers' values come back
+# to the device (docs/log/M258). A plain ``.cpu()`` or ``.to("vk")``
+# waits for all the work queued on the device, the rest of the backward
+# included. Instead, the caller records a timeline value when it issues the
+# all-reduce (everything that wrote the tensor was queued before it), and
+# the communication thread copies the tensor out of the device's mapping
+# once that batch has finished; the peers' values go into receive buffers
+# kept from one call to the next, each written once the sums that last
+# read it have finished. Unmapped memory is copied as before, after all the
+# queued work.
+
+# Receive buffers kept per device, size and peer: a new one is used while
+# the sums reading the last one may still be queued.
+_RECV_RING = 2
+
+
+def _flush(t):
+    """Submits the work queued on ``t``'s device; the timeline value that
+    signals its end."""
+    return _native.flush_for(t.data_ptr())
+
+
+def _fast_copies(t):
+    return t.is_contiguous() and t.numel() > 0 and not t.is_conj() and not t.is_neg()
+
+
+class _HostCopies:
+    """A group's buffers for its all-reduces' host copies, and what its own
+    device work has written: per device, (lo, hi, value) for each range of
+    device memory written by work that the batch ``value`` ends."""
+
+    def __init__(self):
+        self._send, self._recv, self._written = {}, {}, {}
+
+    def send(self, t, after):
+        """``t``'s bytes, in a CPU uint8 tensor kept for reuse, once the
+        batch ``after`` has finished, and the group's own earlier work
+        writing those bytes (an all-reduce of the same tensor, say)."""
+        n = t.numel() * t.element_size()
+        lo, hi = t.data_ptr(), t.data_ptr() + n
+        written = self._written.setdefault(t.device, [])
+        wait = max([after] + [v for (l, h, v) in written if l < hi and lo < h])
+        # (later calls were issued after this one, so the batch they wait
+        # for ends everything up to this one's: an entry for work submitted
+        # by then is no longer needed)
+        written[:] = [w for w in written if w[2] > after]
+        buf = self._send.get(n)
+        if buf is None:
+            buf = self._send[n] = torch.empty(n, dtype=torch.uint8)
+        _native.read_after(t.data_ptr(), buf.data_ptr(), n, wait)
+        return buf
+
+    def recv(self, t, slot, data, used):
+        """The bytes ``data`` (a CPU uint8 tensor) in a receive buffer for
+        ``t``'s device, size and ``slot``, read as a tensor like ``t``; the
+        buffer is appended to ``used`` (for ``finished``)."""
+        n = t.numel() * t.element_size()
+        ring = self._recv.setdefault((t.device, n, slot), [])
+        if len(ring) < _RECV_RING:
+            # (a new buffer's memory may still be in use by queued work, as
+            # the pool reuses memory in stream order: wait for all of it)
+            buf = torch.empty(n, dtype=torch.uint8, device=t.device)
+            entry = [buf, _flush(buf)]
+        else:
+            entry = ring.pop(0)
+        ring.append(entry)
+        buf, last = entry
+        data = data.contiguous()
+        _native.write_after(buf.data_ptr(), data.data_ptr(), n, last)
+        used.append(entry)
+        return buf.view(t.dtype).view(t.shape)
+
+    def finished(self, t, used):
+        """Submits the reduction just queued into ``t`` from the buffers
+        ``used``, and records what it writes and reads."""
+        value = _flush(t)
+        n = t.numel() * t.element_size()
+        self._written.setdefault(t.device, []).append((t.data_ptr(), t.data_ptr() + n, value))
+        for entry in used:
+            entry[1] = value
 
 
 # ---------------------------------------------------------------- transports
@@ -357,7 +481,7 @@ class _ShmTransport:
             self.mine = None
 
 
-def _choose_transport(store, rank, world, timeout, gloo):
+def _choose_transport(store, rank, world, timeout):
     kind = os.environ.get("TORCH_VK_DIST_TRANSPORT", "").strip().lower()
     if kind not in ("", "shm", "gloo"):
         raise ValueError(f"TORCH_VK_DIST_TRANSPORT={kind!r}: expected shm or gloo")
@@ -369,8 +493,12 @@ def _choose_transport(store, rank, world, timeout, gloo):
         hosts = {store.get(k) for k in keys}
         kind = "shm" if len(hosts) == 1 else "gloo"
     if kind == "gloo":
-        if gloo is None:
+        if not dist.is_gloo_available():
             raise RuntimeError("vk process group: the gloo transport needs PyTorch built with Gloo")
+        # (a Gloo group of its own: the group's CPU collectives may run on
+        # another thread at the same time, and each Gloo group's operations
+        # must come in the same order on every rank)
+        gloo = dist.ProcessGroupGloo(dist.PrefixStore("gloo", store), rank, world, timeout)
         return _GlooTransport(gloo, rank, world)
     return _ShmTransport(dist.PrefixStore("shm", store), rank, world, timeout)
 
@@ -379,7 +507,7 @@ def _choose_transport(store, rank, world, timeout, gloo):
 
 
 def _vk(tensors):
-    devs = {t.device.type for t in tensors}
+    devs = {t.device.type for t in tensors if t is not None}
     if devs == {"vk"}:
         return True
     if "vk" in devs:
@@ -387,9 +515,63 @@ def _vk(tensors):
     return False
 
 
+def _flat(lists):
+    return [t for ts in lists for t in ts]
+
+
+def _async_default():
+    v = os.environ.get("TORCH_VK_DIST_ASYNC", "1").strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"TORCH_VK_DIST_ASYNC={v!r}: expected 0 or 1")
+    return v == "1"
+
+
+class _CommThread:
+    """Runs a group's collectives one at a time, in the order they were
+    issued (the same order on every rank), on a thread of their own, so
+    the caller (DDP's reducer, in the backward) goes on queueing work on
+    the device while bytes travel (docs/log/M255)."""
+
+    def __init__(self, name):
+        import queue
+        import threading
+
+        self._jobs = queue.SimpleQueue()
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            fn, fut = job
+            try:
+                result = fn()
+            except BaseException as e:  # noqa: BLE001 (handed to the waiter)
+                fut.set_exception(e)
+            else:
+                fut.set_result(result)
+
+    def submit(self, fn):
+        fut = torch.futures.Future()
+        self._jobs.put((fn, fut))
+        return fut
+
+    def stop(self):
+        self._jobs.put(None)
+        self._thread.join(timeout=60)
+
+
 class VkProcessGroup(dist.ProcessGroup):
     """A process group whose collectives on vk tensors compute on the
-    device and move only bytes between processes. CPU tensors go to Gloo."""
+    device and move only bytes between processes. CPU tensors go to Gloo.
+
+    Collectives on vk tensors run on a communication thread: each returns a
+    ``Work`` at once, completed when the result has been queued on the
+    device (the device's one in-order queue runs anything queued after
+    ``wait()`` after it). ``TORCH_VK_DIST_ASYNC=0`` runs them on the
+    calling thread instead, each finished before it returns."""
 
     def __init__(self, store, rank, world, timeout=_TIMEOUT):
         super().__init__(rank, world)
@@ -397,9 +579,16 @@ class VkProcessGroup(dist.ProcessGroup):
         self._gloo = None
         if dist.is_gloo_available():
             self._gloo = dist.ProcessGroupGloo(dist.PrefixStore("gloo", store), rank, world, timeout)
-        self._transport = _choose_transport(
-            dist.PrefixStore("vk", store), rank, world, timeout, self._gloo)
-        weakref.finalize(self, self._transport.close)
+        self._transport = _choose_transport(dist.PrefixStore("vk", store), rank, world, timeout)
+        self._copies = _HostCopies()
+        self._comm = _CommThread(f"vk-pg-{rank}") if _async_default() else None
+        weakref.finalize(self, VkProcessGroup._close, self._comm, self._transport)
+
+    @staticmethod
+    def _close(comm, transport):
+        if comm is not None:
+            comm.stop()
+        transport.close()
 
     def getBackendName(self):
         return "vk"
@@ -409,173 +598,256 @@ class VkProcessGroup(dist.ProcessGroup):
         """``"shm"`` or ``"gloo"``: how this group moves bytes."""
         return self._transport.name
 
+    @property
+    def asynchronous(self):
+        """Whether collectives on vk tensors run on the communication thread."""
+        return self._comm is not None
+
     def _cpu(self):
         if self._gloo is None:
             raise RuntimeError("vk process group: CPU tensors need PyTorch built with Gloo")
         return self._gloo
 
-    # -- all-reduce
+    def _run(self, fn):
+        """A Work for ``fn()`` (which returns the output tensors): on the
+        communication thread, or now."""
+        if self._comm is None:
+            return _done(fn())
+        return _create_work_from_future(self._comm.submit(fn))
 
-    def _gather_parts(self, t):
-        """Every rank's copy of ``t``, on t's device, in rank order."""
-        got = self._transport.allgather(_to_bytes(t))
+    # -- the collectives themselves, on the thread that runs them
+
+    def _parts(self, t, got):
         return [t if r == self._rank else _from_bytes(b, t).to(t.device)
                 for r, b in enumerate(got)]
+
+    def _allreduce_now(self, tensors, op, after=None):
+        """All-reduce ``tensors``; ``after`` (from ``_issue``) is the
+        timeline value by which everything that wrote them was submitted,
+        or None to copy them as a plain ``.cpu()`` does."""
+        for t in tensors:
+            if after is None or t.device != tensors[0].device or not _fast_copies(t):
+                got = self._transport.allgather(_to_bytes(t))
+                part = lambda q: _from_bytes(got[q], t).to(t.device)  # noqa: E731,B023
+                if not _reduce_in_place(t, part, op, self._rank, self._world):
+                    t.copy_(_reduce(self._parts(t, got), op, self._world))
+                continue
+            got = self._transport.allgather(self._copies.send(t, after))
+            used = []
+            part = lambda q: self._copies.recv(t, q, got[q], used)  # noqa: E731,B023
+            if not _reduce_in_place(t, part, op, self._rank, self._world):
+                parts = [t if r == self._rank else part(r) for r in range(self._world)]
+                t.copy_(_reduce(parts, op, self._world))
+            self._copies.finished(t, used)
+        return tensors
+
+    @staticmethod
+    def _issue(tensors):
+        """The timeline value by which the work queued so far on the
+        tensors' device (everything that wrote them) is submitted."""
+        return _flush(tensors[0]) if tensors and tensors[0].numel() > 0 else None
+
+    def _allgather_now(self, outs, t):
+        got = self._transport.allgather(_to_bytes(t))
+        for r, (o, b) in enumerate(zip(outs, got, strict=True)):
+            o.copy_(t if r == self._rank else _from_bytes(b, t))
+
+    def _reduce_scatter_now(self, out, ins, op):
+        if len(ins) != self._world:
+            raise ValueError("vk process group: reduce_scatter needs one input per rank")
+        mine = ins[self._rank]
+        for i in ins:
+            if i.shape != mine.shape or i.dtype != mine.dtype:
+                raise ValueError("vk process group: reduce_scatter's inputs differ in shape")
+        # Stage 1: every rank's inputs travel to every rank; rank r reads
+        # only its chunk r (shm) and sums it in rank order.
+        nbytes = mine.numel() * mine.element_size()
+        got = self._transport.allgather(torch.cat([_to_bytes(i) for i in ins]))
+        lo = self._rank * nbytes
+        parts = [mine if r == self._rank
+                 else _from_bytes(b[lo:lo + nbytes], mine).to(mine.device)
+                 for r, b in enumerate(got)]
+        out.copy_(_reduce(parts, op, self._world))
+
+    def _gather_now(self, outs, t, root):
+        got = self._transport.gather(_to_bytes(t), root)
+        if self._rank == root:
+            for r, (o, b) in enumerate(zip(outs, got, strict=True)):
+                o.copy_(t if r == self._rank else _from_bytes(b, t))
+
+    # -- all-reduce
 
     def allreduce(self, tensors, opts=AllreduceOptions()):
         if not _vk(tensors):
             return self._cpu().allreduce(tensors, opts)
-        for t in tensors:
-            t.copy_(_reduce(self._gather_parts(t), opts.reduceOp, self._world))
-        return _done(tensors)
+        op = opts.reduceOp
+        after = self._issue(tensors)
+        return self._run(lambda: self._allreduce_now(tensors, op, after))
 
     def allreduce_coalesced(self, tensors, opts=AllreduceCoalescedOptions()):
         if not _vk(tensors):
             return self._cpu().allreduce_coalesced(tensors, opts)
-        o = AllreduceOptions()
-        o.reduceOp = opts.reduceOp
-        for t in tensors:
-            self.allreduce([t], o)
-        return _done(tensors)
+        op = opts.reduceOp
+        after = self._issue(tensors)
+        return self._run(lambda: self._allreduce_now(tensors, op, after))
 
     def reduce(self, tensors, opts=ReduceOptions()):
         if not _vk(tensors):
             return self._cpu().reduce(tensors, opts)
-        t = tensors[opts.rootTensor]
-        got = self._transport.gather(_to_bytes(t), opts.rootRank)
-        if self._rank == opts.rootRank:
-            parts = [t if r == self._rank else _from_bytes(b, t).to(t.device)
-                     for r, b in enumerate(got)]
-            t.copy_(_reduce(parts, opts.reduceOp, self._world))
-        return _done(tensors)
+        t, root, op = tensors[opts.rootTensor], opts.rootRank, opts.reduceOp
+
+        def run():
+            got = self._transport.gather(_to_bytes(t), root)
+            if self._rank == root:
+                t.copy_(_reduce(self._parts(t, got), op, self._world))
+            return tensors
+        return self._run(run)
 
     # -- moving data
 
     def broadcast(self, tensors, opts=BroadcastOptions()):
         if not _vk(tensors):
             return self._cpu().broadcast(tensors, opts)
-        t = tensors[opts.rootTensor]
-        nbytes = t.numel() * t.element_size()
-        data = _to_bytes(t) if self._rank == opts.rootRank else None
-        got = self._transport.broadcast(data, opts.rootRank, nbytes)
-        if self._rank != opts.rootRank:
-            t.copy_(_from_bytes(got, t))
-        return _done(tensors)
+        t, root = tensors[opts.rootTensor], opts.rootRank
+
+        def run():
+            nbytes = t.numel() * t.element_size()
+            data = _to_bytes(t) if self._rank == root else None
+            got = self._transport.broadcast(data, root, nbytes)
+            if self._rank != root:
+                t.copy_(_from_bytes(got, t))
+            return tensors
+        return self._run(run)
 
     def allgather(self, output_tensors, input_tensors, opts=AllgatherOptions()):
-        if not _vk(input_tensors + [o for outs in output_tensors for o in outs]):
+        if not _vk(input_tensors + _flat(output_tensors)):
             return self._cpu().allgather(output_tensors, input_tensors, opts)
-        for outs, t in zip(output_tensors, input_tensors, strict=True):
-            got = self._transport.allgather(_to_bytes(t))
-            for r, (o, b) in enumerate(zip(outs, got, strict=True)):
-                o.copy_(t if r == self._rank else _from_bytes(b, t))
-        return _done(output_tensors)
+
+        def run():
+            for outs, t in zip(output_tensors, input_tensors, strict=True):
+                self._allgather_now(outs, t)
+            return output_tensors
+        return self._run(run)
 
     def _allgather_base(self, output, input, opts=AllgatherOptions()):
         if not _vk([output, input]):
             return self._cpu()._allgather_base(output, input, opts)
-        self.allgather([list(output.chunk(self._world))], [input], opts)
-        return _done([output])
+
+        def run():
+            self._allgather_now(list(output.chunk(self._world)), input)
+            return [output]
+        return self._run(run)
 
     all_gather_single = _allgather_base
 
     def allgather_into_tensor_coalesced(self, outputs, inputs, opts=AllgatherOptions()):
         if not _vk(outputs + inputs):
             return self._cpu().allgather_into_tensor_coalesced(outputs, inputs, opts)
-        for o, i in zip(outputs, inputs, strict=True):
-            self._allgather_base(o, i, opts)
-        return _done(outputs)
+
+        def run():
+            for o, i in zip(outputs, inputs, strict=True):
+                self._allgather_now(list(o.chunk(self._world)), i)
+            return outputs
+        return self._run(run)
 
     all_gather_single_coalesced = allgather_into_tensor_coalesced
 
     def allgather_coalesced(self, output_lists, input_list, opts=AllgatherOptions()):
-        if not _vk(input_list + [o for outs in output_lists for o in outs]):
+        if not _vk(input_list + _flat(output_lists)):
             return self._cpu().allgather_coalesced(output_lists, input_list, opts)
-        for outs, t in zip(output_lists, input_list, strict=True):
-            self.allgather([outs], [t], opts)
-        return _done(output_lists)
+
+        def run():
+            for outs, t in zip(output_lists, input_list, strict=True):
+                self._allgather_now(outs, t)
+            return output_lists
+        return self._run(run)
 
     def gather(self, output_tensors, input_tensors, opts=GatherOptions()):
-        if not _vk(input_tensors + [o for outs in output_tensors for o in outs]):
+        if not _vk(input_tensors + _flat(output_tensors)):
             return self._cpu().gather(output_tensors, input_tensors, opts)
-        t = input_tensors[0]
-        got = self._transport.gather(_to_bytes(t), opts.rootRank)
-        if self._rank == opts.rootRank:
-            for r, (o, b) in enumerate(zip(output_tensors[0], got, strict=True)):
-                o.copy_(t if r == self._rank else _from_bytes(b, t))
-        return _done(output_tensors)
+        root = opts.rootRank
+
+        def run():
+            self._gather_now(output_tensors[0] if self._rank == root else [],
+                             input_tensors[0], root)
+            return output_tensors
+        return self._run(run)
 
     def gather_single(self, output, input, opts=GatherOptions()):
-        if not _vk([t for t in (output, input) if t is not None]):
+        if not _vk([output, input]):
             return self._cpu().gather_single(output, input, opts)
-        root = self._rank == opts.rootRank
-        outs = list(output.chunk(self._world)) if root else []
-        self.gather([outs] if root else [], [input], opts)
-        return _done([output] if root else [])
+        root = opts.rootRank
+
+        def run():
+            outs = list(output.chunk(self._world)) if self._rank == root else []
+            self._gather_now(outs, input, root)
+            return [output] if self._rank == root else []
+        return self._run(run)
 
     def scatter(self, output_tensors, input_tensors, opts=ScatterOptions()):
-        if not _vk(output_tensors + [i for ins in input_tensors for i in ins]):
+        if not _vk(output_tensors + _flat(input_tensors)):
             return self._cpu().scatter(output_tensors, input_tensors, opts)
-        out = output_tensors[0]
-        nbytes = out.numel() * out.element_size()
-        pieces = [_to_bytes(i) for i in input_tensors[0]] if self._rank == opts.rootRank else None
-        got = self._transport.scatter(pieces, opts.rootRank, nbytes)
-        out.copy_(_from_bytes(got, out))
-        return _done(output_tensors)
+        root = opts.rootRank
+
+        def run():
+            out = output_tensors[0]
+            nbytes = out.numel() * out.element_size()
+            pieces = [_to_bytes(i) for i in input_tensors[0]] if self._rank == root else None
+            out.copy_(_from_bytes(self._transport.scatter(pieces, root, nbytes), out))
+            return output_tensors
+        return self._run(run)
 
     # -- reduce-scatter
 
     def reduce_scatter(self, output_tensors, input_tensors, opts=ReduceScatterOptions()):
-        if not _vk(output_tensors + [i for ins in input_tensors for i in ins]):
+        if not _vk(output_tensors + _flat(input_tensors)):
             return self._cpu().reduce_scatter(output_tensors, input_tensors, opts)
-        for out, ins in zip(output_tensors, input_tensors, strict=True):
-            if len(ins) != self._world:
-                raise ValueError("vk process group: reduce_scatter needs one input per rank")
-            # Stage 1: every rank's inputs travel to every rank; rank r
-            # reads only its chunk r (shm) and sums it in rank order.
-            mine = ins[self._rank]
-            nbytes = mine.numel() * mine.element_size()
-            for i in ins:
-                if i.shape != mine.shape or i.dtype != mine.dtype:
-                    raise ValueError("vk process group: reduce_scatter's inputs differ in shape")
-            parts = self._scatter_parts(ins, nbytes, mine)
-            out.copy_(_reduce(parts, opts.reduceOp, self._world))
-        return _done(output_tensors)
+        op = opts.reduceOp
 
-    def _scatter_parts(self, ins, nbytes, like):
-        """Chunk ``self.rank`` of every rank's inputs, in rank order, on
-        the device."""
-        flat = torch.cat([_to_bytes(i) for i in ins])
-        got = self._transport.allgather(flat)
-        lo = self._rank * nbytes
-        return [like if r == self._rank
-                else _from_bytes(b[lo:lo + nbytes], like).to(like.device)
-                for r, b in enumerate(got)]
+        def run():
+            for out, ins in zip(output_tensors, input_tensors, strict=True):
+                self._reduce_scatter_now(out, ins, op)
+            return output_tensors
+        return self._run(run)
 
     def _reduce_scatter_base(self, output, input, opts=ReduceScatterOptions()):
         if not _vk([output, input]):
             return self._cpu()._reduce_scatter_base(output, input, opts)
-        self.reduce_scatter([output], [list(input.chunk(self._world))], opts)
-        return _done([output])
+        op = opts.reduceOp
+
+        def run():
+            self._reduce_scatter_now(output, list(input.chunk(self._world)), op)
+            return [output]
+        return self._run(run)
+
+    reduce_scatter_single = _reduce_scatter_base
 
     def reduce_scatter_tensor_coalesced(self, outputs, inputs, opts=ReduceScatterOptions()):
         if not _vk(outputs + inputs):
             return self._cpu().reduce_scatter_tensor_coalesced(outputs, inputs, opts)
-        for o, i in zip(outputs, inputs, strict=True):
-            self._reduce_scatter_base(o, i, opts)
-        return _done(outputs)
+        op = opts.reduceOp
 
-    reduce_scatter_single = _reduce_scatter_base
+        def run():
+            for o, i in zip(outputs, inputs, strict=True):
+                self._reduce_scatter_now(o, list(i.chunk(self._world)), op)
+            return outputs
+        return self._run(run)
+
     reduce_scatter_single_coalesced = reduce_scatter_tensor_coalesced
 
     # -- synchronisation
 
     def barrier(self, opts=BarrierOptions()):
-        self._transport.barrier()
-        return _done([])
+        # (after the collectives issued before it, as on the other backends)
+        def run():
+            self._transport.barrier()
+            return []
+        return self._run(run)
 
     def __repr__(self):
-        return f"VkProcessGroup(rank={self._rank}, world={self._world}, transport={self.transport})"
+        mode = "async" if self.asynchronous else "sync"
+        return (f"VkProcessGroup(rank={self._rank}, world={self._world}, "
+                f"transport={self.transport}, {mode})")
 
 
 def _create(store, rank, world, timeout):

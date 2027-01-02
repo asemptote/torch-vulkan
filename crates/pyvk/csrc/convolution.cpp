@@ -86,11 +86,11 @@ at::Tensor pad_spatial(const at::Tensor& x, const std::vector<std::pair<int64_t,
 // shaders/im2col.slang's Params.
 struct Im2colParams {
   uint64_t x, out;
-  uint32_t planes, ngroups, N, H, W, OH, OW, KH, KW, sh, sw, dh, dw;
+  uint32_t items, ngroups, N, H, W, OH, OW, KH, KW, sh, sw, dh, dw;
   int32_t ph, pw;
-  uint32_t rs, xsn, xsc, xsh, xsw;
+  uint32_t rs, xsn, xsc, xsh, xsw, cn, chunk;
 };
-static_assert(sizeof(Im2colParams) == 96, "must match shaders/im2col.slang");
+static_assert(sizeof(Im2colParams) == 104, "must match shaders/im2col.slang");
 
 // The rows conv_forward's products read, rows[r rs + n L + l] for
 // r = (c KH + kh) KW + kw and l the output position, of a 2-D convolution's
@@ -110,16 +110,23 @@ bool im2col_rows(const at::Tensor& x, const at::Tensor& rows, int64_t rs, const 
     if (x.stride(d) < 0) return false;
     span += (x.size(d) - 1) * x.stride(d);
   }
-  int64_t N = x.size(0), C = x.size(1), planes = C * k[0] * k[1] * N;
-  if (span >= kKernelOffsets || planes >= kKernelOffsets) {
+  // One thread per output position and chunk of taps (im2col.slang): the
+  // taps split only where the positions alone are under 64K threads.
+  int64_t N = x.size(0), C = x.size(1), taps = k[0] * k[1], positions = C * N * out[0] * out[1];
+  int64_t chunks = std::min<int64_t>(taps, std::max<int64_t>(1, (65536 + positions - 1) / std::max<int64_t>(positions, 1)));
+  int64_t chunk = (taps + chunks - 1) / chunks;
+  chunks = (taps + chunk - 1) / chunk;
+  int64_t items = positions * chunks;
+  if (span >= kKernelOffsets || items >= kKernelOffsets || positions == 0) {
     return false;
   }
   Im2colParams p{};
   p.x = gpu_address(x);
   p.out = gpu_address_out(rows);
-  p.planes = static_cast<uint32_t>(planes);
-  int64_t L = out[0] * out[1], per_group = L <= 128 ? 256 / L : 1;  // (im2col.slang's P)
-  p.ngroups = static_cast<uint32_t>(std::min<int64_t>((planes + per_group - 1) / per_group, kMaxGroups));
+  p.items = static_cast<uint32_t>(items);
+  p.ngroups = static_cast<uint32_t>(std::min<int64_t>((items + 255) / 256, kMaxGroups));
+  p.cn = static_cast<uint32_t>(C * N);
+  p.chunk = static_cast<uint32_t>(chunk);
   p.N = static_cast<uint32_t>(N);
   p.H = static_cast<uint32_t>(x.size(2));
   p.W = static_cast<uint32_t>(x.size(3));
@@ -140,6 +147,21 @@ bool im2col_rows(const at::Tensor& x, const at::Tensor& rows, int64_t rs, const 
   p.xsw = static_cast<uint32_t>(x.stride(3));
   dispatch(std::string("im2col_") + label, {}, p, p.ngroups);
   return true;
+}
+
+// Whether conv_forward's batched product over im2col columns writes its
+// result as [N, Co, L] in place (gemmsg.slang's SEG, M273), rather than
+// [Co, N L] and a transposing copy: by default on Intel, where the copy took
+// 2-3% of ResNet-18's training step on the HD 530. TORCH_VK_CONV_SEG=0 or 1
+// forces it (the same bits either way).
+bool conv_segmented_store() {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_CONV_SEG");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  return intel;
 }
 
 // shaders/conv4s.slang's Params.
@@ -1000,11 +1022,28 @@ bool pointwise_on() {
   return on;
 }
 
+// Whether conv_pointwise repeats the weight for each sample (a contiguous
+// [N, Co, C], for bmm's ordinary batched product reading x in place) where
+// the broadcast one does not run in place: over L positions, on AMD's GPUs
+// from 14 x 14 (M265: on the 680M MobileNetV2's 1 x 1 forwards at batch 8
+// took 4.5 ms so against 9.8 for the columns route's transposing copies and
+// product; 1.8-3.9 times as fast from 14 x 14, mixed at 7 x 7).
+// TORCH_VK_CONV1X1_BMM=1: everywhere, at any L (for tests); 0: never.
+bool pointwise_repeat(int64_t L) {
+  VK_PER_DEVICE(int, mode, [] {
+    const char* env = std::getenv("TORCH_VK_CONV1X1_BMM");
+    if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "1") == 0)) return env[0] - '0';
+    return vkt_vendor_id() == 0x1002 ? 2 : 0;
+  }());
+  return mode == 1 || (mode == 2 && L >= 196);
+}
+
 // Whether conv_pointwise takes a convolution of this shape: 1 x 1, stride 1,
 // no padding, one group, and 8 to 16 output channels (MobileNet's narrow
 // projections, and the input gradients of its expansions, M93), or more
 // where bmm runs a broadcast weight's batch in place over the L positions
-// (broadcast_bmm_in_place, M244). Fewer than 8: the few-outputs kernel.
+// (broadcast_bmm_in_place, M244) or takes the weight repeated
+// (pointwise_repeat, M265). Fewer than 8: the few-outputs kernel.
 bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef stride,
                      const std::vector<std::pair<int64_t, int64_t>>& pad, int64_t groups) {
   int64_t s = x.dim() - 2, Co = w.size(0), L = 1;
@@ -1013,7 +1052,7 @@ bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef s
     if (w.size(2 + d) != 1 || stride[d] != 1 || pad[d].first != 0 || pad[d].second != 0) return false;
     L *= x.size(2 + d);
   }
-  return Co <= 16 || broadcast_bmm_in_place(L);
+  return Co <= 16 || broadcast_bmm_in_place(L) || pointwise_repeat(L);
 }
 
 // A 1 x 1 convolution of pointwise_shape:
@@ -1021,7 +1060,10 @@ bool pointwise_shape(const at::Tensor& x, const at::Tensor& w, at::IntArrayRef s
 // the bias as its beta, in place of the few-outputs kernel, which sums all C
 // channels in each thread (M93), or of the positions layout's single
 // product, which transposes x into its columns and the result back (M244).
-// Undefined where it does not apply.
+// Where the broadcast weight's batch would not run in place (bmm's one
+// product of the batches side by side, the same transposing copies), the
+// weight repeated per sample where pointwise_repeat: the same sums in the
+// same order (M265). Undefined where it does not apply.
 at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::optional<at::Tensor>& bias,
                           at::IntArrayRef stride, const std::vector<std::pair<int64_t, int64_t>>& pad,
                           int64_t groups) {
@@ -1038,6 +1080,7 @@ at::Tensor conv_pointwise(const at::Tensor& x, const at::Tensor& w, const std::o
   for (int64_t d = 0; d < s; ++d) L *= x.size(2 + d);
   at::Tensor xm = x.contiguous().view({N, C, L});
   at::Tensor wm = w.reshape({1, Co, C}).expand({N, Co, C});
+  if (N > 1 && !broadcast_bmm_in_place(L) && pointwise_repeat(L)) wm = wm.contiguous();
   at::Tensor y = bias.has_value() && bias->defined()
                      ? at::baddbmm(bias->view({1, Co, 1}).expand({N, Co, L}), wm, xm)
                      : at::bmm(wm, xm);
@@ -1394,6 +1437,15 @@ at::Tensor conv_forward(const at::Tensor& x, const at::Tensor& w, const std::opt
   }
   at::Tensor wg = w.reshape({groups, Cog, Cg * Kp});
   at::Tensor cg = rows.view({groups, Cg * Kp, NL8}).narrow(2, 0, NL);
+  if (groups == 1 && conv_segmented_store()) {
+    // (the product written as [N, Co, L] in place, without the copy below:
+    // the same launch and bits, M273)
+    at::Tensor y = at::empty({N, Co, L}, x.options()), cin;
+    if (bias.has_value() && bias->defined()) cin = bias->view({1, Co, 1}).expand({1, Co, NL});
+    if (gemmsg_segmented(wg, cg, y, cin.defined() ? &cin : nullptr, 1.0)) {
+      return y.view(out_shape);
+    }
+  }
   at::Tensor y = bias.has_value() && bias->defined()
                      ? at::baddbmm(bias->view({groups, Cog, 1}).expand({groups, Cog, NL}), wg, cg)
                      : at::bmm(wg, cg);

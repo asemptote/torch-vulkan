@@ -1,4 +1,4 @@
-"""The "vk" torch.distributed backend (docs/log/M254): two or three processes
+"""The "vk" torch.distributed backend (docs/log/M254, M255): two or three processes
 on one device, each collective against values computed in rank order on one device,
 compared bit for bit; then DistributedDataParallel against one process
 averaging the same gradients."""
@@ -241,10 +241,56 @@ def _check_ddp(rank, fail):
         fail.append("ddp with batch norm and join: parameters differ between ranks")
 
 
-def _worker(rank, world, store_uri, transport, result_dir):
+def _check_async_ops(rank, fail):
+    """Collectives issued with async_op=True while this thread goes on
+    queueing work on the device; results checked after every wait."""
+    x = _data(rank, 64 * 64, torch.float32, seed=9).reshape(64, 64).to("vk")
+    parts = [[_data(r, 3000, torch.float32, seed=s).to("vk") for r in range(WORLD)]
+             for s in range(4)]
+    ts = [p[rank].clone() for p in parts]
+    works = []
+    y = x
+    for t in ts:
+        works.append(dist.all_reduce(t, async_op=True))
+        for _ in range(3):
+            y = torch.tanh(y @ x) * 0.5
+    for w in works:
+        w.wait()
+    for t, p in zip(ts, parts):
+        if not _same(t, _ref(p, "sum")):
+            fail.append("async all_reduce")
+    z = x
+    for _ in range(3 * len(ts)):
+        z = torch.tanh(z @ x) * 0.5
+    if not _same(y, z):
+        fail.append("device work queued during async collectives")
+    # the same tensor, then a view of it, all-reduced again before any
+    # wait: each call reads the sums of the one before (docs/log/M258)
+    c = parts[2][rank].clone()
+    ws = [dist.all_reduce(c, async_op=True), dist.all_reduce(c, async_op=True),
+          dist.all_reduce(c[100:2000], async_op=True)]
+    for w in ws:
+        w.wait()
+    r = _ref([_ref(parts[2], "sum")] * WORLD, "sum")
+    r[100:2000] = _ref([r[100:2000]] * WORLD, "sum")
+    if not _same(c, r):
+        fail.append("async all_reduce of a tensor being all-reduced")
+    # a broadcast and an all-gather in flight at once, waited in reverse
+    b = parts[0][rank].clone()
+    outs = [torch.empty_like(b) for _ in range(WORLD)]
+    w1 = dist.broadcast(b, src=0, async_op=True)
+    w2 = dist.all_gather(outs, parts[1][rank], async_op=True)
+    w2.wait()
+    w1.wait()
+    if not _same(b, parts[0][0]) or not all(_same(o, p) for o, p in zip(outs, parts[1])):
+        fail.append("async broadcast and all_gather")
+
+
+def _worker(rank, world, store_uri, transport, result_dir, asynchronous=True):
     global WORLD
     WORLD = world  # (read by the checks)
     os.environ["TORCH_VK_DIST_TRANSPORT"] = transport
+    os.environ["TORCH_VK_DIST_ASYNC"] = "1" if asynchronous else "0"
     fail = []
     try:
         import torch_vulkan  # noqa: F401
@@ -252,9 +298,9 @@ def _worker(rank, world, store_uri, transport, result_dir):
         dist.init_process_group("vk", init_method=store_uri,
                                 rank=rank, world_size=world)
         pg = dist.distributed_c10d._get_default_group()
-        if pg.transport != transport:
-            fail.append(f"transport {pg.transport}, wanted {transport}")
-        for check in (_check_allreduce, _check_moves, _check_ddp):
+        if pg.transport != transport or pg.asynchronous != asynchronous:
+            fail.append(f"{pg}: wanted {transport}, asynchronous={asynchronous}")
+        for check in (_check_allreduce, _check_moves, _check_async_ops, _check_ddp):
             check(rank, fail)
         dist.barrier()
         dist.destroy_process_group()
@@ -264,12 +310,13 @@ def _worker(rank, world, store_uri, transport, result_dir):
         f.write("\n".join(fail))
 
 
-@pytest.mark.parametrize("transport,world", [("shm", 2), ("gloo", 2), ("shm", 3)])
-def test_processes(transport, world, tmp_path):
+@pytest.mark.parametrize("transport,world,asynchronous", [
+    ("shm", 2, True), ("gloo", 2, True), ("shm", 3, True), ("shm", 2, False)])
+def test_processes(transport, world, asynchronous, tmp_path):
     if transport == "gloo" and not dist.is_gloo_available():
         pytest.skip("PyTorch built without Gloo")
     store = tmp_path / "store"
-    mp.spawn(_worker, args=(world, store.as_uri(), transport, str(tmp_path)),
+    mp.spawn(_worker, args=(world, store.as_uri(), transport, str(tmp_path), asynchronous),
              nprocs=world)
     fails = [(tmp_path / f"rank{r}.txt").read_text() for r in range(world)]
     assert fails == [""] * world, "\n".join(f"rank {r}: {f}" for r, f in enumerate(fails) if f)
@@ -279,3 +326,36 @@ def test_backend_registered():
     import torch_vulkan  # noqa: F401
 
     assert "vk" in dist.Backend.backend_list
+
+
+def test_two_threads_queue_work():
+    """The communication thread queues device work (copies, sums) while
+    the training thread queues its own: both must come out right."""
+    import threading
+
+    import torch_vulkan  # noqa: F401
+
+    g = torch.Generator().manual_seed(5)
+    a = torch.randn(96, 96, generator=g)
+    vs = [torch.randn(20000, generator=g) for _ in range(8)]
+    want_a = a.to("vk")
+    for _ in range(40):
+        want_a = torch.tanh(want_a @ a.to("vk")) * 0.5
+    want_a = want_a.cpu()
+    want_v = [(v.to("vk") * 3 + 1).cpu() for v in vs]
+
+    got_v = [None] * len(vs)
+
+    def other():
+        for i, v in enumerate(vs):
+            got_v[i] = (v.to("vk") * 3 + 1).cpu()
+
+    for _ in range(3):
+        th = threading.Thread(target=other)
+        th.start()
+        x, av = a.to("vk"), a.to("vk")
+        for _ in range(40):
+            x = torch.tanh(x @ av) * 0.5
+        th.join()
+        assert torch.equal(x.cpu(), want_a)
+        assert all(torch.equal(g_, w) for g_, w in zip(got_v, want_v))
