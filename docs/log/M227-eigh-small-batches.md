@@ -124,6 +124,40 @@ lost the device in its first QL dispatch: the reduction by panels
 the five matrices. SMALL took no part in it. The run with SMALL alone
 was not made, to spare the GPU a second loss.
 
+What in PACKED could do it, looked for off that GPU (the lab's HD 530,
+lavapipe, and the kernel's SPIR-V), with no cause found:
+
+- The loss is in PACKED's own dispatch: with `TORCH_VK_TRACE=1` the
+  runtime waits for each kernel before queuing the next, and the wait
+  after `tridiag_f32 [2, 1]` is what failed.
+- Nothing assumes a subgroup size: the kernel has no subgroup operations
+  (none in its SPIR-V), and a lane's matrix is `z0 + t` whatever the
+  width of a wave, 32 or 64.
+- Barriers: PACKED's two are in uniform control flow (after the
+  copy-in loop, and after the lanes' QL), reached by every invocation of
+  the workgroup; `ql_run` has none.
+- Shared memory: 8 KiB (two arrays of 1024 float32, or 512 float64), and
+  entry i of lane j at i L + j stays below QL_SHARED (at n = 17, L = 60:
+  at most 16 x 60 + 4 = 964).
+- Global memory: every address is for a matrix below the batch
+  (k = min(L, B - z0) lanes live, B the push constant `pad`, which the
+  host sets and whose offset, 68, matches the shader's); the log is
+  written at most `cap` entries a matrix (a pass's budget counts the
+  rotations it logs).
+- The loops end: a pass stops after `cap` rotations' worth of
+  iterations, or 60 iterations of one eigenvalue (then it reports no
+  convergence), so a lane does at most a few tens of thousands of
+  operations at n = 17, far too few to reach a watchdog.
+- The SPIR-V passes `spirv-val`, and lavapipe with GPU-assisted
+  validation reported nothing for batches that leave lanes idle.
+
+What is left is how the AMD driver compiles this specialisation: `ql_run`
+inlined with its shared-or-global branches, taken by a few lanes of a
+wave in loops of different lengths, where QL takes it on one thread.
+Without that GPU to run variants on, or AMD's offline compiler to read
+its ISA (Radeon GPU Analyzer), this stays open, and PACKED stays off
+on AMD GPUs.
+
 AMD iGPU (680M), PACKED off: `every_kernel_builds` under validation and
 the eigh tests pass (98 passed, 12 skipped). Timings, quiet, two rounds,
 1024 matrices of 64 rows: float64, a fresh process each, 306 to 310 ms
