@@ -141,6 +141,8 @@ jobs:
 
       - name: Build the wheel
         run: |
+          rm -rf ~/build-outputs/spirv  # DIAGNOSTIC: every kernel again
+          (while sleep 5; do echo "SAMPLE $(date +%T) $(free -m | awk '/Mem/{printf "used %s avail %s ", $3, $7} /Swap/{printf "swap %s ", $3}')"; done) &
           tools/ci/build_cache.sh restore ~/build-outputs
           maturin build --release --out dist --interpreter .venv/bin/python --compatibility linux --auditwheel skip
           tools/ci/build_cache.sh save ~/build-outputs
@@ -195,6 +197,8 @@ jobs:
 
       - name: Rust tests and lint
         run: |
+          rm -rf ~/build-outputs/spirv  # DIAGNOSTIC: every kernel again
+          (while sleep 5; do echo "SAMPLE $(date +%T) $(free -m | awk '/Mem/{printf "used %s avail %s ", $3, $7} /Swap/{printf "swap %s ", $3}')"; done) &
           tools/ci/build_cache.sh restore ~/build-outputs
           cargo clippy --release --all-targets -- -D warnings
           cargo test --release -p vkcore
