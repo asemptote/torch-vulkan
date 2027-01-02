@@ -1,4 +1,4 @@
-// axis T: f32=float f64=double i32=int i64=I64 b8=uint8_t
+// axis T: f32=float f64=double i32=int i64=I64 b8=uint8_t f16=float bf16=float
 //
 // cummax and cummin (with their indices) as a segmented scan over a
 // contiguous [rows, n] input taken as one sequence of rows * n elements,
@@ -23,17 +23,29 @@
 // LEVEL 0 reads x (segment starts every n elements, indices within the
 // row); LEVEL 1 reads tile states: values at x, indices at xi, flags at xf.
 // Grid (tiles folded into two dimensions: workgroup gid.y * 65535 + gid.x).
+//
+// f16 and bf16 (M268): values read and written as 16 bits (TS), compared in
+// float32. The values chosen are inputs, so they come out as they went in
+// (NaNs as cast.slang rounds them): the bits of the float32 variant between
+// a widening and a narrowing cast, without the casts.
 
 #include "_int64.slang"  // (the i64 variant's T: _int64.slang)
 #include "opcodes.slang"
 #include "_wide.slang"
 
+#if defined(T_f16) || defined(T_bf16)
+#include "_store16.slang"
+typedef S16 TS;  // (storage)
+#else
+typedef T TS;
+#endif
+
 struct Params
 {
-    T* x;          // 0   input values
-    T* out;        // 8   scanned values (may be x)
+    TS* x;         // 0   input values
+    TS* out;       // 8   scanned values (may be x)
     i64w* idx;     // 16  their indices
-    T* tv;         // 24  TILE: tile states (values)
+    TS* tv;        // 24  TILE: tile states (values)
     i64w* ti;      // 32       (indices)
     uint* tf;      // 40       (1: the tile holds a segment start)
     i64w* xi;      // 48  LEVEL 1: input indices
@@ -61,6 +73,10 @@ const int LEVEL = 0;  // 1: the tile states of a level below
 typedef uint W;  // (workgroup memory in 32 bits)
 W widen(T v) { return v != T(0) ? 1u : 0u; }  // any nonzero byte is true
 T narrow(W v) { return T(v); }
+#elif defined(T_f16) || defined(T_bf16)
+typedef float W;
+W widen(TS v) { return load16(v); }
+TS narrow(W v) { return store16(v); }
 #else
 typedef T W;
 W widen(T v) { return v; }
@@ -69,7 +85,7 @@ T narrow(W v) { return v; }
 
 bool is_nan(W v)
 {
-#if defined(T_f32) || defined(T_f64)
+#if defined(T_f32) || defined(T_f64) || defined(T_f16) || defined(T_bf16)
     return isnan(v);
 #else
     return false;

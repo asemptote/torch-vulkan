@@ -63,12 +63,21 @@ struct ScanParams {
   uint64_t in, out, totals;
   uint32_t ond;
   int32_t dstride;
-  uint32_t rows, n, nchunks, ngroups, pad[4];
+  uint32_t rows, n, nchunks, ngroups;
+  uint64_t fin;
+  uint32_t pad[2];
   uint32_t osz[4];
   int32_t ost[4];
   uint32_t pad2[8];
 };
-static_assert(sizeof(ScanParams) == 128 && offsetof(ScanParams, rows) == 32 && offsetof(ScanParams, osz) == 64);
+static_assert(sizeof(ScanParams) == 128 && offsetof(ScanParams, rows) == 32 && offsetof(ScanParams, fin) == 48 &&
+              offsetof(ScanParams, osz) == 64);
+
+struct ColScanParams {
+  uint64_t in, out, totals, fin;
+  uint32_t outer, n, inner, nchunks, tiles, ngroups, total, pad;
+};
+static_assert(sizeof(ColScanParams) == 64, "must match shaders/colscan.slang");
 
 // Up to 4 dims, innermost first.
 struct Dims {
@@ -909,16 +918,23 @@ at::Tensor& vector_norm_out(const at::Tensor& self, const at::Scalar& ord, at::O
 // ---------------------------------------------------------------- cumsum / cumprod
 
 // Scans `in` along its dim (`rows` x `n`, row dims `rowdims`, `dstride`
-// between elements) into contiguous `out` [rows, n] of the accumulator dtype.
+// between elements) into contiguous `out` [rows, n] of the accumulator dtype
+// `acc`; where `fin` is given, into it instead (contiguous [rows, n], the
+// output dtype: scan.slang's FINAL, M268), `out` then only a buffer (and
+// not needed for a single chunk).
 void run_scan(const at::Tensor& in, const Dims& rowdims, int64_t rows, int64_t n, int64_t dstride, uint32_t op,
-              const at::Tensor& out) {
+              at::Tensor out, at::ScalarType acc, const at::Tensor& fin = at::Tensor()) {
   constexpr int64_t kChunk = 1024;  // 256 threads x 4 items (scan.slang)
   int64_t nchunks = (n + kChunk - 1) / kChunk;
-  at::ScalarType acc = out.scalar_type();
-  at::Tensor totals = at::empty({rows * nchunks}, out.options());
+  bool final = fin.defined();
+  if (!out.defined() && (!final || nchunks > 1)) {
+    out = at::empty({rows * n}, in.options().dtype(acc));
+  }
+  at::Tensor totals = at::empty({rows * nchunks}, in.options().dtype(acc));
   ScanParams p{};
   p.in = gpu_address(in);
-  p.out = gpu_address_out(out);
+  p.out = out.defined() ? gpu_address_out(out) : 0;
+  p.fin = final ? gpu_address_out(fin) : 0;
   p.totals = gpu_address(totals);
   p.ond = rowdims.n;
   p.dstride = static_cast<int32_t>(dstride);
@@ -931,15 +947,63 @@ void run_scan(const at::Tensor& in, const Dims& rowdims, int64_t rows, int64_t n
     p.osz[i] = rowdims.size[i];
     p.ost[i] = rowdims.stride[i];
   }
-  dispatch(std::string("scan_") + reduce_label(in.scalar_type()), {op, 0}, p, groups);  // (16-bit: read as it is)
+  std::string kernel = std::string("scan_") + reduce_label(in.scalar_type());  // (16-bit: read as it is)
+  dispatch(kernel, {op, 0, final && nchunks == 1 ? 1u : 0u}, p, groups);
   if (nchunks == 1) {
     return;
   }
   // Scan the chunk totals of every row, then add them to the later chunks.
-  at::Tensor scanned = at::empty({rows * nchunks}, out.options());
-  run_scan(totals, single_dim(rows, nchunks), rows, nchunks, 1, op, scanned);
+  at::Tensor scanned = at::empty({rows * nchunks}, totals.options());
+  run_scan(totals, single_dim(rows, nchunks), rows, nchunks, 1, op, scanned, acc);
   p.totals = gpu_address(scanned);
-  dispatch(std::string("scan_") + dtype_label(acc), {op, 1}, p, groups);
+  dispatch(final ? kernel : std::string("scan_") + dtype_label(acc), {op, 1, final ? 1u : 0u}, p, groups);
+}
+
+// Scans contiguous `in` [outer, n, inner] (inner > 1) along n into `fin` of
+// the output dtype, in the same layout: colscan.slang, scan.slang's results
+// with contiguous accesses (M268).
+void run_colscan(const at::Tensor& in, int64_t outer, int64_t n, int64_t inner, uint32_t op, at::ScalarType acc,
+                 const at::Tensor& fin) {
+  constexpr int64_t kChunk = 1024;
+  int64_t nchunks = (n + kChunk - 1) / kChunk, cols = outer * inner;
+  int64_t per_tile = acc == at::kFloat ? 16 : 8;  // COLS in colscan.slang
+  int64_t tiles = ceil_div(inner, per_tile);
+  ColScanParams p{};
+  p.in = gpu_address(in);
+  p.fin = gpu_address_out(fin);
+  p.outer = static_cast<uint32_t>(outer);
+  p.n = static_cast<uint32_t>(n);
+  p.inner = static_cast<uint32_t>(inner);
+  p.nchunks = static_cast<uint32_t>(nchunks);
+  p.tiles = static_cast<uint32_t>(tiles);
+  p.total = static_cast<uint32_t>(in.numel());
+  uint32_t groups = static_cast<uint32_t>(std::min<int64_t>(outer * tiles * nchunks, kMaxGroups));
+  p.ngroups = groups;
+  std::string kernel = std::string("colscan_") + reduce_label(in.scalar_type());
+  at::Tensor scanned;
+  if (nchunks > 1) {
+    // The chunk totals, scanned as scan.slang's own (then read by PHASE 1).
+    at::Tensor totals = at::empty({cols * nchunks}, in.options().dtype(acc));
+    p.totals = gpu_address_out(totals);
+    dispatch(kernel, {op, 0}, p, groups);
+    scanned = at::empty({cols * nchunks}, totals.options());
+    run_scan(totals, single_dim(cols, nchunks), cols, nchunks, 1, op, scanned, acc);
+    p.totals = gpu_address(scanned);
+  }
+  dispatch(kernel, {op, 1}, p, groups);
+}
+
+// Whether cumsum and cumprod write their output directly (M268): a scan
+// along the innermost dim by scan.slang's FINAL, along another dim of a
+// contiguous tensor by colscan.slang; else into a buffer of the accumulator
+// dtype and copied. The same values either way. TORCH_VK_SCAN_DIRECT=0: the
+// buffer always.
+bool scan_direct() {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_SCAN_DIRECT");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on;
 }
 
 template <uint32_t Op>  // 0 sum, 1 prod
@@ -972,8 +1036,8 @@ at::Tensor& cumulative_out(const at::Tensor& self, int64_t dim, std::optional<at
     out.copy_(input);
     return out;
   }
-  // (16-bit floats: scan.slang's f16 and bf16, which accumulate in float32
-  // into `flat`; the copy into out rounds each result once)
+  // (16-bit floats: scan.slang's and colscan.slang's f16 and bf16, which
+  // accumulate in float32 and round each result once into out, M268)
   if (!reducible(input) || reduce_label(input.scalar_type()) == nullptr || !is_vk(out) || input.dim() == 0) {
     on_cpu(name, "out", self, dim, dtype, out);
     return out;
@@ -1001,8 +1065,26 @@ at::Tensor& cumulative_out(const at::Tensor& self, int64_t dim, std::optional<at
   if (input.numel() == 0) {
     return out;
   }
-  at::Tensor flat = at::empty({rows * n}, input.options().dtype(accumulator(input.scalar_type())));
-  run_scan(input, rowdims, rows, n, input.stride(dim), Op, flat);
+  at::ScalarType acc = accumulator(input.scalar_type());
+  int64_t inner = 1;
+  for (int64_t d = dim + 1; d < input.dim(); ++d) {
+    inner *= input.size(d);
+  }
+  // (directly into out: of the dtype the copy would give, contiguous, not
+  // overlapping the input; below 2^31 elements for colscan.slang's loops)
+  bool direct = scan_direct() && out.is_contiguous() && input.numel() < (int64_t(1) << 31) &&
+                out.scalar_type() == (at::isFloatingType(input.scalar_type()) ? input.scalar_type() : at::kLong) &&
+                at::get_overlap_status(out, input) == at::MemOverlapStatus::No;
+  if (direct && inner == 1) {
+    run_scan(input, rowdims, rows, n, input.stride(dim), Op, at::Tensor(), acc, out);
+    return out;
+  }
+  if (direct && input.is_contiguous()) {
+    run_colscan(input, rows / inner, n, inner, Op, acc, out);
+    return out;
+  }
+  at::Tensor flat = at::empty({rows * n}, input.options().dtype(acc));
+  run_scan(input, rowdims, rows, n, input.stride(dim), Op, flat, acc);
   out.copy_(flat.view(moved_shape).movedim(-1, dim));
   return out;
 }

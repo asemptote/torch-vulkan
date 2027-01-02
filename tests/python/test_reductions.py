@@ -451,3 +451,104 @@ def test_reductions_write_their_result_in_place():
         before = tv._native.dispatch_count()
         v.max(1)
         assert tv._native.dispatch_count() - before == 1
+
+
+SCAN_DIRECT_SCRIPT = r"""
+import hashlib, torch, torch_vulkan as tv
+HALF = {torch.float16: 4, torch.bfloat16: 2}  # (capability bits, as _HALF16)
+dtypes = [torch.float32, torch.int32, torch.int64, torch.bool]
+dtypes += [torch.float64] if tv._native.capabilities() & 1 else []
+dtypes += [d for d, b in HALF.items() if tv._native.capabilities() & b]
+cases = [((5000,), 0), ((3, 2500), 1), ((3, 2500), 0), ((2500, 3), 0), ((70, 6), 0), ((4, 3, 1100), 1),
+         ((4, 1, 7), 1), ((1, 5, 1), 0), ((1, 5, 1), 2), ((1, 5, 1), 1), ((4101, 17), 0), ((3, 1030, 40), 1),
+         ((2, 2048, 33), 1), ((1100, 300), 0)]
+g = torch.Generator().manual_seed(0)
+def source(shape, dt, prod):
+    if dt == torch.bool:
+        return torch.randint(0, 2, shape, generator=g).bool()
+    if dt.is_floating_point:
+        x = torch.randn(shape, generator=g)
+        return (1 + x / 64 if prod else x).to(dt)
+    return torch.randint(-1, 2, shape, generator=g).to(dt) if prod else torch.randint(-50, 50, shape, generator=g).to(dt)
+def digest(t):
+    return hashlib.sha1(t.cpu().contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()[:12]
+for dt in dtypes:
+    for shape, dim in cases:
+        for prod in (False, True):
+            v = source(shape, dt, prod).to("vk")
+            f = (lambda a, d: a.cumprod(d)) if prod else (lambda a, d: a.cumsum(d))
+            views = {"contiguous": v}
+            if v.dim() >= 2:  # non-contiguous inputs: transposed, and every other element of the last dim
+                views["transposed"] = v.transpose(0, -1).contiguous().transpose(0, -1)
+                views["strided"] = torch.cat([v, v], -1)[..., ::2]
+            for name, a in views.items():
+                r = f(a, dim)
+                o = torch.empty(a.shape, dtype=r.dtype, device="vk").transpose(0, -1).contiguous().transpose(0, -1)
+                torch.cumprod(a, dim, out=o) if prod else torch.cumsum(a, dim, out=o)
+                print(dt, shape, dim, "prod" if prod else "sum", name, digest(r), digest(o))
+            if dt == torch.float32:
+                w = v.clone()
+                w.cumprod_(dim) if prod else w.cumsum_(dim)  # (in place: out overlaps the input)
+                print(dt, shape, dim, "prod" if prod else "sum", "in place", digest(w))
+                print(dt, shape, dim, "prod" if prod else "sum", "to float64" if tv._native.capabilities() & 1 else "",
+                      digest(v.cumsum(dim, dtype=torch.float64)) if tv._native.capabilities() & 1 else "")
+        if dt.is_floating_point:  # cummax and cummin: ties, NaNs and infinities among the values
+            x = (torch.randint(-3, 4, shape, generator=g).float() / 2).to(dt)
+            x.view(-1)[::7] = float("nan")
+            x.view(-1)[3::11] = float("inf")
+            x.view(-1)[5::13] = -float("inf")
+            v = x.to("vk")
+            for a in [v] + ([v.transpose(0, -1)] if v.dim() >= 2 else []):
+                for f in (torch.cummax, torch.cummin):
+                    r = f(a, dim)
+                    print(dt, shape, dim, f.__name__, digest(r.values), digest(r.indices))
+"""
+
+
+def test_direct_scans_give_the_buffered_routes_bits():
+    # cumsum and cumprod write their output directly (M268): along the
+    # innermost dim by scan.slang's FINAL, along another dim of a contiguous
+    # tensor by colscan.slang, scan.slang's arithmetic in the same order. The
+    # same bits as the route through a float32 (int64) buffer and a copy
+    # (TORCH_VK_SCAN_DIRECT=0), for every dtype, dims of length 1, several
+    # chunks, non-contiguous inputs and outputs, and in place. And cummax and
+    # cummin of float16 and bfloat16, read as they are by cumbest.slang's
+    # 16-bit variants: the bits of the float32 route between casts.
+    runs = []
+    for flag in ("0", "1"):
+        out = subprocess.run([sys.executable, "-c", SCAN_DIRECT_SCRIPT], env=dict(os.environ, TORCH_VK_SCAN_DIRECT=flag),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stdout[-2000:] + out.stderr[-3000:]
+        runs.append(out.stdout.splitlines())
+    assert len(runs[0]) > 100 and len(runs[0]) == len(runs[1])
+    for a, b in zip(*runs):
+        assert a == b, (a, b)
+
+
+def test_direct_scans_launch_no_copy():
+    # Along the last dim: scan.slang alone; along another (contiguous): colscan.slang alone.
+    for shape, dim, kernel in [((8, 3000), 1, "scan_f32"), ((3000, 8), 0, "colscan_f32"), ((4, 100, 5), 1, "colscan_f32")]:
+        out = subprocess.run([sys.executable, "-c", f"import torch, torch_vulkan as tv\n"
+                              f"x = torch.randn({shape}).to('vk'); tv.synchronize()\n"
+                              f"import sys; print('GO', file=sys.stderr, flush=True)\n"
+                              f"x.cumsum({dim}); tv.synchronize()"],
+                             env=dict(os.environ, TORCH_VK_TRACE="1"), capture_output=True, text=True, timeout=300)
+        assert out.returncode == 0, out.stderr[-3000:]
+        launches = [l.split()[1] for l in out.stderr.split("GO", 1)[1].splitlines() if l.startswith("[torch_vulkan]")]
+        assert kernel in launches and set(launches) <= {kernel, "scan_f32"}, launches  # (scan_f32: the chunk totals)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_16bit_cummax_reads_its_input_as_it_is(dtype):
+    # cumbest.slang's 16-bit variants: no casts around the scan (M268)
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip(f"no {dtype} storage")
+    label = {torch.float16: "f16", torch.bfloat16: "bf16"}[dtype]
+    out = subprocess.run([sys.executable, "-c", f"import sys, torch, torch_vulkan as tv\n"
+                          f"x = torch.randn(64, 3000).to(torch.{str(dtype)[6:]}).to('vk'); tv.synchronize()\n"
+                          f"print('GO', file=sys.stderr, flush=True)\n"
+                          f"x.cummax(1); tv.synchronize()"],
+                         env=dict(os.environ, TORCH_VK_TRACE="1"), capture_output=True, text=True, timeout=300)
+    assert out.returncode == 0, out.stderr[-3000:]
+    launches = [l.split()[1] for l in out.stderr.split("GO", 1)[1].splitlines() if l.startswith("[torch_vulkan]")]
+    assert f"cumbest_{label}" in launches and not any(k.startswith("cast") for k in launches), launches

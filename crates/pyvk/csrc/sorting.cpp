@@ -725,7 +725,9 @@ void cumbest(bool is_min, const at::Tensor& x, const at::Tensor& v, const at::Te
     p.ti = gpu_address(ti);
     p.tf = gpu_address(tf);
   }
-  std::string kernel = std::string("cumbest_") + rowscan_label(x.scalar_type());
+  std::string kernel = std::string("cumbest_") + (at::isReducedFloatingType(x.scalar_type())
+                                                         ? storage_label(x.scalar_type())  // (read as they are, M268)
+                                                         : rowscan_label(x.scalar_type()));
   uint32_t level = xi ? 1u : 0u, mn = is_min ? 1u : 0u;
   auto [gx, gy] = folded_groups(tiles);
   dispatch(kernel, {op::CUMBEST_TILE, mn, level}, p, gx, gy);
@@ -751,8 +753,16 @@ template <uint32_t Op>
 void cum_helper(const at::Tensor& self, at::Tensor& values, at::Tensor& indices, int64_t dim) {
   at::ScalarType t = self.scalar_type();
   bool small_int = t == at::kChar || t == at::kByte || t == at::kShort;
+  // (16-bit floats in rows of 8 or more: cumbest.slang's 16-bit variants,
+  // which read them as they are, M268; TORCH_VK_SCAN_DIRECT=0 widens them)
+  static const bool direct16 = [] {
+    const char* e = std::getenv("TORCH_VK_SCAN_DIRECT");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  bool read16 = direct16 && at::isReducedFloatingType(t) && self.dim() > 0 &&
+                cumbest_rows(self.size(at::maybe_wrap_dim(dim, self.dim())));
   if (is_vk(self) && (at::isReducedFloatingType(t) || small_int) && storage_label(t) != nullptr && is_vk(values) &&
-      is_vk(indices)) {
+      is_vk(indices) && !read16) {
     // (16-bit floats as float32, small integers as int32: the values selected are exact)
     at::ScalarType wide = small_int ? at::kInt : at::kFloat;
     at::Tensor v = at::empty(values.sizes(), values.options().dtype(wide));
@@ -760,7 +770,8 @@ void cum_helper(const at::Tensor& self, at::Tensor& values, at::Tensor& indices,
     values.copy_(v);
     return;
   }
-  if (!is_vk(self) || rowscan_label(self.scalar_type()) == nullptr || !is_vk(values) || !is_vk(indices)) {
+  if (!is_vk(self) || (read16 ? storage_label(t) : rowscan_label(t)) == nullptr || !is_vk(values) ||
+      !is_vk(indices)) {
     on_cpu(Op == op::ROWSCAN_CUMMAX ? "aten::_cummax_helper" : "aten::_cummin_helper", "", self, values, indices,
            dim);
     return;
