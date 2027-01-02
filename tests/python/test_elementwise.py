@@ -719,6 +719,71 @@ def test_float32_vectors_and_strided_agree():
     assert "unary_f32v" in out.stderr and "binary_f32v" in out.stderr
 
 
+TERNARY_CAST_SCRIPT = r"""
+import sys, torch, torch_vulkan as tv
+dtype = getattr(torch, sys.argv[1])
+ops = {
+    "lerp scalar": lambda a, b, c: torch.lerp(a, b, 0.3),
+    "lerp scalar big": lambda a, b, c: torch.lerp(a, b, 0.7),
+    "lerp tensor": lambda a, b, c: torch.lerp(a, b, c),
+    "addcmul": lambda a, b, c: torch.addcmul(a, b, c, value=0.5),
+    "addcdiv": lambda a, b, c: torch.addcdiv(a, b, c, value=-2.0),
+    "clamp both": lambda a, b, c: torch.clamp(a, min=b, max=c),
+    "clamp min": lambda a, b, c: torch.clamp(a, min=b),
+    "clamp max": lambda a, b, c: torch.clamp(a, max=c),
+    "to float32": lambda a, b, c: a.float(),
+}
+g = torch.Generator().manual_seed(274)
+special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40, 3e38, -1e-45])
+bits = lambda t: t.cpu().view(torch.int16 if t.element_size() == 2 else torch.int32)
+strided = lambda t: torch.empty(t.numel(), 2, dtype=t.dtype, device=t.device)[:, 0].copy_(t)
+for n in [8, 12, 1001, 4096, 4104, 65536]:
+    x, y, z = (torch.cat([special, torch.randn(n + 8, generator=g) * 3])[torch.randperm(n + 8, generator=g)].to(dtype)
+               for _ in range(3))
+    xv, yv, zv = x.to("vk"), y.to("vk"), z.to("vk")
+    for name, f in ops.items():
+        cases = {"contiguous": (xv[:n], yv[:n], zv[:n]), "offset 8": (xv[8:], yv[8:], zv[8:]),
+                 "unaligned": (xv[1:n + 1], yv[1:n + 1], zv[1:n + 1]),
+                 "one unaligned": (xv[:n], yv[1:n + 1], zv[:n])}
+        for case, (a, b, c) in cases.items():
+            got, one = f(a, b, c), f(strided(a), strided(b), strided(c))
+            assert torch.equal(bits(got), bits(one)), (name, n, case)
+    # float32 to 16 bits: ties, denormals, overflow and NaN payloads among them
+    w = torch.cat([special, torch.randn(n + 8, generator=g) * 3])[:n + 8]
+    w[torch.rand(n + 8, generator=g) < 0.2] *= 1e-5
+    w[torch.rand(n + 8, generator=g) < 0.1] *= 3e4
+    w[torch.rand(n + 8, generator=g) < 0.1] = (torch.randint(-3000, 3000, (1,), generator=g) + 0.5).float() / 1024
+    w[-1] = float.fromhex("0x1.0020p0")  # (a tie for float16 and bfloat16 alike: rounds to even)
+    wv = torch.cat([w, torch.tensor([float("nan")]).view(torch.int32).add(0x123).view(torch.float32)]).to("vk")
+    for case, a in {"contiguous": wv[:n], "offset 8": wv[8:], "unaligned": wv[1:n + 1]}.items():
+        assert torch.equal(bits(a.to(dtype)), bits(strided(a).to(dtype))), ("from float32", n, case)
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_ternary_and_casts_eight_values_agree(dtype):
+    # Contiguous float16/bfloat16 lerp, addcmul, addcdiv and clamp (ternary
+    # kernels) and casts to and from float32 whose length is a multiple of 8
+    # and whose operands are 16-byte aligned run eight values per access
+    # (ternary_f16w, ternary_bf16w, castw_*: M274; on by default on Intel,
+    # TORCH_VK_VEC16=1 TORCH_VK_VEC16W=1 turn them on elsewhere); other
+    # lengths, unaligned starts and strided views run the one-value kernels.
+    # The two give the same bits, NaN, infinities and denormals included.
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new vector paths stay off there until M246's lost devices are understood")
+    out = subprocess.run([sys.executable, "-c", TERNARY_CAST_SCRIPT, str(dtype)[6:]], capture_output=True, text=True,
+                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_VEC16W="1", TORCH_VK_TRACE="1"),
+                         timeout=600)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
+    label, short = ("f16", "h") if dtype == torch.float16 else ("bf16", "b")
+    assert f"ternary_{label}w" in out.stderr, out.stderr[-3000:]
+    assert f"castw_{short}2f" in out.stderr and f"castw_f2{short}" in out.stderr, out.stderr[-3000:]
+    assert f"ternary_{label} " in out.stderr and f"cast_{label}_f32 " in out.stderr, out.stderr[-3000:]
+
+
 _MIXED_OPS = {
     "add": lambda a, b: a + b,
     "add alpha": lambda a, b: torch.add(a, b, alpha=0.3),

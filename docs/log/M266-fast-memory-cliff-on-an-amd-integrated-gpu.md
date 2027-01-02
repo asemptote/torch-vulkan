@@ -93,3 +93,15 @@ Windows' GPU counters at the time.
 - M265's comparison of whole steps waits for a restart. In the degraded state
   its route was still 23% faster on the step (614 against 798 ms), but that is
   not a fair measurement of it.
+
+## After a restart
+
+A restart brought the speed back. The probe copied at 54-64 GB/s with up to
+768 MB held, past the 512 MB carve-out, so the first guess above is wrong as
+stated: after the restart the fast memory is not limited to the carve-out,
+and what shrank in the evening was not the carve-out alone. The same
+morning's build ran MobileNetV2's float32 step in 108.0 and 108.1 ms again
+(104.8 that morning), holding the same 704 MB. Another device loss an hour
+after the restart did not shrink it: the probe gave 59-62 GB/s to 768 MB
+just after, and again 10 minutes later. What shrank the fast memory during
+the day is still unknown; the probe before a large timing remains the check.
