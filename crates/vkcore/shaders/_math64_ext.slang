@@ -19,14 +19,30 @@ static const double LOG_PI = 1.1447298858494002l;
 
 bool sign_bit(double x) { return (bit_cast<uint64_t>(x) >> 63) != 0; }
 
+// ln(1 + x) by Goldberg: log(u) x / (u - 1) with u = 1 + x, the quotient
+// cancelling the rounding of 1 + x. Intel's driver (Mesa ANV, HD 530)
+// rewrites (1 + x) - 1 as x, and (1 + x) == 1 as x == 0, in some shaders
+// despite NoContraction (docs/log/M282): that dropped the correction (up to
+// 1e8 ulps near 0) and the u == 1 exit. So u - 1 comes from u's bits, exact
+// for u in [1/2, 2) as the subtraction is, and the exit tests that. Outside
+// [1/2, 2) the correction is not needed: 1 + x is exact below 1/2, and
+// above 2 its rounding moves log(u) by less than an ulp. (The quotient there
+// also lost x / (u - 1) for u near the largest float, where the GPU's
+// 1 / (u - 1) is subnormal and flushed.)
 double log1p64(double x)
 {
     if (isnan(x) || x == f64_inf()) return x;
     if (x < -1.0l) return f64_nan();
     if (x == -1.0l) return -f64_inf();
     double u = 1.0l + x;
-    if (u == 1.0l) return x;              // |x| below half an ULP of 1
-    return log64(u) * (x / (u - 1.0l));   // Goldberg: cancels the rounding of 1 + x
+    uint64_t ub = bit_cast<uint64_t>(u);
+    uint64_t m = ub & 0x000fffffffffffffull;  // u = (1 + m 2^-52) 2^e
+    uint64_t e = ub >> 52;
+    bool near1 = e == 0x3feull || e == 0x3ffull;
+    double d = e == 0x3ffull ? double(m) * 2.220446049250313e-16l  // u in [1, 2): m 2^-52
+                             : (double(m) - 4503599627370496.0l) * 1.1102230246251565e-16l;  // [1/2, 1): (m - 2^52) 2^-53
+    if (near1 && d == 0.0l) return x;     // |x| below half an ULP of 1
+    return log64(u) * (near1 ? x / d : 1.0l);  // (one log64: two copies ran 30% slower)
 }
 
 double log10_64(double x)
@@ -72,8 +88,17 @@ double atan64(double x)
 {
     if (isnan(x)) return x;
     double a = abs(x);
+    if (a < 3.725290298461914e-9l) return x;  // 2^-28: x - x^3/3 rounds to x (and keeps -0, M280)
     double r = a <= 1.0l ? atan01(a) : (PIO2_HI - atan01(1.0l / a)) + PIO2_LO;
     return x < 0.0l ? -r : r;
+}
+
+// x 2^k exactly for |k| <= 2044, in two steps of normal powers of two (each
+// product is exact while it stays normal: atan2_64's operands)
+double scale2_64(double x, int k)
+{
+    int h = k / 2;
+    return (x * bit_cast<double>(uint64_t(h + 1023) << 52)) * bit_cast<double>(uint64_t(k - h + 1023) << 52);
 }
 
 double atan2_64(double y, double x)
@@ -89,6 +114,17 @@ double atan2_64(double y, double x)
         return sy * PIO2_HI;
     if (isinf(x))
         return xneg ? sy * PI_HI : sy * 0.0l;
+    // Far apart in magnitude: +-pi/2, +-pi, or for x > 0 the quotient
+    // (atan r = r - r^3/3, and r^2 < 2^-118). Otherwise both scaled by the
+    // larger's power of two, so the quotient below is of numbers near 1: the
+    // GPU may divide as y * (1 / x), which flushed 1 / x to 0 for x near the
+    // largest float, and overflowed it for subnormal x.
+    int de = m_ilogb(y) - m_ilogb(x);
+    if (de > 60) return sy * PIO2_HI;
+    if (de < -60) return xneg ? sy * PI_HI : m_div(y, x);
+    int e = max(m_ilogb(y), m_ilogb(x));
+    y = scale2_64(y, -e);
+    x = scale2_64(x, -e);
     if (abs(y) <= abs(x))
     {
         double r = atan64(y / x);
@@ -132,7 +168,7 @@ double sinh64(double x)
         double w = exp64(0.5l * a);  // avoid overflowing before the halving
         r = (0.5l * w) * w;
     }
-    return x < 0.0l ? -r : r;
+    return sign_bit(x) ? -r : r;  // (sinh -0 = -0)
 }
 
 double cosh64(double x)
@@ -158,6 +194,7 @@ double asinh64(double x)
 {
     if (isnan(x) || isinf(x)) return x;
     double a = abs(x), r;
+    if (a < 3.725290298461914e-9l) return x;  // 2^-28: x - x^3/6 rounds to x (subnormals, -0)
     if (a > 268435456.0l)  // 2^28: sqrt(a^2 + 1) rounds to a
         r = log64(a) + LN2;
     else if (a > 2.0l)
@@ -181,6 +218,7 @@ double atanh64(double x)
 {
     if (isnan(x)) return x;
     double a = abs(x);
+    if (a < 3.725290298461914e-9l) return x;  // 2^-28: x + x^3/3 rounds to x (subnormals, -0)
     if (a > 1.0l) return f64_nan();
     double r;
     if (a == 1.0l)
@@ -336,6 +374,9 @@ double lgamma64(double x)
     if (isnan(x)) return x;
     if (isinf(x)) return f64_inf();
     if (x <= 0.0l && x == floor(x)) return f64_inf();  // poles
+    // |x| < 2^-60: -log|x| - gamma x rounds as -log|x| (the reflection
+    // below lost sin(pi x) for subnormal x)
+    if (abs(x) < 8.673617379884035e-19l) return -log_cr64(abs(x));
     if (x < 0.5l)  // reflection: lgamma(x) = log(pi / |sin(pi x)|) - lgamma(1 - x)
         return (LOG_PI - log64(abs(sinpi64(x)))) - lgamma64_pos(1.0l - x);
     return lgamma64_pos(x);
@@ -369,6 +410,9 @@ double digamma64(double x)
     if (isnan(x)) return x;
     if (x == f64_inf()) return x;
     if (x == 0.0l) return sign_bit(x) ? f64_inf() : -f64_inf();
+    // |x| < 2^-60: -1/x - gamma rounds as -1/x, the reciprocal of x
+    // 2^64 (normal) scaled back, overflowing to -+inf where it should
+    if (abs(x) < 8.673617379884035e-19l) return -scale2_64(m_div(1.0l, scale2_64(x, 64)), 64);
     if (x < 0.0l)
     {
         if (x == floor(x)) return f64_nan();

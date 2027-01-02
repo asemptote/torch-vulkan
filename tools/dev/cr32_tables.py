@@ -1,6 +1,7 @@
 """Generates crates/vkcore/shaders/_cr32_tables.slang: the constants of the
-correctly rounded float32 exp, log and erf (shaders/_cr32.slang, #54), each as
-the bits of one to three floats whose sum is the value to about 2^-72.
+correctly rounded float32 exp, log, erf, sin, cos and atan
+(shaders/_cr32.slang, #54), each as the bits of one to three floats whose
+sum is the value to about 2^-72.
 
     python tools/dev/cr32_tables.py > crates/vkcore/shaders/_cr32_tables.slang
 
@@ -146,6 +147,29 @@ def main():
         for k in range(1, 15):
             co.append((2 * c * co[k] + 2 * co[k - 1]) / (k + 1))
         row(co)
+    out.append("};")
+    # sin and cos (M213): x = j pi/64 + r. 64/pi's bits for Payne-Hanek's
+    # reduction, in 32-bit words (no 64-bit integers): word k = floor(64/pi
+    # 2^(32k - 33)) mod 2^32, so 64/pi's bit of weight 2^(64 - p) is bit
+    # 31 - (p mod 32) of word p / 32 (zero above 2^4); pi/64 in four floats
+    # (Cody-Waite's k pi/64 below 2^14, and the fraction times pi/64 above);
+    # sin(k pi/64), k = 0..32, for the reconstruction's sin(j pi/64) and
+    # cos(j pi/64) = sin((32 - j) pi/64)
+    v = 64 / mpmath.pi
+    words = [int(mpmath.floor(v * mpmath.mpf(2) ** (32 * k - 33))) % 2**32 for k in range(11)]
+    out.append("// 64/pi in 32-bit words (word k: floor(64/pi 2^(32k - 33)) mod 2^32)")
+    out.append("static uint CR32_64PI[11] = { " + ", ".join(f"0x{w:08x}u" for w in words) + " };")
+    out.append(f"static const uint CR32_PI64[4] = {{ {hexes(split(mpmath.pi / 64, 4))} }};  // pi / 64")
+    out.append("// sin(k pi/64), k = 0..32 (hi, mid, lo)")
+    out.append("static uint CR32_SINPI64[99] = {")
+    for k in range(33):
+        out.append(f"    {hexes(split(mpmath.sin(k * mpmath.pi / 64)))},")
+    out.append("};")
+    # atan (M216): atan(k/64), k = 0..64, for atan u = atan(k/64) + atan t
+    out.append("// atan(k/64), k = 0..64 (hi, mid, lo)")
+    out.append("static uint CR32_ATAN64[195] = {")
+    for k in range(65):
+        out.append(f"    {hexes(split(mpmath.atan(mpmath.mpf(k) / 64)))},")
     out.append("};")
     print("\n".join(out))
 

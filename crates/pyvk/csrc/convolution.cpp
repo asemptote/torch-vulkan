@@ -263,11 +263,16 @@ const Conv4sTile& conv4s_tile(at::ScalarType t, bool half_math) {
 // inner taps (float32, and 16-bit types with 3 or 4 taps, stay with
 // gemm4s's product, as fast or faster there). TORCH_VK_CONV=im2col never,
 // =direct wherever it runs.
-bool use_conv4s(at::ScalarType t, int64_t kw, bool half_math) {
+const std::string& conv_choice() {
   static const std::string choice = [] {
     const char* env = std::getenv("TORCH_VK_CONV");
     return std::string(env != nullptr ? env : "");
   }();
+  return choice;
+}
+
+bool use_conv4s(at::ScalarType t, int64_t kw, bool half_math) {
+  const std::string& choice = conv_choice();
   VK_PER_DEVICE(bool, runs, choice != "im2col" && vkt_kernel_subgroup_size("conv4s_f32_d1_r8n1") == 16);
   VK_PER_DEVICE(bool, f16, runs && has_feature(kFeatureFloat16) && has_feature(kFeatureInt16));
   VK_PER_DEVICE(bool, bf16, runs && has_feature(kFeatureInt16));
@@ -333,6 +338,17 @@ at::Tensor conv_direct(const at::Tensor& x_in, const at::Tensor& w, const std::o
   // M46's transposed-convolution phases, with 2 taps, ran 1.5x slower)
   if (KW < 3) return {};
   int64_t Cg = C / groups, Cog = Co / groups;
+  // On Intel, 1-D and 2-D stride-1 convolutions with 3 inner taps and 64 or
+  // more input channels, ungrouped, take im2col columns and gemmsg's product
+  // instead: since gemmsg's shared memory per lane count (M249) they ran
+  // 4-37% faster that way on the HD 530 (3 x 3 with 128 channels at 28^2:
+  // float32 16.7 -> 14.0 ms, bfloat16 20.1 -> 14.8), while with fewer
+  // channels, more taps, 3-D or the 16-bit arithmetic the direct kernel
+  // stays faster, up to 3x (M270). TORCH_VK_CONV=direct keeps them direct.
+  VK_PER_DEVICE(bool, intel, vkt_vendor_id() == 0x8086);
+  if (intel && !s2 && !half_math && s <= 2 && groups == 1 && KW == 3 && Cg >= 64 && conv_choice() != "direct") {
+    return {};
+  }
   // Crop for negative padding; then the padded sizes.
   at::Tensor x = x_in;
   std::vector<std::pair<int64_t, int64_t>> pad = pad_in;
