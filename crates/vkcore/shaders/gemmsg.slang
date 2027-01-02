@@ -130,7 +130,11 @@ T param(slot64 bits)
 // (j % seg) sn, so that a convolution's product over the batch's positions,
 // j = n L + l, writes [N, Co, L] in place (M273). Only the stores move.
 [vk::constant_id(5)] const int SEG = 0;
-[vk::constant_id(6)] const int HALF_TAIL = 0;  // SCRATCH (M278)
+// HALF_TAIL (M278): k's last block holds at most S / 2 values (the host
+// sets it where k % S is 1 to S / 2): that block takes only its first S / 2
+// steps. The rest would add A's zeros past k times B's (0 * 0: the sums are
+// the same bits, as no sum from +0 is ever -0).
+[vk::constant_id(6)] const int HALF_TAIL = 0;
 
 int col_offset(uint col, int sn, int sseg)
 {

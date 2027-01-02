@@ -329,6 +329,46 @@ def test_subgroup_gemm_tiles():
     assert len(digests) == 1, digests
 
 
+SUBGROUP_HALF_TAIL_SCRIPT = r"""
+import torch, torch_vulkan as tv
+lanes = tv._native.kernel_subgroup_size("gemmsg_f32")
+torch.manual_seed(0)
+checked = 0
+for dt in (torch.float32, torch.float16, torch.bfloat16):
+    # k's last block of `lanes` values at most half full (its first half's
+    # steps only, M278), just over half and a whole block (neither)
+    for k in (lanes // 2, lanes + 1, lanes + lanes // 2, 3 * lanes + 3, lanes // 2 + 1, 2 * lanes):
+        kp = -(-k // lanes) * lanes
+        for km in (False, True):
+            a = torch.randn(100, k).to(dt); b = torch.randn(k, 300).to(dt)
+            a[0, 0] = 0.0
+            ap = torch.cat([a, torch.zeros(100, kp - k, dtype=dt)], 1)
+            bp = torch.cat([b, torch.zeros(kp - k, 300, dtype=dt)], 0)
+            def prod(x, y):
+                yv = y.t().contiguous().to("vk").t() if km else y.to("vk")
+                return (x.to("vk") @ yv).cpu()
+            got, padded = prod(a, b), prod(ap, bp)
+            assert torch.equal(got.view(torch.uint8), padded.view(torch.uint8)), (dt, k, km)
+            ref = a.double() @ b.double()
+            assert ((got.double() - ref).abs().max() <= 0.02 * ref.abs().max() + 1e-6).item(), (dt, k, km)
+            checked += 1
+print(checked)
+"""
+
+
+def test_subgroup_gemm_half_tail():
+    # A product whose k leaves a last block of at most half the subgroup's
+    # lanes takes only that block's first half of steps (gemmsg.slang's
+    # HALF_TAIL, M278): the same bits as with k padded with zeros to a whole
+    # block (which takes every step), k unsplit (TORCH_VK_SPLIT_K=1)
+    if tv._native.kernel_subgroup_size("gemmsg_f32") == 0 or "Mali" in tv.device_name():
+        pytest.skip("products do not run on gemmsg here")
+    out = subprocess.run([sys.executable, "-c", SUBGROUP_HALF_TAIL_SCRIPT],
+                         env=dict(os.environ, TORCH_VK_GEMM="subgroup", TORCH_VK_SPLIT_K="1"), capture_output=True,
+                         text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    assert int(last_line(out.stdout)) == 36
+
 def test_float4_subgroup_coverage():
     # gemm4s.slang (and conv4s.slang) run with exactly 16 lanes, or not at
     # all; on lavapipe with 512-bit vectors (CI's second pass, 16-lane
