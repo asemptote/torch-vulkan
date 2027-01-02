@@ -2650,6 +2650,45 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> svd_vk(const at::Tensor& a, bool 
 
 // Least squares through the SVD: the minimum-norm solution, which is what
 // LAPACK's default gelsy driver also returns (also for rank-deficient A).
+// lstsq's driver where none is given: "gelsy", the CPU's (LAPACK's rank-revealing
+// driver, here the SVD route). ATen's default on other devices, CUDA's, is "gels":
+// QR, full rank assumed (M230 measures both; a rank-deficient A then gives inf or
+// NaN where "gelsy" gives the least-norm solution).
+constexpr const char* kLstsqDefaultDriver = "gelsy";
+
+// lstsq by QR, as LAPACK's gels (full rank assumed): for m >= n, A = Q R and
+// x = R^-1 (Q^H b)[:n], the residuals |(Q^H b)[n:]|^2 for m > n; for m < n, the
+// least-norm solution from A^H = Q R: x = Q [R^-H b; 0]. On the GPU's geqrf,
+// ormqr and triangular solve (M230).
+void lstsq_gels(const at::Tensor& ae, const at::Tensor& be, bool vector, at::Tensor& solution,
+                at::Tensor& residuals) {
+  int64_t m = ae.size(-2), n = ae.size(-1);
+  at::Tensor x;
+  if (m >= n) {
+    auto [qr, tau] = at::geqrf(ae);
+    at::Tensor c = at::ormqr(qr, tau, be, /*left=*/true, /*transpose=*/true);
+    at::Tensor r = qr.narrow(-2, 0, n).triu();
+    x = at::linalg_solve_triangular(r, c.narrow(-2, 0, n), /*upper=*/true);
+    if (m > n) {
+      // (a vector right side keeps its one column here, as the CPU's)
+      assign(residuals, abs2(c.narrow(-2, n, m - n)).sum(-2));
+    } else {
+      at::native::resize_output(residuals, {0});
+    }
+  } else {
+    auto [qr, tau] = at::geqrf(adj(ae));
+    at::Tensor r = qr.narrow(-2, 0, m).triu();
+    at::Tensor y = at::linalg_solve_triangular(adj(r), be, /*upper=*/false);
+    std::vector<int64_t> shape(be.sizes().begin(), be.sizes().end());
+    shape[shape.size() - 2] = n;
+    at::Tensor ypad = at::zeros(shape, be.options());
+    ypad.narrow(-2, 0, m).copy_(y);
+    x = at::ormqr(qr, tau, ypad, /*left=*/true, /*transpose=*/false);
+    at::native::resize_output(residuals, {0});
+  }
+  assign(solution, vector ? x.squeeze(-1) : x);
+}
+
 std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
     const at::Tensor& a, const at::Tensor& b, std::optional<double> rcond, std::optional<c10::string_view> driver,
     at::Tensor& solution, at::Tensor& residuals, at::Tensor& rank, at::Tensor& singular_values) {
@@ -2673,7 +2712,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
     return {solution, residuals, rank, singular_values};
   }
   BatchInvariantProducts invariant;  // (M203)
-  std::string drv = driver.has_value() ? std::string(*driver) : "gelsy";
+  std::string drv = driver.has_value() ? std::string(*driver) : kLstsqDefaultDriver;
   TORCH_CHECK(drv == "gels" || drv == "gelsy" || drv == "gelsd" || drv == "gelss",
               "torch.linalg.lstsq: parameter `driver` should be one of (gels, gelsy, gelsd, gelss)");
   int64_t m = a.size(-2), n = a.size(-1);
@@ -2681,6 +2720,12 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
   auto bs = at::infer_size(batch_shape(a), batch_shape(bm));
   at::Tensor ae = a.expand(with_tail(bs, {m, n}));
   at::Tensor be = bm.expand(with_tail(bs, {m, bm.size(-1)}));
+  if (drv == "gels") {
+    lstsq_gels(ae, be, vector, solution, residuals);
+    at::native::resize_output(rank, {0});
+    at::native::resize_output(singular_values, {0});
+    return {solution, residuals, rank, singular_values};
+  }
   auto [U, S, Vh] = at::linalg_svd(ae, /*full_matrices=*/false);
   double rc = rcond.has_value() && *rcond > 0 ? *rcond : epsilon(a.scalar_type()) * std::max(m, n);
   at::Tensor smax = S.narrow(-1, 0, std::min<int64_t>(S.size(-1), 1));
@@ -2698,8 +2743,8 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> lstsq_out(
   // Residuals for tall, full-rank systems (as LAPACK reports them).
   bool full = m > n && at::eq(r, n).all().item<bool>();
   if (full && drv != "gelsy") {
-    at::Tensor res = abs2(at::matmul(ae, x) - be).sum(-2);
-    assign(residuals, vector ? res.squeeze(-1) : res);
+    // (a vector right side keeps its one column here, as the CPU's: M230)
+    assign(residuals, abs2(at::matmul(ae, x) - be).sum(-2));
   } else {
     at::native::resize_output(residuals, {0});
   }
