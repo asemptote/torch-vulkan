@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -64,29 +65,67 @@ struct TriangleParams {
 };
 static_assert(sizeof(TriangleParams) == 64, "must match shaders/triangle.slang");
 
+// The environment switches of this file, each read once (by its caller's
+// static). An empty value counts as unset, as docs/api.md says of flags,
+// except where a caller gives env_int an `empty`.
+
+// The value of `name`; nullptr where it is unset or empty.
+const char* env_value(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && *v != '\0' ? v : nullptr;
+}
+
+// Whether `name` is `value`.
+bool env_is(const char* name, const char* value) {
+  const char* v = env_value(name);
+  return v != nullptr && std::strcmp(v, value) == 0;
+}
+
+// -1 where `name` is unset or empty, 0 where it is "0", else 1.
+int env_switch(const char* name) {
+  const char* v = env_value(name);
+  return v == nullptr ? -1 : std::strcmp(v, "0") == 0 ? 0 : 1;
+}
+
+// `name` as an integer (std::atoll: 0 for text that is not one): `fallback`
+// where it is unset, and `empty` where it is empty.
+int64_t env_int(const char* name, int64_t fallback, int64_t empty) {
+  const char* v = std::getenv(name);
+  return v == nullptr ? fallback : *v == '\0' ? empty : std::atoll(v);
+}
+int64_t env_int(const char* name, int64_t fallback) {
+  return env_int(name, fallback, fallback);
+}
+
+// env_switch by number: -1 where `name` is unset or empty, 0 where it reads
+// as 0 (env_int: "00" and text too), else 1.
+int env_number_switch(const char* name) {
+  return env_value(name) == nullptr ? -1 : env_int(name, 0) != 0 ? 1 : 0;
+}
+
+// The size from which a route runs: `from` where `name` is unset or empty,
+// never where it is "0", and always for any other value.
+int64_t env_from(const char* name, int64_t from) {
+  int s = env_switch(name);
+  return s < 0 ? from : s == 0 ? std::numeric_limits<int64_t>::max() : int64_t(0);
+}
+
 // TORCH_VK_LINALG=cpu sends these ops to LAPACK on the CPU.
 bool linalg_on_cpu() {
-  static const bool cpu = [] {
-    const char* v = std::getenv("TORCH_VK_LINALG");
-    return v != nullptr && std::string(v) == "cpu";
-  }();
+  static const bool cpu = env_is("TORCH_VK_LINALG", "cpu");
   return cpu;
 }
 
-// Developer switches that force one route for every size, read once:
+// Developer switches that force one route for every size:
 // TORCH_VK_EIGH_QL (eigh by QL, not divide and conquer) and
 // TORCH_VK_SVD_JACOBI (svd by Jacobi, not bidiagonalisation); on for any
-// value but empty and 0, as docs/api.md says of flags.
-bool env_flag(const char* name) {
-  const char* v = std::getenv(name);
-  return v != nullptr && *v != 0 && std::string(v) != "0";
-}
+// value but empty and 0.
 bool force_eigh_ql() {
-  static const bool on = env_flag("TORCH_VK_EIGH_QL");
+  static const bool on = env_switch("TORCH_VK_EIGH_QL") == 1;
   return on;
 }
 bool force_svd_jacobi() {
-  static const bool on = env_flag("TORCH_VK_SVD_JACOBI");
+  static const bool on = env_switch("TORCH_VK_SVD_JACOBI") == 1;
   return on;
 }
 
@@ -115,12 +154,8 @@ constexpr int64_t kDenseElements = int64_t(1) << 30;
 // kDenseElements, or fewer with TORCH_VK_DENSE_ELEMENTS=n (for tests: the
 // pieces of M200 and M202 at small sizes; never more).
 int64_t dense_elements() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_DENSE_ELEMENTS");
-    int64_t v = env != nullptr && *env != '\0' ? std::atoll(env) : 0;
-    return v > 0 ? std::min(v, kDenseElements) : kDenseElements;
-  }();
-  return n;
+  static const int64_t v = env_int("TORCH_VK_DENSE_ELEMENTS", 0);
+  return v > 0 ? std::min(v, kDenseElements) : kDenseElements;
 }
 
 // Matrices per launch for matrices of `per` elements.
@@ -253,10 +288,7 @@ static_assert(sizeof(TrinvParams) == 40, "must match shaders/trinv.slang");
 // TRI_INV always.
 constexpr int64_t kTrinvWG = 64;  // WG in shaders/trinv.slang
 bool trinv_shared(at::ScalarType t, int64_t b, int64_t xs) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_TRI_INV_SHARED");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_TRI_INV_SHARED") != 0;
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   int64_t bytes = xs * static_cast<int64_t>(c10::elementSize(t));
   return on && (b <= 32 || amd) && (bytes <= 16384 || (bytes <= 32768 && has_feature(kFeatureShared32K)));
@@ -388,10 +420,7 @@ void trsv(const at::Tensor& t3, const at::Tensor& y, bool upper, bool unit) {
 // TORCH_VK_TRSM_FUSED=0: the general route's inverse and copy per block,
 // as before M188.
 bool trsm_fused() {
-  static const bool on = [] {
-    const char* env = std::getenv("TORCH_VK_TRSM_FUSED");
-    return env == nullptr || std::atoi(env) != 0;
-  }();
+  static const bool on = env_int("TORCH_VK_TRSM_FUSED", 1, /*empty=*/0) != 0;
   return on;
 }
 
@@ -453,10 +482,7 @@ void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool u
 // piece, the routes of the whole batch. TORCH_VK_LU_WORK=n sets the units
 // on every device (0: no limit but the launch's).
 int64_t lu_launch_work() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_LU_WORK");
-    return env != nullptr && *env != '\0' ? std::atoll(env) : int64_t(-1);
-  }();
+  static const int64_t n = env_int("TORCH_VK_LU_WORK", -1);
   return n;
 }
 
@@ -650,8 +676,7 @@ int64_t default_panel_groups(int64_t batch) {
 }
 
 int64_t env_groups(const char* name) {
-  const char* e = std::getenv(name);
-  return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
+  return env_value(name) != nullptr ? std::max<int64_t>(env_int(name, 0), 1) : 0;
 }
 
 int64_t lu_groups(int64_t batch) {
@@ -665,10 +690,8 @@ int64_t lu_groups(int64_t batch) {
 // workgroups win on the taller panels. TORCH_VK_LU_PANEL_ROWS=n sets it
 // (0: a dispatch per column always), up to 256.
 int64_t lu_panel_rows() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_LU_PANEL_ROWS");
-    return std::min<int64_t>(env != nullptr ? std::atoll(env) : kGetrfPanelRows, kGetrfPanelRows);
-  }();
+  static const int64_t n =
+      std::min<int64_t>(env_int("TORCH_VK_LU_PANEL_ROWS", kGetrfPanelRows, /*empty=*/0), kGetrfPanelRows);
   return n;
 }
 
@@ -679,10 +702,7 @@ int64_t lu_panel_rows() {
 // 64 x 64), SMALL on the AMD iGPU at every size measured. TORCH_VK_LU_SMALL=0
 // takes the panel route below.
 bool lu_small(int64_t batch, int64_t m, int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_LU_SMALL") != 0;
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4 || amd);
 }
@@ -713,11 +733,8 @@ static_assert(sizeof(GetrfSmallParams) == 48, "must match shaders/getrf_small.sl
 // rows and columns (more than 32: 16 columns a thread, which spill on the
 // HD 530); =tree as =1 with each pivot from SMALL's tree (tests).
 int lu_small_sg_env() {
-  static const int env = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SMALL_SG");
-    if (e == nullptr || *e == '\0') return -1;
-    return std::string(e) == "tree" ? 2 : std::atoi(e) != 0 ? 1 : 0;
-  }();
+  static const int env =
+      env_is("TORCH_VK_LU_SMALL_SG", "tree") ? 2 : env_number_switch("TORCH_VK_LU_SMALL_SG");
   return env;
 }
 
@@ -752,10 +769,7 @@ constexpr int64_t kTallRows = 1024;  // WG x the largest ROWQ in shaders/getrf_t
 // TORCH_VK_LU_TALL=0 takes START and the STEPs always, =1 this wherever it
 // can run.
 bool lu_tall(at::ScalarType t) {
-  static const int env = [] {
-    const char* e = std::getenv("TORCH_VK_LU_TALL");
-    return e == nullptr || *e == '\0' ? -1 : std::atoi(e);
-  }();
+  static const int64_t env = env_int("TORCH_VK_LU_TALL", -1);
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   if (env == 0 || (env < 0 && !amd)) {
     return false;
@@ -927,10 +941,7 @@ void apply_pivots(const at::Tensor& x3, const at::Tensor& piv, bool reverse) {
 // the block inverses (M195) were as fast there in float32 and faster in
 // float64 (4096 of 16 x 16: 17 against 23 ms).
 bool lu_solve_small(int64_t n, int64_t k) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SOLVE_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_LU_SOLVE_SMALL") != 0;
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   return on && n >= 1 && n <= kBlock && (n > 16 || k > 1 || amd);
 }
@@ -940,10 +951,7 @@ bool lu_solve_small(int64_t n, int64_t k) {
 // inverses, their products and the interchanges, the route of solve's
 // backward. TORCH_VK_LU_SOLVE_ADJOINT=0 takes that route.
 bool lu_solve_adjoint_small() {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SOLVE_ADJOINT");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_LU_SOLVE_ADJOINT") != 0;
   return on;
 }
 
@@ -1087,10 +1095,7 @@ int64_t qr_groups(int64_t batch) {
 // 3 to 6% slower; fewer matrices, or fewer columns, faster or the same;
 // M290). TORCH_VK_QR_SMALL=1 takes SMALL there too.
 bool qr_small(int64_t m, int64_t n, int64_t batch) {
-  static const int env = [] {
-    const char* e = std::getenv("TORCH_VK_QR_SMALL");
-    return e == nullptr || *e == '\0' ? -1 : std::string(e) != "0" ? 1 : 0;
-  }();
+  static const int env = env_switch("TORCH_VK_QR_SMALL");
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   if (env == 0 || m > 64 || n > 64) {
     return false;
@@ -1251,10 +1256,7 @@ double epsilon(at::ScalarType t) {
 // round. TORCH_VK_EIGH_SMALL=0 takes a dispatch per half round and a host
 // read per sweep.
 bool eigh_small(int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_EIGH_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_EIGH_SMALL") != 0;
   return on && n >= 3 && n <= 32;
 }
 
@@ -1351,10 +1353,7 @@ void tridiag(uint32_t op, const TridiagParams& p, at::ScalarType dtype, uint32_t
 // (5 matrices of 17 rows, float32), under investigation (M227);
 // TORCH_VK_EIGH_QL_PACKED=1 takes it there.
 uint32_t ql_packed_lanes(int64_t n, at::ScalarType real_type) {
-  static const int env = [] {
-    const char* e = std::getenv("TORCH_VK_EIGH_QL_PACKED");
-    return e == nullptr || *e == '\0' ? -1 : std::atoi(e) != 0 ? 1 : 0;
-  }();
+  static const int env = env_number_switch("TORCH_VK_EIGH_QL_PACKED");
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   bool on = env == 1 || (env < 0 && !amd);
   int64_t shared = c10::elementSize(real_type) == 8 ? 512 : 1024;
@@ -1539,10 +1538,7 @@ constexpr int64_t kLatrdRows = 8;  // ROWS (SYMV rows per workgroup)
 // over many workgroups and the panels' trailing update by a product
 // (TORCH_VK_EIGH_REDUCE_SMALL=0: never; M227).
 bool latrd_small(int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_EIGH_REDUCE_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_EIGH_REDUCE_SMALL") != 0;
   return on && n <= 2 * kLatrdNb;
 }
 
@@ -1850,10 +1846,7 @@ bool bidiag_svd(const at::Tensor& a3, bool full, at::Tensor& sigma, at::Tensor& 
 // TORCH_VK_SVD_SMALL=0 takes a dispatch per round and a host read per sweep,
 // and bidiagonalisation from 32 columns, for every size.
 bool svd_small(int64_t m, int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_SVD_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_SVD_SMALL") != 0;
   return on && n >= 3 && n <= 64 && m * n <= (int64_t(1) << 15);
 }
 
@@ -2950,11 +2943,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
 // (TORCH_VK_LDL_BLOCKED: 0 never, 1 always), else LDL_SOLVE (M220); the
 // blocked factorisation likewise, else LDL (M221).
 bool ldl_blocked(int64_t n) {
-  static const int64_t from = [] {
-    const char* e = std::getenv("TORCH_VK_LDL_BLOCKED");
-    if (e == nullptr || *e == '\0') return int64_t(256);
-    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
-  }();
+  static const int64_t from = env_from("TORCH_VK_LDL_BLOCKED", 256);
   return n >= from;
 }
 
@@ -3051,11 +3040,7 @@ static_assert(sizeof(EigParams) == 96, "must match shaders/eig.slang");
 // steps over workgroups) from this many rows up, else in one kernel a
 // matrix (EIG_HESSENBERG) (TORCH_VK_EIG_COLUMNS: 0 never, 1 always; M222).
 bool eig_by_columns(int64_t n) {
-  static const int64_t from = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_COLUMNS");
-    if (e == nullptr || *e == '\0') return int64_t(256);
-    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
-  }();
+  static const int64_t from = env_from("TORCH_VK_EIG_COLUMNS", 256);
   return n >= from;
 }
 
@@ -3064,11 +3049,7 @@ bool eig_by_columns(int64_t n) {
 // many rows up, else a thread a column and a row (EIG_LEFT, RIGHT)
 // (TORCH_VK_EIG_SPREAD: 0 never, 1 always; M226).
 bool eig_spread(int64_t n) {
-  static const int64_t from = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_SPREAD");
-    if (e == nullptr || *e == '\0') return int64_t(0);
-    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
-  }();
+  static const int64_t from = env_from("TORCH_VK_EIG_SPREAD", 0);
   return n >= from;
 }
 
@@ -3093,11 +3074,7 @@ int64_t eig_work(int64_t n) {
 // multishift QR takes one matrix at a time, so at 384 rows it is faster for
 // one matrix but slower for four than the single-shift QR's batch (HD 530).
 bool eig_multishift(int64_t n) {
-  static const int force = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_MULTISHIFT");
-    if (e == nullptr || *e == '\0') return -1;
-    return std::string(e) == "0" ? 0 : 1;
-  }();
+  static const int force = env_switch("TORCH_VK_EIG_MULTISHIFT");
   return force >= 0 ? force == 1 : n >= 512;
 }
 
@@ -3107,10 +3084,7 @@ bool eig_multishift(int64_t n) {
 // HD 530: 64 lanes instead of 256, and more barriers a step), else a
 // workgroup a matrix (TORCH_VK_EIG_PACKED=0: always; M229).
 bool eig_packed(int64_t n, int64_t batch) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_PACKED");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_EIG_PACKED") != 0;
   return on && n >= 2 && n <= 64 && batch >= 4;
 }
 
