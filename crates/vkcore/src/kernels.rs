@@ -361,6 +361,13 @@ fn exact_subgroup(name: &str) -> Option<u32> {
     EXACT_SUBGROUP_KERNELS.iter().find(|(k, _)| name.starts_with(k)).map(|&(_, s)| s)
 }
 
+/// The lanes a kernel built once per subgroup size was built for: gemmsg's
+/// `_l8`, `_l16` and `_l32` instances (its axis L, M249).
+fn built_lanes(name: &str) -> Option<u32> {
+    let (_, lanes) = name.strip_prefix("gemmsg")?.rsplit_once("_l")?;
+    lanes.parse().ok().filter(|l| [8, 16, 32].contains(l))
+}
+
 /// The subgroup size kernel `name` runs with: 0 for kernels not written for
 /// subgroups, and for those where the device cannot run them.
 pub fn kernel_subgroup_size(caps: &crate::context::Capabilities, name: &str) -> u32 {
@@ -371,6 +378,12 @@ pub fn kernel_subgroup_size(caps: &crate::context::Capabilities, name: &str) -> 
     }
     if let Some(s) = exact_subgroup(name) {
         return caps.subgroup_size_exact(s);
+    }
+    // (an instance built for one size runs with exactly that size, set by
+    // size control, where gemmsg runs at all; the size a product uses is its
+    // base name's, e.g. gemmsg_f32's)
+    if let Some(s) = built_lanes(name) {
+        return if caps.subgroup_size_for(s) != 0 { caps.subgroup_size_exact(s) } else { 0 };
     }
     subgroup_preference(name).map_or(0, |s| caps.subgroup_size_for(s))
 }
@@ -673,7 +686,7 @@ impl Drop for KernelCache {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_f16_preserve, add_nan_preserve_f64, add_rounding_rte, declared_capabilities, has_spec_id, strip_denorm_preserve,
+    use super::{add_f16_preserve, add_nan_preserve_f64, add_rounding_rte, built_lanes, declared_capabilities, has_spec_id, strip_denorm_preserve,
                 CAP_FLOAT64, F16_HW_CONSTANT, F16_NARROW_CONSTANT, SPIRV};
 
     // Header + OpCapability Shader + OpCapability DenormPreserve +
@@ -681,6 +694,16 @@ mod tests {
     fn module() -> Vec<u32> {
         vec![0x0723_0203, 0x0001_0500, 0, 10, 0, (2 << 16) | 17, 1, (2 << 16) | 17, 4464, (4 << 16) | 16, 4, 4459, 32,
              (4 << 16) | 16, 4, 4459, 64, (1 << 16)]
+    }
+
+    #[test]
+    fn lanes_of_gemmsg_instances() {
+        assert_eq!(built_lanes("gemmsg_f32_l16"), Some(16));
+        assert_eq!(built_lanes("gemmsg_f64_l8"), Some(8));
+        assert_eq!(built_lanes("gemmsg_bf16_l32"), Some(32));
+        assert_eq!(built_lanes("gemmsg_f32"), None);
+        assert_eq!(built_lanes("gemmcm_f16_l"), None);
+        assert!(SPIRV.iter().any(|(n, _)| *n == "gemmsg_f32_l16") && !SPIRV.iter().any(|(n, _)| *n == "gemmsg_f32"));
     }
 
     #[test]
@@ -865,7 +888,7 @@ mod tests {
             n
         };
         for (name, least) in [("unary_f32", 10), ("unary_f16", 10), ("unary_bf16", 10), ("unary_f64", 8),
-                              ("special_f32_gam", 12), ("special_f64_gam", 12), ("gemmsg_f16", 2)] {
+                              ("special_f32_gam", 12), ("special_f64_gam", 12), ("gemmsg_f16_l16", 2)] {
             let n = calls(name);
             assert!(n >= least, "{name}: {n} functions kept as calls, expected at least {least}");
         }
