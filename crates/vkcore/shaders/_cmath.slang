@@ -229,7 +229,10 @@ C c_atanh(C z)
     else
     {
         S u = S(1) - ax;
-        re = S(0.25) * m_log1p(S(4) * ax / (u * u + ay * ay));
+        S t = S(4) * ax / (u * u + ay * ay);
+        // (log1p t = log t to working precision above 1e30; float's log1p32
+        // overflowed its split of t from about 8e34)
+        re = S(0.25) * (t > LIT(1e30) ? m_log(t) : m_log1p(t));
     }
     S d = -c_abs2m1(ax, ay);
     if (d == S(0))
