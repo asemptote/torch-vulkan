@@ -868,10 +868,11 @@ float2 ff_add_fast(float2 a, float2 b)
 
 // erf a for 0 <= a <= 3.9192 by its Taylor series at c = i/8, the nearest
 // (|t| = |a - c| <= 1/16, t exact): the terms fall by about 2^-7 a degree
-// (M149). Fast path: f_10..f_6 in float, f_5..f_0 in double-float (about
-// 2^-47); slow path: f_15..f_11 in float, f_10..f_6 double-float, f_5..f_0
-// triple-float (about 2^-70). CR32_ERF holds each i's coefficients (33
-// floats: triples for k <= 5, pairs for 6..10, floats for 11..15).
+// (M149). Fast path: f_10..f_6 in float, f_5..f_0 in double-float (inside
+// the rounding test's 2^-42); slow path: f_15..f_11 in float, f_10..f_6
+// double-float, f_5..f_0 triple-float (about 2^-70). CR32_ERF holds each
+// i's coefficients (33 floats: triples for k <= 5, pairs for 6..10, floats
+// for 11..15); the fast path reads CR32_ERF4 instead (M285).
 float erf_cr32(float x)
 {
     if (isnan(x)) return x + x;
@@ -931,10 +932,13 @@ float erf_cr32(float x)
 
 // ---------------------------------------------------------------- erfc
 
-// Taylor series at row b of CR32_ERF (33 floats: f_0..f_5 as triples, f_6..f_10
-// as pairs, f_11..f_15 as floats) in t, |t| <= 1/16. Fast: f_10..f_6 in
-// float, f_5..f_0 in double-float (about 2^-47); slow: f_15..f_11 in float,
-// f_10..f_6 double-float, f_5..f_0 triple-float (about 2^-70).
+// Taylor series at a row in t, |t| <= 1/16. Fast (cr32_erf_series): row
+// `row` of CR32_ERF4 (5 uint4: f_0..f_5 as hi, lo pairs, f_6..f_10 as
+// floats, 3 zeros; M285), f_10..f_6 in float, f_5..f_0 in double-float
+// (inside the rounding test's 2^-42); slow (cr32_erf_series3): row b of
+// CR32_ERF (33 floats: f_0..f_5 as triples, f_6..f_10 as pairs, f_11..f_15
+// as floats), f_15..f_11 in float, f_10..f_6 double-float, f_5..f_0
+// triple-float (about 2^-70).
 float2 cr32_erf_series(int row, float t)
 {
     // the row's fast-path coefficients as 5 vector loads (CR32_ERF4, M285)
