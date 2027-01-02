@@ -1,4 +1,4 @@
-# M284: QR's one-dispatch route on AMD GPUs, by batch and columns
+# M290: QR's one-dispatch route on AMD GPUs, by batch and columns
 
 #52 item 3, after M228. M228's SMALL (the whole QR of a matrix of up to
 64 rows and 64 columns in one dispatch, 64 lanes a matrix, four matrices a

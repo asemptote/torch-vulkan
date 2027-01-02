@@ -652,7 +652,7 @@ def test_qr_panel_routes(switches):
     # every chunk of 256 rows (M180), and with two dispatches per column, DOT
     # and UPD, rather than one (M181); small matrices by the panels instead
     # of SMALL (M228), and SMALL for every batch, as on AMD GPUs it is not
-    # for many matrices of 48 columns or more (M284); the QR tests above in
+    # for many matrices of 48 columns or more (M290); the QR tests above in
     # a fresh process)
     import os
     import subprocess

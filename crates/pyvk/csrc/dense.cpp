@@ -1105,7 +1105,7 @@ int64_t qr_groups(int64_t batch) {
 // workgroup per four matrices was slower (the AMD iGPU, float32: 1024 of
 // 64 x 64 47 ms against 41 by panels, 512 of them 24 against 22; float64
 // 3 to 6% slower; fewer matrices, or fewer columns, faster or the same;
-// M284). TORCH_VK_QR_SMALL=1 takes SMALL there too.
+// M290). TORCH_VK_QR_SMALL=1 takes SMALL there too.
 bool qr_small(int64_t m, int64_t n, int64_t batch) {
   static const int env = [] {
     const char* e = std::getenv("TORCH_VK_QR_SMALL");
