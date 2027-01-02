@@ -2091,6 +2091,22 @@ bool rows_at_stride1(int64_t C, int64_t L) {
   return false;
 }
 
+// Whether a 2-D weight gradient at stride 1 that would take the columns
+// route below (not rows_at_stride1's) builds im2col rows instead and reads
+// them transposed in the columns' product (M267). On an AMD RDNA GPU from
+// 100 output positions (the 680M, batch 8: 64 channels at 56 x 56 in 3.9 ms
+// against 5.5 in float32, 3.3 against 5.4 in bfloat16; at 7 x 7 no clear
+// gain). TORCH_VK_GW_ROWS_T=0 or 1 forces it (1: at any size).
+bool rows_transposed(int64_t L) {
+  static const int forced = [] {
+    const char* e = std::getenv("TORCH_VK_GW_ROWS_T");
+    return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  if (forced >= 0) return forced == 1;
+  VK_PER_DEVICE(uint32_t, vendor, vkt_vendor_id());
+  return vendor == 0x1002 && L >= 100;
+}
+
 at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArrayRef wsize, at::IntArrayRef stride,
                             const std::vector<std::pair<int64_t, int64_t>>& pad, at::IntArrayRef dilation,
                             int64_t groups) {
@@ -2174,6 +2190,18 @@ at::Tensor conv_weight_grad(const at::Tensor& x, const at::Tensor& g, at::IntArr
       }
       at::Tensor gt = g.reshape({N, Co, L}).permute({0, 2, 1}).reshape({NL, Co});
       return at::mm(rows.narrow(1, 0, NL), gt).t().reshape(wsize);
+    }
+  }
+  if (groups == 1 && s == 2 && Kp > 1 && rows_transposed(L)) {
+    // gw [Co, C K] = g [Co, N L] @ rows^T: the product in the columns' order
+    // below, with its B operand the im2col rows [C K, N L] read transposed in
+    // place, instead of columns [N L, C K] gathered by a generic strided copy
+    // at well under copy speed (M267). The same k = N L, in the same order.
+    int64_t NL = N * L, NL8 = (NL + 7) / 8 * 8;
+    at::Tensor rows = at::empty({C * Kp, NL8}, x.options());
+    if (im2col_rows(x, rows, NL8, k, stride, pad, dilation, out)) {
+      at::Tensor gg = g.reshape({N, Co, L}).permute({1, 0, 2}).reshape({Co, NL});
+      return at::mm(gg, rows.narrow(1, 0, NL).t()).view(wsize);
     }
   }
   at::Tensor cols = im2col_view(pad_spatial(x, pad), k, stride, dilation, out);      // [N, L, C*K]
