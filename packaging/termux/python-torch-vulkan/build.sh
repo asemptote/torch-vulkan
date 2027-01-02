@@ -81,7 +81,7 @@ termux_step_make() {
 		i686) arch=x86 ;;
 		*) termux_error_exit "unknown architecture $TERMUX_ARCH" ;;
 	esac
-	python3 tools/termux_wheel.py dist --platform "android_${TERMUX_PKG_API_LEVEL}_${arch}"
+	python3 tools/termux_wheel.py dist --platform "android-${TERMUX_PKG_API_LEVEL}-${arch}"
 }
 
 termux_step_make_install() {

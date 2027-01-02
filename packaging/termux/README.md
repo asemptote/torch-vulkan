@@ -20,7 +20,7 @@ What the recipe does:
   same settings as `tools/build-android-cross.sh` (`__TERMUX__`, pyo3's
   cross-compilation variables, an rpath to Termux's lib).
 - Records the torch version in `_build_info.py`, packs the wheel with
-  `tools/termux_wheel.py --platform android_<API>_<arch>`, and unpacks it
+  `tools/termux_wheel.py --platform android-<API>-<arch>`, and unpacks it
   into site-packages.
 
 Keeping it current:

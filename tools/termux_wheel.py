@@ -3,7 +3,7 @@ that pip installs into Termux's Python:
 
     python tools/termux_wheel.py [OUT_DIR] [--platform PLATFORM]
 
-OUT_DIR defaults to dist. PLATFORM (e.g. `android_24_arm64_v8a`) is for a
+OUT_DIR defaults to dist. PLATFORM (e.g. `android-24-arm64_v8a`) is for a
 build on another machine, such as the Termux package recipe in
 packaging/termux; by default it is this Python's platform.
 
