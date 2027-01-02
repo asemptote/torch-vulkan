@@ -291,6 +291,25 @@ void stage_store<let S : int, let NR : int, let KM : int>(Stage g, uint t, T pre
     }
 }
 
+// Step kk of a block of k: row kk of B's block (in Bs) times lane kk's A
+// values, added to this lane's acc.
+void mad_step<let S : int, let NR : int, let MR : int, let KM : int>(int kk, uint lane, T av[MR], inout T acc[MR][NR])
+{
+    const uint CN = S * NR;
+    T bv[NR];
+    [ForceUnroll]
+    for (int j = 0; j < NR; j++)
+        bv[j] = Bs[kk * CN + (KM != 0 ? (lane + j * S) ^ kk : lane + j * S)];
+    [ForceUnroll]
+    for (int i = 0; i < MR; i++)
+    {
+        T ai = WaveReadLaneAt(av[i], kk);
+        [ForceUnroll]
+        for (int j = 0; j < NR; j++)
+            acc[i][j] += ai * bv[j];
+    }
+}
+
 void run<let S : int, let NR : int, let MR : int, let KM : int>(uint t, uint lane, uint2 grp, uint z)
 {
     // split k: z = batch * splits + s sums k in [klo, khi)
@@ -332,25 +351,19 @@ void run<let S : int, let NR : int, let MR : int, let KM : int>(uint t, uint lan
         if (PREFETCH != 0 && k0 + S < khi)
             stage_load<S, NR, KM>(g, t, k0 + S, col0, pre);
         // (a last block of at most S / 2 values of k: its first S / 2 steps
-        // only, the rest adding A's zeros, M278)
-        bool half_block = HALF_TAIL != 0 && khi - k0 <= uint(S / 2);
-        [ForceUnroll]
-        for (int kk = 0; kk < S; kk++)
+        // only, the rest adding A's zeros, M278; a loop of its own, so that
+        // the other blocks' loop is today's)
+        if (HALF_TAIL != 0 && khi - k0 <= uint(S / 2))
         {
-            if (kk >= S / 2 && half_block)
-                break;
-            T bv[NR];
             [ForceUnroll]
-            for (int j = 0; j < NR; j++)
-                bv[j] = Bs[kk * CN + (KM != 0 ? (lane + j * S) ^ kk : lane + j * S)];
+            for (int kk = 0; kk < S / 2; kk++)
+                mad_step<S, NR, MR, KM>(kk, lane, av, acc);
+        }
+        else
+        {
             [ForceUnroll]
-            for (int i = 0; i < MR; i++)
-            {
-                T ai = WaveReadLaneAt(av[i], kk);
-                [ForceUnroll]
-                for (int j = 0; j < NR; j++)
-                    acc[i][j] += ai * bv[j];
-            }
+            for (int kk = 0; kk < S; kk++)
+                mad_step<S, NR, MR, KM>(kk, lane, av, acc);
         }
         GroupMemoryBarrierWithGroupSync();
     }
