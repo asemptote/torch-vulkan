@@ -95,7 +95,8 @@ tools/pytorch_tests.py     runs PyTorch's device-generic test files on "vk" (M15
 tools/cluster/             runs them on a PBS cluster and workstations (queue-run.sh), and a dev copy there (dev.sh)
 tools/dev/                 pt.py (one test file on "vk", tracebacks), optrace.py (ops differing from
                            the CPU inside a test), seedsweep.py (a test under shifted seeds)
-.github/workflows/ci.yml   Linux CI on lavapipe (Mesa's CPU Vulkan) with validation
+.github/workflows/ci.yml   Linux CI on lavapipe (Mesa's CPU Vulkan) with validation, in parallel jobs
+tools/ci/                  CI's pytest parts (shard.py, check_shards.py, durations.json), build cache
 benchmarks/elementwise.py  per-op overhead, element-wise, reduction and scan throughput vs CPU
 benchmarks/matmul.py       matrix multiply GFLOP/s vs CPU
 benchmarks/fft.py          FFT timings vs CPU
