@@ -72,7 +72,15 @@ on the AMD iGPU (Slang emits the load under a branch, so it did not run);
 `test_qr_small` adds batches of 13, 257 and 301 matrices, which leave the
 last workgroup partly filled.
 
-AMD iGPU (680M): validation, tests and timings still to come.
+AMD iGPU (680M): `every_kernel_builds` under validation and the qr and
+`lstsq` tests pass (73 passed, 9 skipped). Its timings, two rounds, are
+mixed, and are not yet to be trusted on that GPU (M266, its fast memory):
+float32 at 64 x 64 is slower with SMALL (1024 matrices 58 ms against 51;
+64 matrices 17 to 20 against 10 to 14), float64 at 64 x 64 faster for 64
+matrices (6.3 against 9.5) and within 4% for 1024, and 32 columns or fewer
+within a few per cent either way (float64 1024 x 32: 18.3 against 21.5).
+A re-time once M266 is settled decides whether SMALL stays on there for
+float32.
 
 ## Tests
 

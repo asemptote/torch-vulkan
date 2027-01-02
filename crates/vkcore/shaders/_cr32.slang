@@ -704,6 +704,18 @@ float2 ff_sqrt(float2 w)
     return cr32_fast_two_sum(s, (((w.x - p.x) - p.y) + w.y) * h);
 }
 
+// sqrt(w) for a double-float w > 0, about 2^-43 relative: ff_sqrt with one
+// Newton step (the GPU's 1/sqrt within 2 ulps leaves s and the halved 1/sqrt
+// about 2^-22 off each; the step on the exact residual leaves about their
+// product)
+float2 ff_sqrt1(float2 w)
+{
+    float r = rsqrt(w.x);
+    float s = w.x * r;
+    float2 p = two_prod32(s, s);
+    return cr32_fast_two_sum(s, (((w.x - p.x) - p.y) + w.y) * (0.5f * r));
+}
+
 // sqrt(w) for a triple-float w > 0, about 2^-66: one more step, on the
 // residual in triple-float
 float3 tf_sqrt(float3 w)
@@ -1205,37 +1217,61 @@ float trig_cr32(float x, int kind)
 // pi/2 as a triple-float: 32 pi/64 (each part scaled exactly)
 float3 cr32_pio2() { return 32.0f * cr32_f3(CR32_PI64[0], CR32_PI64[1], CR32_PI64[2]); }
 
-// the slow path of atan_cr32 for 2^-12 <= a < 2^26, in triple-floats (about
-// 2^-66): as the fast path, with atan t through t^11/11
-float cr32_atan_slow(float a)
+// atan(p/q) in [0, pi/2] for triple-floats p, q >= 0, not both 0, about
+// 2^-66: the slow path of atan2_ff below, with atan t through t^11/11
+float3 cr32_atan2_tf(float3 p, float3 q)
 {
-    bool inv = a > 1.0f;
-    float3 u = inv ? tf_div(float3(1.0f, 0.0f, 0.0f), float3(a, 0.0f, 0.0f)) : float3(a, 0.0f, 0.0f);
-    int k = int(round(u.x * 64.0f));
-    float c = float(k) * 0.015625f;
-    float3 t = tf_div(tf_add(u, float3(-c, 0.0f, 0.0f)), tf_add(float3(1.0f, 0.0f, 0.0f), tf_mul(u, float3(c, 0.0f, 0.0f))));
+    bool inv = p.x > q.x;
+    float3 n = inv ? q : p, d = inv ? p : q;
+    int k = int(round(n.x / d.x * 64.0f));
+    float3 c = float3(float(k) * 0.015625f, 0.0f, 0.0f);
+    float3 t = tf_div(tf_add(n, -tf_mul(d, c)), tf_add(d, tf_mul(n, c)));
     float3 z = tf_mul(t, t);
-    float2 p = ff_add_small(cr32_f2(CR32_INV_K[12], CR32_INV_K[13]),  // 1/5 - z/7 + z^2/9 - z^3/11
-                            float2(z.x * (-cr32_f(CR32_INV_K[18]) + z.x * (cr32_f(CR32_INV_K[24]) - z.x * cr32_f(CR32_INV_K[30]))), 0.0f));
-    float3 s = tf_add(-cr32_inv_k(3), tf_of(ff_mul(z.xy, p)));
+    float2 s2 = ff_add_small(cr32_f2(CR32_INV_K[12], CR32_INV_K[13]),  // 1/5 - z/7 + z^2/9 - z^3/11
+                             float2(z.x * (-cr32_f(CR32_INV_K[18]) + z.x * (cr32_f(CR32_INV_K[24]) - z.x * cr32_f(CR32_INV_K[30]))), 0.0f));
+    float3 s = tf_add(-cr32_inv_k(3), tf_of(ff_mul(z.xy, s2)));
     float3 at = tf_add(t, tf_mul(t, tf_mul(z, s)));
     float3 y = tf_add(cr32_f3(CR32_ATAN64[3 * k], CR32_ATAN64[3 * k + 1], CR32_ATAN64[3 * k + 2]), at);
     if (inv) y = tf_add(cr32_pio2(), -y);
-    return cr32_round3(y.x, y.y, y.z);
+    return y;
+}
+
+// atan(p/q) in [0, pi/2] for double-floats p, q >= 0, not both 0, about
+// 2^-44 relative (M216, M217). With (n, d) = (p, q), or (q, p) for p > q
+// (atan(p/q) = pi/2 - atan(q/p), >= pi/4), u = n/d <= 1, c = k/64 the
+// nearest, atan u = atan(k/64) + atan t with t = (n - d c) / (d + n c), |t|
+// <= 2^-7: numerator and denominator from exact products and two-sums (what
+// cancels in the numerator's high parts is exact; the low parts' rounding is
+// about 2^-48 of d, against atan u >= atan(1/64) for k >= 1, and no
+// cancellation for k = 0), t by ff_div (about 2^-45), atan t = t + t w, w =
+// -z/3 + z^2/5 - z^3/7 (z = t^2, the first term in double-floats), the
+// table's atan(k/64) (>= 2 |atan t| for k >= 1, 0 for k = 0), then pi/2
+// minus that for p > q.
+float2 cr32_atan2_ff(float2 p, float2 q)
+{
+    bool inv = p.x > q.x;
+    float2 n = inv ? q : p, d = inv ? p : q;
+    int k = int(round(n.x / d.x * 64.0f));
+    float c = float(k) * 0.015625f;
+    float2 dc = two_prod32(d.x, c), nc = two_prod32(n.x, c);
+    float2 num = two_sum32(n.x, -dc.x);
+    num = cr32_fast_two_sum(num.x, num.y + (n.y - (dc.y + d.y * c)));
+    float2 den = two_sum32(d.x, nc.x);
+    den = cr32_fast_two_sum(den.x, den.y + (d.y + (nc.y + n.y * c)));
+    float2 t = ff_div(num, den);
+    float2 z = ff_mul(t, t);
+    float2 w = ff_mul(z, cr32_f2(CR32_INV_K[6], CR32_INV_K[7]));  // z/3
+    w = cr32_fast_two_sum(-w.x, z.x * z.x * (cr32_f(CR32_INV_K[12]) - z.x * cr32_f(CR32_INV_K[18])) - w.y);
+    float2 y = ff_add_small(cr32_f2(CR32_ATAN64[3 * k], CR32_ATAN64[3 * k + 1]), ff_add_small(t, ff_mul(t, w)));
+    if (inv) y = ff_add_small(cr32_pio2().xy, -y);
+    return y;
 }
 
 // atan x, correctly rounded (M216). For a = |x|: below 2^-12, x (atan x = x
 // - x^3/3 + ... rounds to x, keeping the sign of zero); from 2^26, pi/2 as a
-// float (pi/2 - 1/a is then within half an ulp of it); otherwise u = a, or
-// 1/a above 1 (atan a = pi/2 - atan(1/a)), c = k/64 the nearest, and atan u
-// = atan(k/64) + atan t with t = (u - c) / (1 + u c), |t| <= 2^-7 (for u =
-// 1/a, (1 - a c) / (a + c): no 1/a but a float's to choose k). In
-// double-floats: numerator and denominator (exact products and two-sums),
-// t by ff_div (about 2^-45),
-// atan t = t + t w, w = -z/3 + z^2/5 - z^3/7 (z = t^2, the first term in
-// double-floats), the table's atan(k/64) (>= 2 |atan t| for k >= 1, 0 for k =
-// 0), then pi/2 minus that above 1 (>= pi/4): about 2^-44, against a rounding
-// test at 2^-41.
+// float (pi/2 - 1/a is then within half an ulp of it); otherwise atan2(a, 1)
+// above, against a rounding test at 2^-41, and in triple-floats if that
+// fails.
 float atan_cr32(float x)
 {
     float a = abs(x);
@@ -1243,25 +1279,49 @@ float atan_cr32(float x)
     if (a < 2.44140625e-4f) return x;
     float sg = x < 0.0f ? -1.0f : 1.0f;
     if (a >= 67108864.0f) return sg * cr32_pio2().x;  // 2^26 (and inf)
-    // t = (u - c) / (1 + u c), as (p - q c) / (q + p c) with (p, q) = (a, 1),
-    // or (1, a) for u = 1/a: one division
-    bool inv = a > 1.0f;
-    int k = int(round((inv ? 1.0f / a : a) * 64.0f));
-    float c = float(k) * 0.015625f;
-    float p = inv ? 1.0f : a, q = inv ? a : 1.0f;
-    float2 qc = two_prod32(q, c), pc = two_prod32(p, c);
-    float2 num = two_sum32(p, -qc.x);
-    num = cr32_fast_two_sum(num.x, num.y - qc.y);
-    float2 den = two_sum32(q, pc.x);
-    den = cr32_fast_two_sum(den.x, den.y + pc.y);
-    float2 t = ff_div(num, den);
-    float2 z = ff_mul(t, t);
-    float2 w = ff_mul(z, cr32_f2(CR32_INV_K[6], CR32_INV_K[7]));  // z/3
-    w = cr32_fast_two_sum(-w.x, z.x * z.x * (cr32_f(CR32_INV_K[12]) - z.x * cr32_f(CR32_INV_K[18])) - w.y);
-    float2 y = ff_add_small(cr32_f2(CR32_ATAN64[3 * k], CR32_ATAN64[3 * k + 1]), ff_add_small(t, ff_mul(t, w)));
-    if (inv) y = ff_add_small(cr32_pio2().xy, -y);
+    float2 y = cr32_atan2_ff(float2(a, 0.0f), float2(1.0f, 0.0f));
     bool fine;
     float res = cr32_round_any(y, 4.547473509e-13f, fine);  // 2^-41 (atan)
     if (fine) return sg * res;
-    return sg * cr32_atan_slow(a);
+    float3 yt = cr32_atan2_tf(float3(a, 0.0f, 0.0f), float3(1.0f, 0.0f, 0.0f));
+    return sg * cr32_round3(yt.x, yt.y, yt.z);
+}
+
+// ---------------------------------------------------------------- asin, acos
+
+// asin x (kind 0) or acos x (kind 1), correctly rounded (M217). For a = |x|
+// < 1 and s = sqrt(1 - a^2): asin a = atan2(a, s), acos a = atan2(s, a), and
+// acos x = pi - acos a for x < 0 (>= pi/2: no cancellation). 1 - a^2 is exact
+// as three floats (a^2 as two by an exact product; 1 - its high part is
+// exact from a^2 >= 1/2, and a two-sum below), two of them for the fast path
+// (the third's rounding is under 2^-48 of the result), s by ff_sqrt1 (2^-43;
+// its error moves atan2 by at most as much relatively); then atan2_ff
+// against a rounding test at 2^-41, and in triple-floats (tf_sqrt, atan2_tf)
+// if that fails. asin x rounds to x below 2^-12 (asin x = x + x^3/6 + ...),
+// acos x to pi/2 below 2^-26; asin +-1 = +-pi/2, acos 1 = 0, acos -1 = pi.
+// asin and acos of non-zero floats are transcendental: no exact cases.
+float acs_cr32(float x, int kind)
+{
+    float a = abs(x);
+    if (isnan(x)) return x + x;
+    if (a > 1.0f) return f32_nan();
+    bool is_asin = kind == 0;
+    float sg = is_asin && x < 0.0f ? -1.0f : 1.0f;
+    float3 pio2 = cr32_pio2();
+    if (is_asin ? a < 2.44140625e-4f : a < 1.490116119384765625e-8f) return is_asin ? x : pio2.x;
+    if (a == 1.0f) return is_asin ? sg * pio2.x : x > 0.0f ? 0.0f : 2.0f * pio2.x;
+    bool neg = !is_asin && x < 0.0f;  // acos x = pi - acos |x|
+    float2 a2 = two_prod32(a, a);
+    float2 h = two_sum32(1.0f, -a2.x);
+    float2 s = ff_sqrt1(cr32_fast_two_sum(h.x, h.y - a2.y));
+    float2 y = cr32_atan2_ff(is_asin ? float2(a, 0.0f) : s, is_asin ? s : float2(a, 0.0f));
+    if (neg) y = ff_add_small(2.0f * pio2.xy, -y);
+    bool fine;
+    float res = cr32_round_any(y, 4.547473509e-13f, fine);  // 2^-41 (asin, acos)
+    if (fine) return sg * res;
+    float3 st = tf_sqrt(tf_renorm(h.x, h.y, -a2.y));
+    float3 at = float3(a, 0.0f, 0.0f);
+    float3 yt = cr32_atan2_tf(is_asin ? at : st, is_asin ? st : at);
+    if (neg) yt = tf_add(2.0f * pio2, -yt);
+    return sg * cr32_round3(yt.x, yt.y, yt.z);
 }

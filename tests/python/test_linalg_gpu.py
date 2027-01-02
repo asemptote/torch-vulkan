@@ -571,6 +571,42 @@ def test_lstsq(dtype):
         check(gd.rank, wd.rank)
 
 
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape,rhs", [((8, 3), (8, 2)), ((5, 5), (5, 1)), ((3, 8), (3, 2)), ((2, 6, 4), (2, 6, 3)),
+                                       ((300, 20, 20), (300, 20, 1)), ((4, 70, 30), (4, 70, 2)), ((6, 4), (6,))])
+def test_lstsq_gels(dtype, shape, rhs):
+    # driver="gels": QR, full rank assumed, as LAPACK's (M230): tall, square
+    # and wide (the least-norm solution), a vector right side
+    gen = make_complex if dtype.is_complex else make
+    a, b = gen(shape, dtype), gen(rhs, dtype, 1)
+    with on_gpu():
+        got = torch.linalg.lstsq(a.to("vk"), b.to("vk"), driver="gels")
+    want = torch.linalg.lstsq(a, b, driver="gels")
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    check(got.solution, want.solution, **tol(real, 100))
+    check(got.residuals, want.residuals, **tol(real, 100))
+    assert got.rank.numel() == 0 and got.singular_values.numel() == 0
+
+
+@pytest.mark.float64
+@pytest.mark.parametrize("driver", ["gels", "gelsy", "gelsd", "gelss"])
+@pytest.mark.parametrize("shape", [(6, 4), (4, 4), (4, 6), (3, 6, 4)])
+def test_lstsq_vector_rhs_shapes(driver, shape):
+    # a 1-D right side (a batch of them for a batch of matrices): every
+    # output's shape as the CPU's, the residuals' one column included (the
+    # SVD route once dropped it, M230)
+    a = make(shape, torch.float64)
+    b = make(shape[:-1], torch.float64, 1)
+    with on_gpu():
+        got = torch.linalg.lstsq(a.to("vk"), b.to("vk"), driver=driver)
+    want = torch.linalg.lstsq(a, b, driver=driver)
+    for name in ("solution", "residuals", "rank", "singular_values"):
+        g, w = getattr(got, name), getattr(want, name)
+        assert g.shape == w.shape, (name, g.shape, w.shape)
+        if w.numel():
+            torch.testing.assert_close(g.cpu(), w, rtol=1e-8, atol=1e-8, msg=name)
+
+
 @pytest.mark.parametrize("dtype", FLOATS)
 def test_matrix_exp(dtype):
     a = make((3, 6, 6), dtype) * torch.tensor([0.01, 1.0, 8.0], dtype=dtype).view(3, 1, 1)
@@ -979,6 +1015,42 @@ def test_eig_spread_repeatable(tmp_path):
         path = tmp_path / f"eig{i}.pt"
         r = subprocess.run([sys.executable, "-c", _EIG_ROUTE, str(path)], capture_output=True, text=True,
                            env=dict(os.environ, TORCH_VK_EIG_COLUMNS="1", TORCH_VK_EIG_SPREAD="1"), timeout=600)
+        assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+        outs.append(torch.load(path))
+    assert outs[0].keys() == outs[1].keys() and outs[0]
+    for k, x in outs[0].items():
+        assert x.numpy().tobytes() == outs[1][k].numpy().tobytes(), k
+
+
+_EIG_PACKED = r"""
+import sys, torch, torch_vulkan
+wide = bool(torch_vulkan._native.capabilities() & 1)
+out = {}
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
+    for B, n in ((4, 2), (5, 7), (6, 33), (70, 64)):
+        g = torch.Generator().manual_seed(n)
+        a = torch.randn(B, n, n, generator=g, dtype=torch.float64).to(dt).to("vk")
+        w, v = torch.linalg.eig(a)
+        out[f"{dt} {n} w"], out[f"{dt} {n} v"] = w.cpu(), v.cpu()
+        out[f"{dt} {n} vals"] = torch.linalg.eigvals(a).cpu()
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_eig_packed_matches_one_kernel(tmp_path):
+    # HESSENBERG and QR four matrices a workgroup (M229), each matrix's
+    # arithmetic as on a workgroup of its own (the sweeps in lockstep): eig's
+    # and eigvals' results the same bits by either route, 2 to 64 rows, 70
+    # matrices over 18 workgroups
+    import os
+    import subprocess
+    import sys
+
+    outs = []
+    for route in ("0", "1"):
+        path = tmp_path / f"eig{route}.pt"
+        r = subprocess.run([sys.executable, "-c", _EIG_PACKED, str(path)], capture_output=True, text=True,
+                           env=dict(os.environ, TORCH_VK_EIG_PACKED=route), timeout=600)
         assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
         outs.append(torch.load(path))
     assert outs[0].keys() == outs[1].keys() and outs[0]
