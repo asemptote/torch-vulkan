@@ -96,8 +96,11 @@ All-reduce, broadcast, all-gather (list and tensor forms), reduce,
 reduce-scatter (both forms), gather, scatter and barrier are supported, with
 the reduce ops `SUM`, `AVG`, `PRODUCT`, `MIN`, `MAX`, `BAND`, `BOR` and
 `BXOR`; `PREMUL_SUM`, all-to-all, and `send`/`recv` of vk tensors are not yet.
-Each collective finishes before it returns, so communication does not yet
-overlap the backward pass (docs/log/M254). Several processes may share one
+Collectives on vk tensors run on a communication thread: each returns at
+once (DDP's backward goes on while its gradients travel), and its `wait()`
+returns once the result is queued on the device, so that work queued after
+it sees the result (`TORCH_VK_DIST_ASYNC=0` runs them on the calling
+thread instead; docs/log/M254, M255). Several processes may share one
 device, which is how the tests run.
 
 ## Device memory
@@ -345,6 +348,7 @@ release, and a change to one is announced in the release notes.
 |---|---|
 | `TORCH_VK_CPU_FALLBACK=1` | Run an op that has no Vulkan kernel for its arguments on the CPU (with a one-time warning, counted in `fallback_counts()`) instead of raising `NotImplementedError`, the default. `0` keeps it off. See [The CPU fallback](#the-cpu-fallback). |
 | `TORCH_VK_DEVICE=i` or `name` | The Vulkan device to run on: an index into `physical_devices()`, or a part of a device's name, case ignored (the first device that has it), such as `nvidia` or `llvmpipe`. A value that matches no device is an error that lists them. By default the first discrete GPU, else the first integrated one, else the first device. A comma-separated list makes several devices, `vk:0`, `vk:1`, ... in its order (`TORCH_VK_DEVICE=0,1`, `nvidia,llvmpipe`); see [Several devices](#several-devices). |
+| `TORCH_VK_DIST_ASYNC=0` | Run the `"vk"` `torch.distributed` backend's collectives on the calling thread, each finished before it returns, instead of on its communication thread (`1`, the default). See [Training on several devices](#training-on-several-devices-torchdistributed). |
 | `TORCH_VK_DIST_TRANSPORT=shm` or `gloo` | How the `"vk"` `torch.distributed` backend moves bytes between processes: shared memory (the default when every rank is on one machine) or Gloo (the default otherwise). See [Training on several devices](#training-on-several-devices-torchdistributed). |
 | `TORCH_VK_FP16_ARITHMETIC=1` | Start with float16 arithmetic allowed (`set_fp16_arithmetic(True)`; see [float16 arithmetic](#float16-arithmetic)). |
 | `TORCH_VK_CACHE_DIR=dir` | Directory for the compiled-pipeline cache (default `%LOCALAPPDATA%\torch-vulkan`, else `$XDG_CACHE_HOME/torch-vulkan`, else `~/.cache/torch-vulkan`); set but empty, nothing is kept on disk. It holds one `pipelines-<key>.bin` per build of the kernels and per GPU and driver. Files not used for 30 days, and other builds' or GPUs' files beyond 256 MB in all (least recently used first), are removed when torch-vulkan starts, as is the single `pipelines.bin` of releases up to 0.2. |
