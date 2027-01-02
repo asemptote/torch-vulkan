@@ -369,9 +369,7 @@ def _lost_peer_worker(rank, world, store_uri, result_dir, case):
         os._exit(0)  # (skip the group's teardown, which would wait for the lost rank)
 
 
-@pytest.mark.parametrize("case", ["late", "lost", pytest.param("ddp", marks=pytest.mark.xfail(
-    strict=True, reason="DDP's reducer (torch 2.15) crashes in parseCppCommHookResult when a "
-    "bucket's all-reduce future holds an error, before and after this fix"))])
+@pytest.mark.parametrize("case", ["late", "lost", "ddp"])
 def test_lost_or_late_peer(case, tmp_path):
     """A late peer is waited for; a peer that exits makes the other rank's
     all-reduce, or DDP's backward, raise within the timeout."""
@@ -384,6 +382,56 @@ def test_lost_or_late_peer(case, tmp_path):
     else:
         assert r0.startswith("raised after"), r0
         assert float(r0.split()[2]) < 30, r0
+
+
+def _failed_bucket_worker(rank, store_path, result_dir):
+    """DDP on CPU tensors over a process group whose all-reduce Work is
+    the vk group's ``_FutureWork`` with a failed future: backward must raise
+    the collective's error. (Handing DDP the failed future itself crashed
+    its reducer in ``parseCppCommHookResult``: ``Future.set_exception``
+    leaves the C++ future completed with the exception as its value.)"""
+    from torch.nn.parallel import DistributedDataParallel as DDP
+
+    from torch_vulkan.distributed import _done, _FutureWork
+
+    class _Failing(dist.ProcessGroup):
+        def __init__(self):
+            super().__init__(0, 1)
+
+        def getBackendName(self):
+            return "failing"
+
+        def broadcast(self, tensors, opts):
+            return _done(tensors)
+
+        def allgather(self, outputs, inputs, opts=None):
+            for out, inp in zip(outputs, inputs):
+                for o in out:
+                    o.copy_(inp[0])
+            return _done(outputs)
+
+        def allreduce(self, tensors, opts=None):
+            fut = torch.futures.Future()
+            fut.set_exception(RuntimeError("peer 1 lost"))
+            return _FutureWork(fut)
+
+    dist.init_process_group("gloo", store=dist.FileStore(store_path, 1), rank=0, world_size=1)
+    ddp = DDP(torch.nn.Linear(8, 4), process_group=_Failing())
+    try:
+        ddp(torch.randn(2, 8)).sum().backward()
+        out = "backward returned"
+    except RuntimeError as e:
+        out = f"raised: {e}"
+    with open(os.path.join(result_dir, "out.txt"), "w") as f:
+        f.write(out)
+    os._exit(0)
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="needs PyTorch built with Gloo")
+def test_ddp_sees_a_failed_bucket(tmp_path):
+    mp.spawn(_failed_bucket_worker, args=(str(tmp_path / "store"), str(tmp_path)), nprocs=1)
+    out = (tmp_path / "out.txt").read_text()
+    assert out.startswith("raised:") and "peer 1 lost" in out, out
 
 
 def test_backend_registered():
