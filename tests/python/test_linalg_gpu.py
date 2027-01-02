@@ -643,13 +643,17 @@ def test_forced_routes(switch, value, sel):
 @pytest.mark.parametrize("switches", [{"TORCH_VK_QR_GROUPS": "1"},
                                       {"TORCH_VK_QR_STEP": "0"},
                                       {"TORCH_VK_QR_STEP": "0", "TORCH_VK_QR_GROUPS": "1"},
-                                      {"TORCH_VK_QR_SMALL": "0"}],
-                         ids=["one_group", "two_dispatches", "two_dispatches_one_group", "small_by_panels"])
+                                      {"TORCH_VK_QR_SMALL": "0"},
+                                      {"TORCH_VK_QR_SMALL": "1"}],
+                         ids=["one_group", "two_dispatches", "two_dispatches_one_group", "small_by_panels",
+                              "small_always"])
 def test_qr_panel_routes(switches):
     # (developer switches: the QR panel on one workgroup per matrix, taking
     # every chunk of 256 rows (M180), and with two dispatches per column, DOT
     # and UPD, rather than one (M181); small matrices by the panels instead
-    # of SMALL (M228); the QR tests above in a fresh process)
+    # of SMALL (M228), and SMALL for every batch, as on AMD GPUs it is not
+    # for many matrices of 48 columns or more (M284); the QR tests above in
+    # a fresh process)
     import os
     import subprocess
     import sys
