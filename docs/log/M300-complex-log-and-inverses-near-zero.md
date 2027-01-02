@@ -82,7 +82,8 @@ Tests on the 680M:
   ulps for complex128), `test_complex_math.py`, `test_math.py` and
   `test_elementwise.py`: 502 passed, 5 skipped.
 - PyTorch's `test_unary_ufuncs.py` for complex log, sqrt, pow and the
-  inverse functions: 616 passed, 10 skipped, as on main.
+  inverse functions: 616 passed, 10 skipped, as on main; its
+  `test_binary_ufuncs.py` complex pow tests: 138 passed, 24 skipped.
 
 ## Speed
 
