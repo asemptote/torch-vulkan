@@ -999,7 +999,8 @@ uint32_t gemmsg_vec(const GemmParams& p, at::ScalarType t) {
 std::vector<uint32_t> gemmsg_spec(const GemmParams& p, at::ScalarType t, uint32_t tile) {
   VK_PER_DEVICE(uint32_t, prefetch,
                 static_cast<uint32_t>(env_int("TORCH_VK_GEMMSG_PREFETCH", vkt_vendor_id() != 0x8086 ? 1 : 0) != 0));
-  return {p.cin != 0 ? 1u : 0u, 0u, gemmsg_vec(p, t), prefetch, tile};
+  VK_PER_DEVICE(uint32_t, half_tail, static_cast<uint32_t>(env_int("H_HALF_TAIL", 0) != 0));  // SCRATCH
+  return {p.cin != 0 ? 1u : 0u, 0u, gemmsg_vec(p, t), prefetch, tile, 0u, half_tail};
 }
 
 // gemmsg.slang's instance for type `label` at `lanes` lanes: it is built
@@ -1716,7 +1717,7 @@ bool gemmsg_segmented(const at::Tensor& a, const at::Tensor& b, const at::Tensor
   p.c_sseg = static_cast<int32_t>(m * L);
   p.cin_sseg = 0;
   std::vector<uint32_t> spec = gemmsg_spec(p.g, at::kFloat, tile.id);
-  spec.push_back(1);  // SEG
+  spec[5] = 1;  // SEG
   dispatch(gemmsg_kernel(dtype_label(at::kFloat), lanes), spec, p, static_cast<uint32_t>(sx),
            static_cast<uint32_t>(sy), 1u);
   return true;

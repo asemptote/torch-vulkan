@@ -130,6 +130,7 @@ T param(slot64 bits)
 // (j % seg) sn, so that a convolution's product over the batch's positions,
 // j = n L + l, writes [N, Co, L] in place (M273). Only the stores move.
 [vk::constant_id(5)] const int SEG = 0;
+[vk::constant_id(6)] const int HALF_TAIL = 0;  // SCRATCH (M278)
 
 int col_offset(uint col, int sn, int sseg)
 {
@@ -326,9 +327,14 @@ void run<let S : int, let NR : int, let MR : int, let KM : int>(uint t, uint lan
         GroupMemoryBarrierWithGroupSync();
         if (PREFETCH != 0 && k0 + S < khi)
             stage_load<S, NR, KM>(g, t, k0 + S, col0, pre);
+        // (a last block of at most S / 2 values of k: its first S / 2 steps
+        // only, the rest adding A's zeros, M278)
+        bool half_block = HALF_TAIL != 0 && khi - k0 <= uint(S / 2);
         [ForceUnroll]
         for (int kk = 0; kk < S; kk++)
         {
+            if (kk >= S / 2 && half_block)
+                break;
             T bv[NR];
             [ForceUnroll]
             for (int j = 0; j < NR; j++)
