@@ -251,6 +251,82 @@ const char* move_wide(const char* kernel, const std::vector<uint32_t>& spec, Str
   return nullptr;
 }
 
+// Whether strided copies of 1-, 2- and 4-byte elements move their innermost
+// runs as wider elements (widen_copy_dims, M269). On by default: strided
+// copies ran at one element per access, whatever its size; on the HD 530 a
+// bfloat16 convolution output's permute took 4 times as long as the same
+// bytes moved 8 at a time. TORCH_VK_MOVE_WIDE=0 turns it off (the same bytes
+// either way).
+bool move_wide_on() {
+  static const bool on = [] {
+    const char* env = std::getenv("TORCH_VK_MOVE_WIDE");
+    return env == nullptr || *env == 0 || std::strcmp(env, "0") != 0;
+  }();
+  return on;
+}
+
+// A copy (operand 0 = operand 1) or fill (operand 0 only) of 1-, 2- or
+// 4-byte elements over `dims` (innermost first) whose innermost dim is
+// contiguous in every operand present, as the widest elements, up to 16
+// bytes, that the run's length, the operands' addresses and every outer
+// stride allow: dims, the strides and itemsize rewritten for them; the new
+// element size, or 0 where none applies (M269). Operands past the second must
+// be absent (base 0).
+template <size_t K>
+int64_t widen_copy_dims(StridedDims<K>& dims, const std::array<uint64_t, K>& base, std::array<int64_t, K>& itemsize) {
+  int64_t item = itemsize[0];
+  if (dims.ndim() == 0 || item > 4 || base[0] == 0 || !move_wide_on()) {
+    return 0;
+  }
+  for (size_t k = 0; k < K; ++k) {
+    if (base[k] != 0 && (k >= 2 || itemsize[k] != item || dims.stride[0][k] != 1)) return 0;
+  }
+  for (int64_t w : {16, 8, 4}) {
+    int64_t per = w / item;
+    bool fits = w > item && dims.size[0] % per == 0;
+    for (size_t k = 0; fits && k < 2; ++k) {
+      if (base[k] == 0) continue;
+      fits = base[k] % w == 0;
+      for (size_t d = 1; fits && d < dims.ndim(); ++d) fits = dims.stride[d][k] % per == 0;
+    }
+    if (!fits) continue;
+    dims.size[0] /= per;
+    for (size_t k = 0; k < 2; ++k) {
+      if (base[k] == 0) continue;
+      for (size_t d = 1; d < dims.ndim(); ++d) dims.stride[d][k] /= per;
+      itemsize[k] = w;
+    }
+    return w;
+  }
+  return 0;
+}
+
+// move_b1, b2 or b4's MOVE_COPY or MOVE_FILL as move_b4, b8 or b16 where
+// widen_copy_dims allows, a fill's value repeated across the wider element
+// in `fill` (alpha's and beta's bits); nullptr otherwise.
+template <size_t K>
+const char* move_strided_wide(const char* kernel, const std::vector<uint32_t>& spec, StridedDims<K>& dims,
+                              const std::array<uint64_t, K>& base, std::array<int64_t, K>& itemsize,
+                              c10::ArrayRef<uint64_t> bits, std::array<uint64_t, 2>& fill) {
+  std::string_view name(kernel);
+  if (K != 3 || !(name == "move_b1" || name == "move_b2" || name == "move_b4") || spec.size() != 1 ||
+      !(spec[0] == op::MOVE_COPY || (spec[0] == op::MOVE_FILL && base[1] == 0 && !bits.empty()))) {
+    return nullptr;
+  }
+  int64_t item = itemsize[0];
+  int64_t w = widen_copy_dims<K>(dims, base, itemsize);
+  if (w == 0) {
+    return nullptr;
+  }
+  if (spec[0] == op::MOVE_FILL) {
+    // (the value's bits, the low `item` bytes of alpha's, in every `item` bytes)
+    uint64_t v = bits[0] & (item == 4 ? 0xffffffffull : item == 2 ? 0xffffull : 0xffull), rep = 0;
+    for (int64_t b = 0; b < 8; b += item) rep |= v << (8 * b);
+    fill = {rep, rep};
+  }
+  return w == 16 ? "move_b16" : w == 8 ? "move_b8" : "move_b4";
+}
+
 // A float16/bfloat16 <-> float32 cast (cast.slang) of one contiguous run:
 // castw.slang's version (M274), four values per access to float32 (a
 // multiple of 4 values, the 16-bit source 8-byte aligned, the float32
@@ -299,6 +375,11 @@ void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::ar
   StridedDims<K> dims = plan_operands<K>(out, ops);
   if (const char* wide = move_wide<K>(kernel, spec, dims, base, itemsize)) {
     launch_dims<K>(wide, spec, dims, base, itemsize, bits);
+    return;
+  }
+  std::array<uint64_t, 2> fill{};
+  if (const char* wide = move_strided_wide<K>(kernel, spec, dims, base, itemsize, bits, fill)) {
+    launch_dims<K>(wide, spec, dims, base, itemsize, spec[0] == op::MOVE_FILL ? c10::ArrayRef<uint64_t>(fill) : bits);
     return;
   }
   if (const char* wide = cast_wide<K>(kernel, dims, base, itemsize)) {
@@ -393,7 +474,15 @@ bool copy_many_dims(const at::Tensor& dst, const at::Tensor& src, const char* si
     return false;
   }
   StridedDims<2> dims = plan_operands<2>(dst, {&dst, &src});
-  return copy8_dims(dims, gpu_address_out(dst), gpu_address(src), dst.itemsize(), size_label);
+  std::array<uint64_t, 2> base = {gpu_address_out(dst), gpu_address(src)};
+  std::array<int64_t, 2> itemsize = {dst.itemsize(), src.itemsize()};
+  // (1-, 2- and 4-byte runs as wider elements where they allow, M269)
+  int64_t w = widen_copy_dims<2>(dims, base, itemsize);
+  return copy8_dims(dims, base[0], base[1], itemsize[0],
+                    w == 16  ? "b16"
+                    : w == 8 ? "b8"
+                    : w == 4 ? "b4"
+                             : size_label);
 }
 
 void copy_reversed(const at::Tensor& dst, const at::Tensor& src, const std::vector<int64_t>& dims) {

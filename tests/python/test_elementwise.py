@@ -890,3 +890,79 @@ def test_dims_in_memory_order(layout, dtype):
             # launchers'; vk's differs from the CPU's there)
             assert layout == "mixed" or got.stride() == want.stride(), (got.stride(), want.stride())
             torch.testing.assert_close(got.cpu(), want, atol=0, rtol=0)
+
+
+WIDE_COPY_SCRIPT = r"""
+import sys, torch, torch_vulkan as tv
+g = torch.Generator().manual_seed(0)
+dtypes = [getattr(torch, d) for d in sys.argv[1:]]
+def make(shape, dtype):
+    if dtype == torch.bool:
+        return torch.rand(shape, generator=g) > 0.5
+    if dtype.is_floating_point:
+        return torch.randn(shape, generator=g).to(dtype)
+    info = torch.iinfo(dtype)
+    return torch.randint(info.min, info.max, shape, generator=g, dtype=torch.int64).to(dtype)
+def bits(t):
+    return t.view(torch.uint8) if t.dtype == torch.bool else t
+for dtype in dtypes:
+    cases = []
+    # [Co, N, L] -> [N, Co, L], the convolution output's permute, with inner
+    # runs of 1 to 17 elements and long ones (aligned for 4, 8 and 16 bytes)
+    for L in [1, 2, 3, 4, 6, 8, 12, 16, 17, 49, 196, 784, 3136]:
+        cases.append((make((5, 3, L), dtype), lambda t: t.permute(1, 0, 2)))
+    # views: an odd start, odd and even outer strides, slices of the inner dim
+    x = make((6, 7, 40), dtype)
+    cases += [
+        (x, lambda t: t[:, 1:, :]),
+        (x, lambda t: t[:, :, 1:33]),
+        (x, lambda t: t[:, :, 8:24]),
+        (x, lambda t: t[1:5, ::2, 16:]),
+        (x, lambda t: t.permute(1, 0, 2)[:, :, 2:]),
+        (x.flatten()[1:1 + 6 * 7 * 32].view(6, 7, 32), lambda t: t.permute(1, 0, 2)),
+        (make((8, 64, 58, 58), dtype), lambda t: t[:, :, 1:57, 1:57]),
+        # 5 to 8 dims (copy8.slang)
+        (make((2, 3, 4, 5, 8), dtype), lambda t: t.permute(3, 1, 2, 0, 4)),
+        (make((2, 3, 2, 3, 2, 3, 16), dtype), lambda t: t.permute(5, 3, 1, 4, 2, 0, 6)),
+        (make((2, 3, 2, 3, 2, 3, 17), dtype), lambda t: t.permute(5, 3, 1, 4, 2, 0, 6)[..., 1:]),
+    ]
+    for i, (c, f) in enumerate(cases):
+        want = f(c).contiguous()
+        got = f(c.to("vk")).contiguous().cpu()
+        assert torch.equal(bits(got), bits(want)), (dtype, i)
+        # into a strided destination too (copy_ into a permuted view)
+        out = torch.zeros(want.shape[::-1], dtype=dtype, device="vk").permute(*range(want.dim() - 1, -1, -1))
+        out.copy_(f(c.to("vk")))
+        assert torch.equal(bits(out.cpu()), bits(want)), (dtype, i, "into a view")
+        # fills of the same views, in place in the source (a value whose bytes differ)
+        value = True if dtype == torch.bool else 77 if not dtype.is_floating_point else -1.375
+        for fill in (lambda t: t.fill_(value), lambda t: t.zero_()):
+            want, got = c.clone(), c.to("vk")
+            fill(f(want)); fill(f(got))
+            assert torch.equal(bits(got.cpu()), bits(want)), (dtype, i, "fill")
+# the permute in the convolution's shape moves 16 bytes at a time
+y = make((64, 8, 3136), dtypes[0]).to("vk")
+sys.stderr.write("MARK\n"); sys.stderr.flush()
+y.permute(1, 0, 2).contiguous(); tv.synchronize()
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("wide", ["1", "0"])
+def test_strided_copies_move_wide_elements(wide):
+    # Strided copies and fills of 1-, 2- and 4-byte elements whose innermost
+    # dim is contiguous in every operand move it as 4-, 8- or 16-byte elements
+    # where its length, the addresses and every outer stride allow (M269;
+    # TORCH_VK_MOVE_WIDE=0 turns it off): the same bytes as the CPU's
+    dtypes = ["bool", "uint8", "int8", "int16", "float32", "int32"]
+    if tv._native.capabilities() & _HALF16[torch.bfloat16]:
+        dtypes.insert(0, "bfloat16")
+    if tv._native.capabilities() & _HALF16[torch.float16]:
+        dtypes.insert(1, "float16")
+    out = subprocess.run([sys.executable, "-c", WIDE_COPY_SCRIPT, *dtypes], capture_output=True, text=True,
+                         env=dict(os.environ, TORCH_VK_MOVE_WIDE=wide, TORCH_VK_TRACE="1"), timeout=900)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
+    last = out.stderr.split("MARK\n")[-1]
+    moves = [line.split()[1] for line in last.splitlines() if line.startswith("[torch_vulkan]")]
+    size = 2 if dtypes[0] in ("bfloat16", "float16") else 1
+    assert moves == (["move_b16"] if wide == "1" else [f"move_b{size}"]), moves
