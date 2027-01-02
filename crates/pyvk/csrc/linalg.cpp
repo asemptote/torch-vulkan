@@ -637,8 +637,7 @@ int64_t fill_splits(int64_t groups, int64_t slots, int64_t k, int64_t min_k, int
 // 144 while the pieces of all its workgroups stay within 720: at 48 pieces
 // float32 [147, 401408] x [401408, 64] (ResNet-18's stem weight gradient at
 // batch 32, 5 workgroups) took 1.20 ms on the L40S, 0.84 in 143, but
-// [64, 100352] x [100352, 576] (10 workgroups) was slower in 113 (M98;
-// TORCH_VK_LONG_K_PIECES_SG=n sets the 720 for testing).
+// [64, 100352] x [100352, 576] (10 workgroups) was slower in 113 (M98).
 constexpr int64_t kLongKPieces = 48;
 int64_t long_k_splits(int64_t s, int64_t cap, int64_t groups, int64_t slots, int64_t k,
                       int64_t most = kLongKPieces) {
@@ -646,8 +645,7 @@ int64_t long_k_splits(int64_t s, int64_t cap, int64_t groups, int64_t slots, int
   return std::max(s, std::min({slots / groups, k / 768, most}));
 }
 int64_t long_k_pieces_sg(int64_t groups) {
-  static const int64_t total = env_int("TORCH_VK_LONG_K_PIECES_SG", 720);
-  return std::clamp<int64_t>(total / std::max<int64_t>(groups, 1), kLongKPieces, 144);
+  return std::clamp<int64_t>(720 / std::max<int64_t>(groups, 1), kLongKPieces, 144);
 }
 
 // The pieces of k gemmsg.slang's product of `groups` workgroups wants
@@ -975,12 +973,10 @@ bool gemm4s(const at::Tensor& a_in, const at::Tensor& b_in, const at::Tensor& c_
 // address 4-value aligned (16 bytes for float32, 8 for 16-bit), its other
 // strides multiples of 4, and n, or k, a multiple of 4, so that every four
 // starts aligned and lies wholly inside or outside the product (M240).
-// float64 reads one value at a time. TORCH_VK_GEMMSG_VEC=0 turns fours off
-// (for testing: the results are the same bits).
+// float64 reads one value at a time.
 uint32_t gemmsg_vec(const GemmParams& p, at::ScalarType t) {
-  static const bool off = env_int("TORCH_VK_GEMMSG_VEC", 1) == 0;
   uint64_t bytes = t == at::kFloat ? 16 : t == at::kHalf || t == at::kBFloat16 ? 8 : 0;
-  if (off || bytes == 0 || p.b % bytes != 0 || p.b_sb % 4 != 0) {
+  if (bytes == 0 || p.b % bytes != 0 || p.b_sb % 4 != 0) {
     return 0;
   }
   if (p.b_sk == 1 && p.b_sn != 1) {  // (KM)
@@ -993,12 +989,10 @@ uint32_t gemmsg_vec(const GemmParams& p, at::ScalarType t) {
 // SPLIT (0; split_k_gemm sets it), VEC (gemmsg_vec) and PREFETCH: B's next
 // block loaded during this one's multiply-adds, except on Intel GPUs, where
 // the registers it holds made the kernel spill more and float32 products
-// 10-20% slower than before on the HD 530 (M240). TORCH_VK_GEMMSG_PREFETCH=0
-// or 1 sets it (for testing: the results are the same bits).
+// 10-20% slower than before on the HD 530 (M240).
 // With them TILE, sg_tile's shape.
 std::vector<uint32_t> gemmsg_spec(const GemmParams& p, at::ScalarType t, uint32_t tile) {
-  VK_PER_DEVICE(uint32_t, prefetch,
-                static_cast<uint32_t>(env_int("TORCH_VK_GEMMSG_PREFETCH", vkt_vendor_id() != 0x8086 ? 1 : 0) != 0));
+  VK_PER_DEVICE(uint32_t, prefetch, vkt_vendor_id() != 0x8086 ? 1u : 0u);
   return {p.cin != 0 ? 1u : 0u, 0u, gemmsg_vec(p, t), prefetch, tile};
 }
 

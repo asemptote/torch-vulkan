@@ -321,16 +321,6 @@ struct SpmmParams {
 };
 static_assert(sizeof(SpmmParams) == 80, "must match shaders/spmm.slang");
 
-// TORCH_VK_SPMM=0: sparse @ dense by gathered rows and sums for every dtype
-// (the route before M134).
-bool spmm_kernel_enabled() {
-  static const bool on = [] {
-    const char* env = std::getenv("TORCH_VK_SPMM");
-    return env == nullptr || std::string(env) != "0";
-  }();
-  return on;
-}
-
 // Sparse [n, m] @ dense [m, k] into a new [n, k], float32 or float64, by
 // spmm.slang, for entries (cols int64, vals of dtype t) grouped by row:
 // row i's are positions rowptr[i] .. rowptr[i + 1] - 1 (int32), position e
@@ -394,10 +384,10 @@ std::optional<at::Tensor> spmm_by_rows(const at::Tensor& mat1, const at::Tensor&
 
 // CSR [n, m] (no batch or dense dims) @ dense [m, k] by spmm_grouped, from
 // its row pointers as they are; nullopt where the kernel does not take the
-// product (other dtypes, TORCH_VK_SPMM=0, sizes).
+// product (other dtypes, sizes).
 std::optional<at::Tensor> spmm_csr(const at::Tensor& a, const at::Tensor& b) {
   if (a.layout() != at::kSparseCsr || a.dim() != 2 || a.dense_dim() != 0 || b.layout() != at::kStrided ||
-      b.dim() != 2 || a.size(1) != b.size(0) || !is_vk(a) || !is_vk(b) || !spmm_kernel_enabled()) {
+      b.dim() != 2 || a.size(1) != b.size(0) || !is_vk(a) || !is_vk(b)) {
     return std::nullopt;
   }
   at::ScalarType t = at::result_type(a, b);
@@ -429,7 +419,7 @@ at::Tensor& addmm_out(const at::Tensor& self, const at::Tensor& mat1, const at::
   at::ScalarType t = at::result_type(mat1, mat2);
   at::Tensor product;
   int64_t nnz = mat1._nnz();
-  if (nnz > 0 && (t == at::kFloat || t == at::kDouble) && dtype_label(t) != nullptr && spmm_kernel_enabled()) {
+  if (nnz > 0 && (t == at::kFloat || t == at::kDouble) && dtype_label(t) != nullptr) {
     if (std::optional<at::Tensor> r = spmm_by_rows(mat1, mat2, t)) product = *r;
   }
   bool done = product.defined();
