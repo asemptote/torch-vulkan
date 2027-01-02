@@ -5,7 +5,10 @@ next one starts.
 
 ## 1. The code is ready
 
-- CI on `main` is green, and the release's milestone issues are closed.
+- CI on `main` is green for the commit to be released, and the release's
+  milestone issues are closed. A push's run can be superseded by the next
+  push while it waits; the nightly run (of main's latest commit) and a run
+  started by hand (`gh workflow run ci.yml --ref main`) never are.
 - PyTorch's test files have been run with fallback recording
   (`tools/pytorch_tests.py`, sharded with `tools/cluster/`): no test computes
   or raises on the CPU, apart from failures that are listed with a reason in

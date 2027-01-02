@@ -81,11 +81,13 @@ T unary_op(int op, T x)
     case UNARY_LGAMMA: return m_lgamma(x);
     case UNARY_DIGAMMA: return m_digamma(x);
     case UNARY_SINC: return m_sinc(x);
-    // (activations as the CPU's formulas, #54: x / (1 + e^-x) and the rest,
-    // with the exp, log1p and expm1 ops' correctly rounded functions; mish
-    // and gelu's tanh form are above)
-    case UNARY_SILU: return m_div(x, T(1) + m_exp_cr(-x));
-    case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf_cr(x * LIT(0.7071067811865476)));
+    // (activations as the CPU's formulas, #54: x / (1 + e^-x) and the rest.
+    // silu and gelu use the ~1-ulp exp and erf, since the CPU's SLEEF exp and
+    // polynomial erf aren't correctly rounded either (M286); softplus keeps
+    // the exp and log1p ops' correctly rounded functions; mish and gelu's
+    // tanh form are above)
+    case UNARY_SILU: return m_div(x, T(1) + m_exp(-x));
+    case UNARY_GELU: return T(0.5) * x * (T(1) + m_erf(x * LIT(0.7071067811865476)));
     case UNARY_LOG_SIGMOID: return -m_softplus(-x);
     case UNARY_SOFTPLUS: {  // beta = alpha, threshold = beta
         T b = T(alpha()), bx = b * x;

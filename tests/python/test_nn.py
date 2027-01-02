@@ -2774,27 +2774,38 @@ print(" ".join(digests))
 """
 
 
-def test_norm_rows_in_registers_same_bits():
+def test_norm_rows_in_registers_and_subgroup_sums_same_bits():
     # Layer norm and RMS norm with each thread's values of a row kept in
-    # registers, read once (TORCH_VK_NORM_ROWS=1, layernorm.slang's ROWS; by
-    # default on Intel, M275), give the same bits as the passes over memory
-    # (=0): forward (output, mean, rstd) and backward (input, weight and bias
-    # gradients), row lengths around each ROWS step (256, 512, 1024, 2048,
-    # 4096 values) and past the last, odd lengths, float32, float16,
-    # bfloat16 (and float64), without parameters, with parameters of x's type
-    # and with float32 parameters for 16-bit x. Not forced on AMD, where it
-    # stays off until timed there.
+    # registers, read once (TORCH_VK_NORM_ROWS=1, layernorm.slang's ROWS;
+    # M275), and with the row sums' steps below the subgroup size taken by
+    # subgroup shuffles (TORCH_VK_NORM_SG=1, layernormsg.slang, for rows of
+    # up to 3072 values; M276), both on by default on Intel, give the same bits as the passes over memory
+    # and the sums in shared memory (both =0), alone and together: forward
+    # (output, mean, rstd) and backward (input, weight and bias gradients),
+    # row lengths around each ROWS step (256, 512, 1024, 2048, 4096 values)
+    # and past the last, odd lengths, float32, float16, bfloat16 (and
+    # float64), without parameters, with parameters of x's type and with
+    # float32 parameters for 16-bit x. Not forced on AMD, where both stay
+    # off until timed there.
     if tv._native.vendor_id() == 0x1002:
-        pytest.skip("not forced on AMD: M275's path is off there until timed")
+        pytest.skip("not forced on AMD: M275's and M276's paths are off there until timed")
+    sg = tv._native.kernel_subgroup_size("layernormsg_f32") != 0
     outs = []
-    for mode in ("0", "1"):
-        out = subprocess.run([sys.executable, "-c", NORM_ROWS_SCRIPT], env=dict(os.environ, TORCH_VK_NORM_ROWS=mode),
-                             capture_output=True, text=True, timeout=900)
+    for rows, sums in (("0", "0"), ("1", "0"), ("0", "1"), ("1", "1")):
+        env = dict(os.environ, TORCH_VK_NORM_ROWS=rows, TORCH_VK_NORM_SG=sums)
+        if sums == "1":
+            env["TORCH_VK_TRACE"] = "1"
+        out = subprocess.run([sys.executable, "-c", NORM_ROWS_SCRIPT], env=env, capture_output=True, text=True,
+                             timeout=900)
         assert out.returncode == 0, out.stderr[-2000:]
+        if sums == "1":
+            # (where the device cannot run it with a fixed subgroup size, the
+            # shared-memory kernels)
+            assert ("layernormsg_" in out.stderr) == sg
         outs.append(last_line(out.stdout).split())
-    first = next((i for i, (a, b) in enumerate(zip(*outs)) if a != b), None)
-    assert outs[0] == outs[1], f"first differing case: {first}"
-
+    for i in range(1, len(outs)):
+        first = next((j for j, (a, b) in enumerate(zip(outs[0], outs[i])) if a != b), None)
+        assert outs[0] == outs[i], f"run {i}: first differing case: {first}"
 
 STRIDE2_SCRIPT = r"""
 import torch, torch.nn.functional as F, torch_vulkan as tv
@@ -2881,3 +2892,60 @@ def test_direct_conv_tiles_same_bits():
             pytest.skip("no 16-lane subgroups with shuffles")
         digests.add(last)
     assert len(digests) == 1, digests
+
+
+GW_ROWS_T_SCRIPT = r"""
+import sys, hashlib, torch
+sys.path.insert(0, %r)
+import torch_vulkan as tv
+from _util import make
+# 3 x 3 weight gradients (stride 1, padding 1, and one with dilation 2 and no
+# padding); each printed as its error against float64, relative to the same
+# gradient of |x| and |g|, and its digest
+for dt in (torch.float32, torch.bfloat16):
+    for (N, C, Co, H, W, pad, dil) in ((8, 16, 24, 14, 14, 1, 1), (3, 7, 5, 9, 11, 1, 1), (2, 12, 8, 10, 10, 0, 2), (4, 32, 32, 7, 7, 1, 1)):
+        x, g = make((N, C, H, W), dt), make((N, Co, (H + 2 * pad - 2 * dil), (W + 2 * pad - 2 * dil)), dt, 1)
+        w = make((Co, C, 3, 3), dt, 2)
+        args = ([1, 1], [pad, pad], [dil, dil], False, [0, 0], 1, [False, True, False])
+        gw = torch.ops.aten.convolution_backward(g.to("vk"), x.to("vk"), w.to("vk"), None, *args)[1].cpu()
+        ref = torch.ops.aten.convolution_backward(g.double(), x.double(), w.double(), None, *args)[1]
+        scale = torch.ops.aten.convolution_backward(g.double().abs(), x.double().abs(), w.double(), None, *args)[1]
+        err = ((gw.double() - ref).abs() / scale.clamp_min(1e-30)).max().item()
+        bits = gw.view(torch.int16) if dt == torch.bfloat16 else gw.view(torch.int32)
+        print(dt, N, C, Co, H, W, pad, dil, "%%.3e" %% err, hashlib.sha1(bits.numpy().tobytes()).hexdigest()[:12])
+print("ok")
+"""
+
+
+def test_conv_weight_grad_rows_transposed():
+    # TORCH_VK_GW_ROWS_T=1: a 3 x 3 weight gradient that would take the
+    # columns route builds im2col rows and reads them transposed in the
+    # columns' product (M267, AMD's default); =0: the columns gathered by a
+    # strided copy. The same k in the same order: errors against float64 no
+    # worse (in practice the same), and with 1 the trace shows im2col rather
+    # than the gather.
+    script = GW_ROWS_T_SCRIPT % os.path.dirname(__file__)
+    res = {}
+    for mode in ("0", "1"):
+        out = subprocess.run([sys.executable, "-c", script],
+                             env=dict(os.environ, TORCH_VK_GW_ROWS_T=mode, TORCH_VK_GW_ROWS_S1="0"),
+                             capture_output=True, text=True, timeout=900)
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert last_line(out.stdout) == "ok"
+        res[mode] = [s.split() for s in out.stdout.splitlines()[:-1]]
+    for a, b in zip(res["0"], res["1"]):
+        assert a[:8] == b[:8]
+        limit = 1e-5 if a[0] == "torch.float32" else 1e-2
+        assert float(b[8]) <= max(float(a[8]) * 1.5, limit * 1e-2) and float(b[8]) < limit, (a, b)
+    script = ("import torch, torch_vulkan as tv, sys\n"
+              "x = torch.randn(4, 16, 12, 12).to('vk'); g = torch.randn(4, 24, 12, 12).to('vk')\n"
+              "w = torch.randn(24, 16, 3, 3).to('vk')\n"
+              "tv.synchronize(); print('--', file=sys.stderr, flush=True)\n"
+              "torch.ops.aten.convolution_backward(g, x, w, None, [1, 1], [1, 1], [1, 1], False, [0, 0], 1,"
+              " [False, True, False]); tv.synchronize()\n")
+    out = subprocess.run([sys.executable, "-c", script],
+                         env=dict(os.environ, TORCH_VK_GW_ROWS_T="1", TORCH_VK_GW_ROWS_S1="0", TORCH_VK_TRACE="1"),
+                         capture_output=True, text=True, timeout=600)
+    assert out.returncode == 0, out.stderr[-2000:]
+    launches = [s for s in out.stderr.split("--\n", 1)[-1].splitlines() if s.startswith("[torch_vulkan] ")]
+    assert any("im2col" in s for s in launches) and not any(" copy8_" in s for s in launches), launches

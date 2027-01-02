@@ -1,5 +1,5 @@
 // axis T: f32=float f16=float bf16=float
-// axis PROG: interp=0 spec=1 slots=2
+// axis PROG: interp=0 slots=2
 //
 // Element-wise ops fused with a reduction of their last value over the
 // innermost elements, as `(x * x).mean(-1, keepdim=True)` (torch.compile's
@@ -29,7 +29,7 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
 {
     float r[REGS];
     fused_setup(lid.x, r);
-#if defined(PROG_spec) || defined(PROG_slots)
+#if defined(PROG_slots)
     uint reg = S_RED, kind = p.red_spec >> 8;
 #else
     uint reg = p.red_spec & 255u, kind = p.red_spec >> 8;
