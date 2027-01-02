@@ -102,7 +102,7 @@ extern "C" {
 
 /// The 8-byte word at host address `ptr`, which must be 8-byte aligned.
 fn word(ptr: usize) -> PyResult<&'static std::sync::atomic::AtomicU64> {
-    if ptr == 0 || ptr % 8 != 0 {
+    if ptr == 0 || !ptr.is_multiple_of(8) {
         return Err(PyRuntimeError::new_err("torch_vulkan: an atomic word needs an 8-byte aligned address"));
     }
     Ok(unsafe { &*(ptr as *const std::sync::atomic::AtomicU64) })
