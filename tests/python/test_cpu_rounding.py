@@ -94,35 +94,61 @@ def test_pow_float32_as_the_cpu():
 
 
 def test_activations_as_the_cpus_formulas():
-    # (#54) sigmoid 1 / (1 + e^-x), silu x / (1 + e^-x), softplus
-    # log1p(e^(b x)) / b and mish x tanh(log1p(e^x)), as the CPU computes them,
-    # the divisions correctly rounded: bitwise against those formulas with
-    # vk's own exp, log1p and tanh (the CPU's are SLEEF's or MKL's).
+    # (#54) softplus log1p(e^(b x)) / b and mish x tanh(log1p(e^x)), as the CPU
+    # computes them: bitwise against those formulas with vk's own (correctly
+    # rounded) exp, log1p and tanh (the CPU's are SLEEF's or MKL's).
     g = torch.Generator().manual_seed(4)
     x = torch.cat([torch.empty(1 << 15).uniform_(-30, 30, generator=g), torch.tensor([0.0, -0.0, 100.0, -100.0])])
     vx = x.to("vk")
     with on_gpu():
-        e_neg = torch.exp(-vx).cpu()
         sp2 = torch.log1p(torch.exp(vx * 2.0)).cpu()
         mish_t = torch.tanh(torch.log1p(torch.exp(vx))).cpu()
-        got = [torch.sigmoid(vx), F.silu(vx), F.softplus(vx, 2.0, 20.0), F.mish(vx)]
-    want = [torch.reciprocal(1 + e_neg), x / (1 + e_neg), torch.where(x * 2.0 > 20.0, x, sp2 / 2.0), x * mish_t]
+        got = [F.softplus(vx, 2.0, 20.0), F.mish(vx)]
+    want = [torch.where(x * 2.0 > 20.0, x, sp2 / 2.0), x * mish_t]
     for g_, w in zip(got, want):
         assert_bitwise(g_, w)
 
 
-def test_gelu_as_the_cpus_formula():
+def test_sigmoid_and_silu_float32_within_two_ulps():
+    # sigmoid 1 / (1 + e^-x) and silu x / (1 + e^-x), the CPU's formulas with
+    # the ~1-ulp exp (M286; the CPU's SLEEF exp isn't correctly rounded either):
+    # within 2 ulps of float64 while e^-x is finite, and as the CPU's where it
+    # overflows (x below about -88.7: 0 and -0)
+    g = torch.Generator().manual_seed(4)
+    x = torch.cat([torch.empty(1 << 16).uniform_(-30, 30, generator=g), torch.empty(1 << 14).uniform_(-87, 88, generator=g),
+                   torch.tensor([0.0, -0.0, 100.0, 1e-30, -1e-30, 88.0, -87.0])])
+    edge = torch.tensor([-88.8, -100.0, -1e30, float("inf"), float("-inf")])
+    with on_gpu():
+        got = [torch.sigmoid(x.to("vk")).cpu(), F.silu(x.to("vk")).cpu()]
+        got_edge = [torch.sigmoid(edge.to("vk")).cpu(), F.silu(edge.to("vk")).cpu()]
+    xd = x.double()
+    s = 1 / (1 + torch.exp(-xd))
+    for g_, w in zip(got, [s, xd * s]):
+        ulp = w.abs() * 2.0 ** -23
+        err = (g_.double() - w).abs()
+        assert (err <= 2 * ulp).all(), float((err / ulp).max())
+    assert_bitwise(got_edge[0], torch.sigmoid(edge))
+    assert_bitwise(got_edge[1], F.silu(edge))
+
+
+def test_gelu_float32_near_float64():
     # gelu = 0.5 x (1 + erf(x / sqrt(2))), x times the float 1/sqrt(2) as the
-    # CPU computes it, bitwise against that formula with vk's own (correctly
-    # rounded) erf (M149)
+    # CPU computes it, with the ~1-ulp erf (M283, M286): within 2 ulps of that
+    # formula in float64, plus 0.5 |x| times 1.5 ulps of 1 for the cancellation
+    # in 1 + erf below zero (the CPU's own erf cancels there too)
     g = torch.Generator().manual_seed(7)
     x = torch.cat([torch.empty(1 << 15).uniform_(-8, 8, generator=g), torch.randn(1 << 12, generator=g),
                    torch.tensor([0.0, -0.0, 100.0, -100.0, 1e-30, -1e-30])])
     vx = x.to("vk")
     with on_gpu():
-        e = torch.erf(vx * 0.7071067811865476).cpu()
-        got = F.gelu(vx)
-    assert_bitwise(got, 0.5 * x * (1 + e))
+        got = F.gelu(vx).cpu()
+    t = (x * 0.7071067811865476).double()
+    want = 0.5 * x.double() * (1 + torch.special.erf(t))
+    tiny = torch.tensor(2.0 ** -126, dtype=torch.float64)
+    bound = 2 * torch.maximum(want.abs(), tiny) * 2.0 ** -23 + 0.5 * x.double().abs() * 1.5 * 2.0 ** -24
+    assert ((got.double() - want).abs() <= bound).all()
+    assert_bitwise(got[-6:-2], torch.tensor([0.0, -0.0, 100.0, -0.0]))
+    assert_bitwise(got[-2:], 0.5 * x[-2:])
 
 def test_gelu_tanh_as_the_cpus_formula():
     # gelu(approximate="tanh") = 0.5 x (1 + tanh(sqrt(2/pi) (x + 0.044715 x^3))),

@@ -209,6 +209,20 @@ void read_device(const void* data, void* dst, size_t n) {
   check(vkt_read(VkAllocator::address_of(data), static_cast<uint8_t*>(dst), n));
 }
 
+// The GPU address and device of vk data pointer `data`, for the vk process
+// group's host copies (python/torch_vulkan/distributed.py, docs/log/M258);
+// nonzero if `data` is not in a vk allocation.
+extern "C" int vkt_locate(const void* data, uint64_t* address, int32_t* device) {
+  try {
+    AllocCtx a = VkAllocator::find(data);
+    *address = a.address + static_cast<uint64_t>(static_cast<const uint8_t*>(data) - a.host);
+    *device = a.device;
+    return 0;
+  } catch (...) {
+    return 1;
+  }
+}
+
 void write_device(void* data, const void* src, size_t n) {
   if (n == 0) return;
   DeviceScope scope(VkAllocator::find(data).device);

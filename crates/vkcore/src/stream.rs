@@ -926,6 +926,21 @@ impl Stream {
         Ok(())
     }
 
+    /// What waiting for timeline value `value` takes, for a thread that
+    /// waits without holding the stream ([`crate::Runtime::wait_for`]):
+    /// None if that batch has finished already. Fails for a value not yet
+    /// submitted, which no wait would ever see.
+    pub fn waiter(&self, value: u64) -> Result<Option<(Arc<Context>, vk::Semaphore)>> {
+        self.check_cancelled()?;
+        if value > self.submitted {
+            return Err(format!("torch_vulkan: timeline value {value} was never submitted ({} so far)", self.submitted).into());
+        }
+        if self.completed()? >= value {
+            return Ok(None);
+        }
+        Ok(Some((self.ctx.clone(), self.timeline)))
+    }
+
     /// Submits pending work and blocks until all of it has finished. After
     /// this, the host may read and write any memory the stream used.
     pub fn synchronize(&mut self) -> Result<()> {

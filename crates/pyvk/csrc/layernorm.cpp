@@ -13,6 +13,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <sstream>
 
@@ -99,13 +101,61 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> empty_layer_norm(const at::Tensor
           at::full(stat_shape(input, k), std::numeric_limits<double>::quiet_NaN(), stats)};
 }
 
+// Whether the kernels keep each thread's values of a row in registers, read
+// once (shaders/layernorm.slang's ROWS, M275): on by default on Intel, where
+// measured faster (the HD 530); TORCH_VK_NORM_ROWS=1 (0) turns it on (off)
+// everywhere. The results are the same bits.
+bool rows_in_registers() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_NORM_ROWS");
+    if (env != nullptr && *env != 0) return std::strcmp(env, "0") != 0;
+    return vkt_vendor_id() == 0x8086;
+  }());
+  return on;
+}
+
+// The kernels' ROWS for rows of n values: the values a thread keeps (of its
+// 256-thread workgroup), rounded up to a power of two, up to 16 forward and
+// 8 backward (which keeps g's values too: at 16 each, 32 a thread, the HD
+// 530's backward took twice as long as without); 0 (rows read from memory on
+// every pass) for longer rows or where off.
+constexpr int64_t kNormThreads = 256;
+uint32_t rows_spec(int64_t n, bool backward) {
+  int64_t most = backward ? 8 : 16;
+  if (!rows_in_registers() || n > kNormThreads * most) return 0;
+  uint32_t k = 1;
+  while (k * kNormThreads < n) k *= 2;
+  return k;
+}
+
+// Whether the kernels take their row sums' last steps, those below the
+// subgroup size, by subgroup shuffles (shaders/layernormsg.slang, M276), for
+// rows of up to kSubgroupSumsRow values: on by default on Intel, where
+// measured faster (the HD 530: 14-22% at rows of 256, none slower up to 3000;
+// at 4096, float32 forward took 0.6% longer); TORCH_VK_NORM_SG=1 (0) turns it
+// on (off) everywhere where the device runs them with a fixed subgroup size
+// (the same for every variant). The results are the same bits.
+constexpr int64_t kSubgroupSumsRow = 3072;
+bool subgroup_sums() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_NORM_SG");
+    bool wanted = env != nullptr && *env != 0 ? std::strcmp(env, "0") != 0 : vkt_vendor_id() == 0x8086;
+    return wanted && vkt_kernel_subgroup_size("layernormsg_f32") != 0;
+  }());
+  return on;
+}
+
 // (w16: w and b are 16-bit tensors of x's type t, read by the f16w / bf16w
 // kernels)
 void launch(uint32_t op, LayerNormParams& p, at::ScalarType t, bool has_w, bool has_b, bool w16 = false) {
   int64_t groups = std::min<int64_t>(p.m, kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("layernorm_") + storage_label(t) + (w16 ? "w" : ""), {op, has_w ? 1u : 0u, has_b ? 1u : 0u}, p,
-           static_cast<uint32_t>(groups));
+  std::string variant = std::string(storage_label(t)) + (w16 ? "w" : "");
+  bool sg = p.n <= kSubgroupSumsRow && subgroup_sums();
+  dispatch((sg ? "layernormsg_" : "layernorm_") + variant,
+           {op, has_w ? 1u : 0u, has_b ? 1u : 0u,
+            rows_spec(p.n, op == op::LAYERNORM_BACKWARD || op == op::LAYERNORM_RMS_BACKWARD)},
+           p, static_cast<uint32_t>(groups));
 }
 
 // 16-bit inputs: computed in float32 and rounded once (the kernels read and
