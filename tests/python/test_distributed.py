@@ -265,6 +265,14 @@ def _check_async_ops(rank, fail):
         z = torch.tanh(z @ x) * 0.5
     if not _same(y, z):
         fail.append("device work queued during async collectives")
+    # an error on the communication thread reaches the caller's wait()
+    # (both ranks raise: after the exchange, as AVG of integers is refused)
+    i = torch.ones(8, dtype=torch.int32, device="vk")
+    try:
+        dist.all_reduce(i, op=dist.ReduceOp.AVG)
+        fail.append("all_reduce AVG of int32 did not raise")
+    except (ValueError, RuntimeError):
+        pass
     # the same tensor, then a view of it, all-reduced again before any
     # wait: each call reads the sums of the one before (docs/log/M258)
     c = parts[2][rank].clone()
