@@ -57,6 +57,48 @@ def _done(result):
     return _create_work_from_future(fut)
 
 
+class _FutureWork(dist.Work):
+    """The ``Work`` of a collective running on the communication thread:
+    ``wait()`` raises the collective's error. (The ``Work`` that
+    ``_create_work_from_future`` makes returns True from ``wait()`` even
+    when its future failed, which would leave the tensors quietly
+    unreduced.)"""
+
+    def __init__(self, fut):
+        super().__init__()
+        self._fut = fut
+
+    def wait(self, timeout=None):
+        self._fut.wait()  # (raises the future's error)
+        return True
+
+    def synchronize(self):
+        self._fut.wait()
+
+    def is_completed(self):
+        return self._fut.done()
+
+    def is_success(self):
+        if not self._fut.done():
+            raise RuntimeError("vk process group: is_success() of a collective still running")
+        return self.exception() is None
+
+    def exception(self):
+        if not self._fut.done():
+            return None
+        try:
+            self._fut.value()
+        except Exception as e:  # noqa: BLE001
+            return e
+        return None
+
+    def result(self):
+        return self._fut.wait()
+
+    def get_future(self):
+        return self._fut
+
+
 def _red_op(op):
     """A ReduceOp (or its RedOpType) as a RedOpType."""
     return getattr(op, "op", op)
@@ -525,7 +567,7 @@ class VkProcessGroup(dist.ProcessGroup):
         communication thread, or now."""
         if self._comm is None:
             return _done(fn())
-        return _create_work_from_future(self._comm.submit(fn))
+        return _FutureWork(self._comm.submit(fn))
 
     # -- the collectives themselves, on the thread that runs them
 
