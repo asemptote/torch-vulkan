@@ -203,26 +203,37 @@ _IN_PLACE = {
 
 def _reduce_in_place(t, part, op, rank, world):
     """The reduction of ``_reduce`` written straight into ``t`` (rank
-    ``rank``'s own values), one device pass fewer: (p0 + p1) + p2 + ... in
-    rank order, where rank 0 and rank 1 hold p0 or p1 and the first
-    operation is commutative (IEEE addition and multiplication, and the
-    bitwise operations, give the same bits either way round), so t op= the
-    other of the two, then t op= p2, p3, ... Returns False where this does
-    not apply: other ranks, 16-bit floats (which accumulate in float32),
-    bool, and MIN and MAX (whose choice between -0 and +0 may depend on
-    the order of the arguments). ``part(q)`` is rank q's values on the
-    device."""
+    ``rank``'s own values), without a new tensor or a copy back: ((p0 +
+    p1) + p2) + ... in rank order, each operation commutative (IEEE
+    addition and multiplication, and the bitwise operations, give the same
+    bits either way round). Rank 0 or 1 does t op= the other of p0 and p1,
+    then t op= p2, p3, ... Rank r >= 2 first reduces p0 .. p(r-1) into
+    rank 0's received values (which the call owns), then t op= that
+    (the same bits as that op= t), then t op= p(r+1), ... Returns False
+    where this does not apply: 16-bit floats (which accumulate in
+    float32), bool, and MIN and MAX (whose choice between -0 and +0 may
+    depend on the order of the arguments). ``part(q)`` is rank q's values
+    on the device, a tensor the caller may overwrite (docs/log/M259)."""
     op = _red_op(op)
     name = _IN_PLACE.get(op)
-    if name is None or rank > 1 or t.dtype in _FLOAT16 or t.dtype == torch.bool:
+    if name is None or t.dtype in _FLOAT16 or t.dtype == torch.bool:
         return False
     if op == ReduceOp.RedOpType.AVG and not (t.dtype.is_floating_point or t.dtype.is_complex):
         raise ValueError(f"vk process group: AVG needs a floating-point tensor, not {t.dtype}")
     if op == ReduceOp.RedOpType.PREMUL_SUM:
         return False
-    fn = getattr(t, name)
-    for q in [1 - rank] + list(range(2, world)):
-        fn(part(q))
+    if rank <= 1:
+        fn = getattr(t, name)
+        for q in [1 - rank] + list(range(2, world)):
+            fn(part(q))
+    else:
+        acc = part(0)
+        for q in range(1, rank):
+            getattr(acc, name)(part(q))
+        fn = getattr(t, name)
+        fn(acc)
+        for q in range(rank + 1, world):
+            fn(part(q))
     if op == ReduceOp.RedOpType.AVG:
         t.div_(world)
     return True

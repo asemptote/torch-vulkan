@@ -331,6 +331,72 @@ def test_processes(transport, world, asynchronous, tmp_path):
     assert fails == [""] * world, "\n".join(f"rank {r}: {f}" for r, f in enumerate(fails) if f)
 
 
+def _bits(a):
+    """``a``'s bytes, for comparing results bit for bit (-0.0 against 0.0
+    included, which ``torch.equal`` calls equal)."""
+    return a.detach().cpu().contiguous().reshape(-1).view(torch.uint8)
+
+
+def _rank_order_worker(rank, world, store_uri, result_dir, asynchronous):
+    """Every rank's all-reduce must give the bits of the rank-order
+    reduction, ranks 2 and 3 included (which sum in place through rank 0's
+    received values, docs/log/M259), with the communication thread and
+    without it."""
+    os.environ["TORCH_VK_DIST_TRANSPORT"] = "shm"
+    os.environ["TORCH_VK_DIST_ASYNC"] = "1" if asynchronous else "0"
+    fail = []
+    try:
+        import torch_vulkan  # noqa: F401
+
+        dist.init_process_group("vk", init_method=store_uri, rank=rank, world_size=world)
+        cases = [(torch.float32, op) for op in ("sum", "avg", "product")]
+        cases += [(torch.int32, op) for op in ("sum", "product", "bxor")]
+        cases += [(torch.complex64, "sum")]
+        if _native_float64():
+            cases += [(torch.float64, "sum")]
+        for dtype, op in cases:
+            for n in (1, 4099, 1 << 18):
+                parts = [_data(r, n, dtype, seed=7).to("vk") for r in range(world)]
+                if op == "product" and dtype.is_floating_point:
+                    parts = [p * 0.25 + 1 for p in parts]
+                t = parts[rank].clone()
+                dist.all_reduce(t, op=_OPS[op])
+                if not torch.equal(_bits(t), _bits(_ref(parts, op))):
+                    fail.append(f"rank {rank}: all_reduce {op} {dtype} n={n}")
+        # two buckets in flight, then the same tensor again
+        a = _data(rank, 5000, torch.float32, seed=8).to("vk")
+        b = a.clone()
+        ws = [dist.all_reduce(a, async_op=True), dist.all_reduce(b, async_op=True)]
+        for w in ws:
+            w.wait()
+        dist.all_reduce(a)
+        ref = _ref([_data(r, 5000, torch.float32, seed=8).to("vk") for r in range(world)], "sum")
+        if not torch.equal(_bits(b), _bits(ref)) or not torch.equal(
+                _bits(a), _bits(_ref([ref] * world, "sum"))):
+            fail.append(f"rank {rank}: all_reduce in flight")
+        dist.barrier()
+        dist.destroy_process_group()
+    except Exception:
+        fail.append(traceback.format_exc())
+    with open(os.path.join(result_dir, f"rank{rank}.txt"), "w") as f:
+        f.write("\n".join(fail))
+
+
+def _native_float64():
+    import torch_vulkan._kernels as k
+
+    return k._native_has_float64()
+
+
+@pytest.mark.parametrize("world,asynchronous", [(3, True), (3, False), (4, True), (4, False)])
+def test_rank_order_on_every_rank(world, asynchronous, tmp_path):
+    store = tmp_path / "store"
+    mp.spawn(_rank_order_worker, args=(world, store.as_uri(), str(tmp_path), asynchronous),
+             nprocs=world)
+    fails = [(tmp_path / f"rank{r}.txt").read_text() for r in range(world)]
+    assert fails == [""] * world, "\n".join(f for f in fails if f)
+
+
 def _lost_peer_worker(rank, world, store_uri, result_dir, case, flags):
     """Rank 1 is late to an all-reduce ("late"), exits before making it
     ("lost"), or exits after DDP's set-up, so that rank 0's backward
