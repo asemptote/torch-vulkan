@@ -1068,24 +1068,14 @@ at::Tensor block_t_gemm(const at::Tensor& v_in, const at::Tensor& tau_panel) {
 }
 
 struct GeqrfParams {
-  uint64_t a, tau, part, refl;
+  uint64_t a, tau, part;
   uint32_t rows, ld, sa, k, b, j, groups, ntau, chunks, pgroups;
   uint64_t pnorm, prow;
 };
-static_assert(sizeof(GeqrfParams) == 88, "must match shaders/geqrf.slang");
-
-// The QR panel with a dispatch per column (START, then STEP; M181) rather
-// than two (DOT and UPD). TORCH_VK_QR_STEP=0 takes the latter.
-bool qr_one_dispatch() {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_QR_STEP");
-    return e == nullptr || std::string(e) != "0";
-  }();
-  return on;
-}
+static_assert(sizeof(GeqrfParams) == 80, "must match shaders/geqrf.slang");
 constexpr int64_t kGeqrfRows = 256;  // RW in shaders/geqrf.slang
 
-// The QR panel's DOT and UPD on at most this many workgroups per matrix,
+// The QR panel's START and STEP on at most this many workgroups per matrix,
 // each taking as many chunks of kGeqrfRows rows as that needs (M180): every
 // workgroup forms the column's reflector from all of its rows and adds up
 // every workgroup's partial sums, so on a workgroup per 256 rows a panel's
@@ -1109,8 +1099,8 @@ bool qr_small(int64_t m, int64_t n) {
 }
 
 // In-place geqrf of a3 [B, m, n]; returns tau [B, min(m, n)]. Each panel is
-// factored over many workgroups, two dispatches per column
-// (shaders/geqrf.slang); the rest of the matrix is updated by block
+// factored over many workgroups, START and then a dispatch per column
+// (shaders/geqrf.slang; M181); the rest of the matrix is updated by block
 // reflectors and GEMMs.
 at::Tensor geqrf_inplace(const at::Tensor& a3) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
@@ -1144,12 +1134,10 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   at::Tensor part = at::empty({B, 2, groups, kBlock}, a3.options());
   at::Tensor pnorm = at::empty({B, 2, groups, 2}, a3.options().dtype(c10::toRealValueType(a3.scalar_type())));
   at::Tensor prow = at::empty({B, 2, kBlock}, a3.options());
-  at::Tensor refl = at::empty({B, 4}, a3.options());
   GeqrfParams g{};
   g.a = gpu_address(a3);
   g.tau = gpu_address(tau);
   g.part = gpu_address(part);
-  g.refl = gpu_address(refl);
   g.pnorm = gpu_address(pnorm);
   g.prow = gpu_address(prow);
   g.rows = static_cast<uint32_t>(m);
@@ -1168,23 +1156,14 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
       g.chunks = static_cast<uint32_t>(chunks);
       return static_cast<uint32_t>((m - j + kGeqrfRows * chunks - 1) / (kGeqrfRows * chunks));
     };
-    if (qr_one_dispatch()) {
-      g.j = static_cast<uint32_t>(k);
-      uint32_t gx = grid(k);
-      dispatch(kernel, {op::GEQRF_START}, g, gx, bz);
-      for (int64_t j = k; j < k + b; ++j) {
-        g.j = static_cast<uint32_t>(j);
-        g.pgroups = gx;
-        gx = grid(j);
-        dispatch(kernel, {op::GEQRF_STEP}, g, gx, bz);
-      }
-    } else {
-      for (int64_t j = k; j < k + b; ++j) {
-        g.j = static_cast<uint32_t>(j);
-        uint32_t gx = grid(j);
-        dispatch(kernel, {op::GEQRF_DOT}, g, gx, bz);
-        dispatch(kernel, {op::GEQRF_UPD}, g, gx, bz);
-      }
+    g.j = static_cast<uint32_t>(k);
+    uint32_t gx = grid(k);
+    dispatch(kernel, {op::GEQRF_START}, g, gx, bz);
+    for (int64_t j = k; j < k + b; ++j) {
+      g.j = static_cast<uint32_t>(j);
+      g.pgroups = gx;
+      gx = grid(j);
+      dispatch(kernel, {op::GEQRF_STEP}, g, gx, bz);
     }
     if (k + b < n) {
       // A2 <- H^H A2 = A2 - V T^H (V^H A2)

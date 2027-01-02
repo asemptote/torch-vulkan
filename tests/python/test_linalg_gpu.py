@@ -667,20 +667,17 @@ def test_forced_routes(switch, value, sel):
 
 
 @pytest.mark.parametrize("switches", [{"TORCH_VK_QR_GROUPS": "1"},
-                                      {"TORCH_VK_QR_STEP": "0"},
-                                      {"TORCH_VK_QR_STEP": "0", "TORCH_VK_QR_GROUPS": "1"},
                                       {"TORCH_VK_QR_SMALL": "0"}],
-                         ids=["one_group", "two_dispatches", "two_dispatches_one_group", "small_by_panels"])
+                         ids=["one_group", "small_by_panels"])
 def test_qr_panel_routes(switches):
     # (developer switches: the QR panel on one workgroup per matrix, taking
-    # every chunk of 256 rows (M180), and with two dispatches per column, DOT
-    # and UPD, rather than one (M181); small matrices by the panels instead
+    # every chunk of 256 rows (M180); small matrices by the panels instead
     # of SMALL (M228); the QR tests above in a fresh process)
     import os
     import subprocess
     import sys
 
-    if any(k in os.environ for k in ("TORCH_VK_QR_GROUPS", "TORCH_VK_QR_STEP", "TORCH_VK_QR_SMALL")):
+    if any(k in os.environ for k in ("TORCH_VK_QR_GROUPS", "TORCH_VK_QR_SMALL")):
         pytest.skip("a QR switch is set: the tests above take that route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
                           "test_qr_family or test_qr_small or test_qr_subnormal or test_lstsq"],
