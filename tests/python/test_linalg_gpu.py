@@ -561,6 +561,7 @@ def test_lstsq_gels(dtype, shape, rhs):
     assert got.rank.numel() == 0 and got.singular_values.numel() == 0
 
 
+@pytest.mark.float64
 @pytest.mark.parametrize("driver", ["gels", "gelsy", "gelsd", "gelss"])
 @pytest.mark.parametrize("shape", [(6, 4), (4, 4), (4, 6), (3, 6, 4)])
 def test_lstsq_vector_rhs_shapes(driver, shape):
