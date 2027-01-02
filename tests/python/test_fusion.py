@@ -198,12 +198,13 @@ def test_opcodes():
     assert codes["UNARY_NEG"] == 0 and "BINARY_GELU_TANH_BACKWARD" in codes and "COMPARE_GT" in codes
 
 
-def test_kernel_takes_every_op_the_pass_makes():
-    # (shaders/_fused.slang compiles in only the ops the pass's table names)
-    import re
+# The kernel's source, where the tests run from a source tree. An installed
+# wheel's test run (the release's Termux job) has no crates/: the ops the
+# pass makes stand in for the kernel's cases there.
+FUSED_SOURCE = ROOT / "crates/vkcore/shaders/_fused.slang"
 
-    source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
-    cases = set(re.findall(r"(?:case |_CASE\(|X\()((?:UNARY|BINARY|COMPARE)_\w+)[:)]", source))
+
+def _pass_ops():
     made = set()
     x = torch.fx.Node.__new__(torch.fx.Node)  # (a stand-in operand)
     for op, spec in _fusion._OPS.items():
@@ -214,14 +215,24 @@ def test_kernel_takes_every_op_the_pass_makes():
                 continue
             if r is not None and r[1] is not None:
                 made.add(r[1])
-    assert made and made <= cases, made - cases
+    return made
 
 
 def _kernel_cases(prefix):
     import re
 
-    source = (ROOT / "crates/vkcore/shaders/_fused.slang").read_text(encoding="utf-8")
+    if not FUSED_SOURCE.is_file():
+        return sorted(op for op in _pass_ops() if op.startswith(prefix + "_"))
+    source = FUSED_SOURCE.read_text(encoding="utf-8")
     return sorted(set(re.findall(r"(?:case |_CASE\(|X\()(" + prefix + r"_\w+)[:)]", source)))
+
+
+@pytest.mark.skipif(not FUSED_SOURCE.is_file(), reason="needs the source tree (the kernel's source)")
+def test_kernel_takes_every_op_the_pass_makes():
+    # (shaders/_fused.slang compiles in only the ops the pass's table names)
+    made = _pass_ops()
+    cases = set(_kernel_cases("UNARY") + _kernel_cases("BINARY") + _kernel_cases("COMPARE"))
+    assert made and made <= cases, made - cases
 
 
 @pytest.mark.parametrize("name", _kernel_cases("UNARY") + _kernel_cases("BINARY"))
