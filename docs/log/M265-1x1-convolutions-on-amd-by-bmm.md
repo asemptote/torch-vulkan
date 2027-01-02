@@ -60,14 +60,48 @@ broadcast product against 25.2 with the weight repeated
 (`TORCH_VK_CONV1X1_BMM=1`, `TORCH_VK_BCAST_BMM=0`), bfloat16 24.2 against
 28.0.
 
+## On the 680M
+
+Quiet runs (no build running, CPU under 20% busy), the same build with
+`TORCH_VK_CONV1X1_BMM=0` (the columns route) against the default, batch 8
+at 224². Before and after the timings, the fast-memory probe of M266 copied
+at 59-62 GB/s with up to 768 MB held, so none of them ran past that cliff.
+
+MobileNetV2's training step, three rounds, the two settings alternated, ms:
+
+| | columns route | this route |
+|---|---|---|
+| bfloat16 | 86.8, 79.7, 85.3 | 75.0, 69.6, 69.8 |
+| float32 | 135.3, 114.9, 100.0 | 101.2, 86.4, 116.3 |
+
+bfloat16 is 14% faster in every round. float32 varies more between runs
+either way; its best times are 100.0 against 86.4 ms and its medians 114.9
+against 101.2, about 13% faster. Built before this change (with the columns
+route), the same step took 108.0 and 108.1 ms, against 93.3 and 92.6 for
+this build, in alternated runs.
+
+The gradients of the network's 1 × 1 layers, summed (each distinct shape
+once), ms:
+
+| | input gradient, columns | this route | weight gradient, columns | this route |
+|---|--:|--:|--:|--:|
+| float32 | 10.40 | 6.19 | 8.71 | 8.47 |
+| bfloat16 | 9.31 | 6.63 | 8.89 | 9.53 |
+
+The input gradient goes through the forward with the transposed weight and
+gains with it, 1.4 to 1.7 times. The weight gradient does not change route
+here (it was already M94's product summed over the batch); its differences
+are noise between runs.
+
 ## Tests
 
 With `TORCH_VK_CONV1X1_BMM=1` forced: `test_nn.py -k conv` and
 `every_kernel_builds` on llvmpipe under `TORCH_VK_VALIDATE=1`, and on the
-HD 530. Results in the pull request.
+HD 530. On the 680M: `every_kernel_builds` under `TORCH_VK_VALIDATE=1`,
+`test_nn.py -k conv` with the route off and on (246 passed both ways), and
+the whole suite with the defaults. Results in the pull request.
 
 ## Left
 
-The 680M's timings of the gradients, its suite and MobileNetV2's step wait
-until local GPU runs resume; the threshold (196) comes from the forward
-alone.
+The threshold (196) comes from the forward alone; at 7 × 7 the two routes
+are within noise of each other, so it was not revisited with the gradients.
