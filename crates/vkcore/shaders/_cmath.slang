@@ -16,6 +16,30 @@ bool c_finite(S x) { return !isinf(x) && !isnan(x); }
 C c_i_times(C z) { return C(-z.y, z.x); }    // i z
 C c_neg_i_times(C z) { return C(z.y, -z.x); }  // -i z
 
+// Magnitudes whose squares stay normal, for the formulas below that square
+// the parts.
+#if defined(FMATH_F64)
+#define C_SQ_SMALL LIT(1e-150)
+#define C_SQ_BIG LIT(1e150)
+#else
+#define C_SQ_SMALL LIT(1e-18)
+#define C_SQ_BIG LIT(1e18)
+#endif
+
+// x^2 + y^2 - 1 without the cancellation near the unit circle: the squares
+// as exact pairs (fma), their high parts and -1 summed exactly (two_sum),
+// then the low parts. About 2^-100 absolute in double (M300).
+S c_abs2m1(S x, S y)
+{
+    S hx = x * x, lx = fma(x, x, -hx);
+    S hy = y * y, ly = fma(y, y, -hy);
+    S s1 = hx - S(1), b1 = s1 - hx;
+    S e1 = (hx - (s1 - b1)) + (S(-1) - b1);
+    S s2 = s1 + hy, b2 = s2 - s1;
+    S e2 = (s1 - (s2 - b2)) + (hy - b2);
+    return s2 + (((e1 + e2) + lx) + ly);
+}
+
 C c_exp(C z)
 {
     if (isinf(z.x) && !c_finite(z.y))  // e^(-inf + i inf/nan) = 0, e^(+inf + i inf/nan) = inf + i nan
@@ -26,9 +50,14 @@ C c_exp(C z)
     return C(e * m_cos(z.y), e * m_sin(z.y));
 }
 
+// log|z| near |z| = 1 as log1p(x^2 + y^2 - 1) / 2: log of a rounded |z|
+// lost all relative accuracy there (M300).
 C c_log(C z)
 {
-    return C(m_log(cabs(z)), m_atan2(z.y, z.x));
+    S x = abs(z.x), y = abs(z.y);
+    S h = x * x + y * y;
+    S re = (h >= S(0.5) && h <= S(2)) ? S(0.5) * m_log1p(c_abs2m1(x, y)) : m_log(cabs(z));
+    return C(re, m_atan2(z.y, z.x));
 }
 
 C c_sqrt(C z)
@@ -142,8 +171,12 @@ C c_asinh(C z)
         w = C(LIT(0.6931471805599453) + m_log(cabs(C(x, y))), m_atan2(y, x));
     else
     {
-        C v = C(x, y);
-        w = c_log(v + c_sqrt(cmul(v, v) + C(S(1), S(0))));
+        // Kahan: asinh z = -i asin(i z), and with u = i z, a = sqrt(1 - u) =
+        // sqrt(1 + y - ix), b = sqrt(1 + u) = sqrt(1 - y + ix),
+        // asin u = atan2(Re u, Re(a b)) + i asinh(Im(conj(a) b)). No
+        // log of a value near 1, so small z keeps its relative accuracy (M300).
+        C a = c_sqrt(C(S(1) + y, -x)), b = c_sqrt(C(S(1) - y, x));
+        w = C(m_asinh(a.x * b.y - a.y * b.x), m_atan2(y, a.x * b.x - a.y * b.y));
     }
     return C(c_copysign(w.x, z.x), c_copysign(w.y, z.y));
 }
@@ -164,9 +197,12 @@ C c_acosh(C z)
     }
     if (isnan(x) || isnan(y))
         return C(m_nan(), m_nan());
-    if (max(abs(x), abs(y)) > LIT(1e8))
+    if (max(abs(x), abs(y)) > C_SQ_BIG)
         return C(LIT(0.6931471805599453) + m_log(cabs(z)), m_atan2(y, x));
-    C w = c_log(z + cmul(c_sqrt(z + C(S(1), S(0))), c_sqrt(z - C(S(1), S(0)))));
+    // Kahan: with a = sqrt(z - 1), b = sqrt(z + 1),
+    // acosh z = asinh(Re(conj(a) b)) + 2i atan2(Im a, Re b) (M300)
+    C a = c_sqrt(C(x - S(1), y)), b = c_sqrt(C(x + S(1), y));
+    C w = C(m_asinh(a.x * b.x + a.y * b.y), S(2) * m_atan2(a.y, b.x));
     return C(abs(w.x), c_copysign(abs(w.y), y));
 }
 
@@ -183,16 +219,43 @@ C c_atanh(C z)
         S h = cabs(z);
         return C((x / h) / h, c_copysign(LIT(1.5707963267948966), y));
     }
-    return S(0.5) * (c_log1p(z) - c_log1p(-z));
+    // On x >= 0 (atanh(-z) = -atanh(z)): Re = log1p(4x / ((1 - x)^2 + y^2)) / 4,
+    // Im = atan2(2y, 1 - x^2 - y^2) / 2, with 1 - x^2 - y^2 from c_abs2m1. The
+    // difference of two log1p's lost small x against y, and near |z| = 1 (M300).
+    S ax = abs(x), ay = abs(y);
+    S re;
+    if (ax == S(1) && ay < C_SQ_SMALL && ay > S(0))  // (y^2 underflows: log(4 / y^2) / 4)
+        re = S(0.5) * (LIT(0.6931471805599453) - m_log(ay));
+    else
+    {
+        S u = S(1) - ax;
+        S t = S(4) * ax / (u * u + ay * ay);
+        // (log1p t = log t to working precision above 1e30; float's log1p32
+        // overflowed its split of t from about 8e34)
+        re = S(0.25) * (t > LIT(1e30) ? m_log(t) : m_log1p(t));
+    }
+    S d = -c_abs2m1(ax, ay);
+    if (d == S(0))
+        d = S(0);  // (+0: atanh(1 + i0) = inf + i0)
+    return C(c_copysign(re, x), S(0.5) * m_atan2(S(2) * y, d));
 }
 
 C c_asin(C z) { return c_neg_i_times(c_asinh(c_i_times(z))); }  // asin z = -i asinh(i z)
 C c_atan(C z) { return c_neg_i_times(c_atanh(c_i_times(z))); }  // atan z = -i atanh(i z)
 
+// Kahan: with a = sqrt(1 - z), b = sqrt(1 + z),
+// acos z = 2 atan2(Re a, Re b) + i asinh(Im(conj(b) a)); pi/2 - asin z
+// lost the real part near z = 1 (M300). Infinite, NaN and huge z keep it.
 C c_acos(C z)
 {
-    C a = c_asin(z);
-    return C(LIT(1.5707963267948966) - a.x, -a.y);
+    S x = z.x, y = z.y;
+    if (!c_finite(x) || !c_finite(y) || max(abs(x), abs(y)) > C_SQ_BIG)
+    {
+        C s = c_asin(z);
+        return C(LIT(1.5707963267948966) - s.x, -s.y);
+    }
+    C a = c_sqrt(C(S(1) - x, -y)), b = c_sqrt(C(S(1) + x, y));
+    return C(S(2) * m_atan2(a.x, b.x), m_asinh(b.x * a.y - b.y * a.x));
 }
 
 C c_pow(C a, C b)
