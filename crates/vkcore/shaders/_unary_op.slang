@@ -60,15 +60,15 @@ T unary_op(int op, T x)
     case UNARY_FRAC: return x - trunc(x);
     case UNARY_EXP: return m_exp_cr(x);  // (correctly rounded, #54)
     case UNARY_LOG: return m_log_cr(x);
-    case UNARY_SIN: return m_sin(x);
-    case UNARY_COS: return m_cos(x);
+    case UNARY_SIN: return m_trig_cr(x, 0);  // (float32 correctly rounded, M213)
+    case UNARY_COS: return m_trig_cr(x, 1);
     case UNARY_SIGMOID: return m_sigmoid(x);
     case UNARY_EXP2: return m_exp2_cr(x);
     case UNARY_LOG2: return m_log2_cr(x);
     case UNARY_TAN: return m_tan(x);
     case UNARY_ASIN: return m_asin(x);
     case UNARY_ACOS: return m_acos(x);
-    case UNARY_ATAN: return m_atan(x);
+    case UNARY_ATAN: return m_atan_cr(x);  // (float32 correctly rounded, M216)
     case UNARY_ASINH: return m_ahyp_cr(x, 0);  // (float32 correctly rounded, M212)
     case UNARY_ACOSH: return m_ahyp_cr(x, 1);
     case UNARY_ATANH: return m_ahyp_cr(x, 2);

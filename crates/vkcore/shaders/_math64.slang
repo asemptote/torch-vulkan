@@ -272,7 +272,8 @@ double sin64(double x)
     int q;
     double r = reduce_pio2(x, q);
     double v = (q & 1) == 0 ? sin_poly(r) : cos_poly(r);
-    return (q & 2) == 0 ? v : -v;
+    v = (q & 2) == 0 ? v : -v;
+    return x == 0.0 ? x : v;  // (sin -0 = -0)
 }
 
 double cos64(double x)
@@ -290,7 +291,8 @@ double tan64(double x)
     int q;
     double r = reduce_pio2(x, q);
     double s = sin_poly(r), c = cos_poly(r);
-    return (q & 1) == 0 ? s / c : -c / s;
+    double t = (q & 1) == 0 ? s / c : -c / s;
+    return x == 0.0 ? x : t;  // (tan -0 = -0)
 }
 
 double tanh64(double x)
@@ -300,7 +302,7 @@ double tanh64(double x)
     if (ax > 22.0l) return x > 0.0l ? 1.0l : -1.0l;
     double t = expm1_64(2.0l * ax);
     double r = t / (t + 2.0l);
-    return x < 0.0l ? -r : r;
+    return x == 0.0l ? x : x < 0.0l ? -r : r;  // (tanh -0 = -0)
 }
 
 double sigmoid64(double x)

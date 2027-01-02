@@ -54,6 +54,31 @@ def f32_tolerance(name, dtype):
     return dict(rtol=2e-6, atol=1e-6)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("name", ["sin", "cos", "tan"])
+def test_trig_signed_zero(name, dtype):
+    """sin(-0) = tan(-0) = -0, as IEEE and the CPU (the reduction's x - 0 pi/2 was +0, M214)."""
+    x = torch.tensor([0.0, -0.0], dtype=dtype)
+    op = getattr(torch, name)
+    with on_gpu():
+        got = op(x.to("vk")).cpu()
+    want = op(x)
+    assert torch.equal(got, want) and torch.equal(got.signbit(), want.signbit()), (got, want)
+
+
+@pytest.mark.parametrize("name", ["sin", "cos", "tan"])
+def test_trig_signed_zero_backward(name):
+    """The gradients at +-0 carry the CPU's signs too (cos' is -sin, M214)."""
+    def grad(device):
+        x = torch.tensor([0.0, -0.0, 0.0, -0.0], device=device, requires_grad=True)
+        getattr(torch, name)(x).backward(torch.tensor([1.0, 1.0, -1.0, -1.0], device=device))
+        return x.grad.cpu()
+    with on_gpu():
+        got = grad("vk")
+    want = grad("cpu")
+    assert torch.equal(got, want) and torch.equal(got.signbit(), want.signbit()), (got, want)
+
+
 @pytest.mark.parametrize("name", ["neg", "abs", "sqrt", "exp"])
 def test_unary_inplace_on_view(name):
     x = make((8, 8), torch.float32, positive=True)
@@ -625,11 +650,12 @@ ops = {
     "gelu": lambda a, b: torch.nn.functional.gelu(a),
     "silu": lambda a, b: torch.nn.functional.silu(a),
     "hardtanh": lambda a, b: torch.nn.functional.hardtanh(a, -0.5, 2.0),
+    "hardtanh_backward": lambda a, b: torch.ops.aten.hardtanh_backward(a, b, 0.0, 6.0),
     "clone": lambda a, b: a.clone(),
 }
 g = torch.Generator().manual_seed(243)
 special = torch.tensor([0.0, -0.0, float("inf"), -float("inf"), float("nan"), 65504.0, 6e-8, 1e-40])
-bits = lambda t: t.cpu().view(torch.int16)
+bits = lambda t: t.cpu().view(torch.int16 if t.element_size() == 2 else torch.int32)
 strided = lambda t: torch.empty(t.numel(), 2, dtype=t.dtype, device=t.device)[:, 0].copy_(t)
 for n in [4, 12, 1001, 4096, 4100]:
     x, y = (torch.cat([special, torch.randn(n + 1, generator=g) * 3])[:n + 1].to(dtype) for _ in range(2))
@@ -655,10 +681,42 @@ def test_16bit_vectors_and_strided_agree(dtype):
     if not tv._native.capabilities() & _HALF16[dtype]:
         pytest.skip("no 16-bit storage kernels for this dtype on this device")
     out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, str(dtype)[6:]], capture_output=True, text=True,
-                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_TRACE="1"), timeout=600)
+                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_VEC16W="0", TORCH_VK_TRACE="1"),
+                         timeout=600)
     assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
     label = "f16" if dtype == torch.float16 else "bf16"
     assert f"unary_{label}v" in out.stderr and f"binary_{label}v" in out.stderr and "move_b16" in out.stderr
+
+
+@pytest.mark.parametrize("dtype", list(_HALF16), ids=str)
+def test_16bit_eight_values_and_strided_agree(dtype):
+    # The same with eight 16-bit values per 16-byte access (f16w, bf16w,
+    # M264; on by default on Intel, TORCH_VK_VEC16W=1 turns them on where the
+    # four-value kernels are): lengths that are multiples of 8, 16-byte
+    # aligned, the same bits as the one-value kernels
+    if not tv._native.capabilities() & _HALF16[dtype]:
+        pytest.skip("no 16-bit storage kernels for this dtype on this device")
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
+    out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, str(dtype)[6:]], capture_output=True, text=True,
+                         env=dict(os.environ, TORCH_VK_VEC16="1", TORCH_VK_VEC16W="1", TORCH_VK_TRACE="1"),
+                         timeout=600)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
+    label = "f16" if dtype == torch.float16 else "bf16"
+    assert f"unary_{label}w" in out.stderr and f"binary_{label}w" in out.stderr
+
+
+def test_float32_vectors_and_strided_agree():
+    # Contiguous float32 unary and binary ops whose length is a multiple of 4
+    # and whose operands are 16-byte aligned run four values per access
+    # (f32v, M264; on by default on Intel, TORCH_VK_VEC32=1 turns them on on
+    # every GPU), with the bits of the one-value kernels, NaN included
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
+    out = subprocess.run([sys.executable, "-c", VECTOR16_SCRIPT, "float32"], capture_output=True, text=True,
+                         env=dict(os.environ, TORCH_VK_VEC32="1", TORCH_VK_TRACE="1"), timeout=600)
+    assert out.returncode == 0 and out.stdout.strip().endswith("ok"), out.stdout[-2000:] + out.stderr[-3000:]
+    assert "unary_f32v" in out.stderr and "binary_f32v" in out.stderr
 
 
 _MIXED_OPS = {

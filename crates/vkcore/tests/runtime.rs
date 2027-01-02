@@ -449,10 +449,14 @@ fn every_kernel_builds() -> Result<()> {
 
 /// workgroup_bytes counts what the validation layer counts: the
 /// cooperative-matrix products' large tiles (M207), as the layer reported
-/// them on a 32 KiB GPU (the Radeon 680M).
+/// them on a 32 KiB GPU (the Radeon 680M); and gemmsg's instances declare
+/// only their own lanes' block (M249).
 #[test]
 fn workgroup_bytes_of_large_tiles() -> Result<()> {
-    for (name, want) in [("gemmcm_f16_l", 38912), ("convcm_f16_l", 38912), ("convcmw_f16_l", 35328)] {
+    // (and gemmsg's instances, each its own lanes' block: M249)
+    for (name, want) in [("gemmcm_f16_l", 38912), ("convcm_f16_l", 38912), ("convcmw_f16_l", 35328), ("gemmsg_f32_l8", 1024),
+                         ("gemmsg_f32_l16", 4096), ("gemmsg_f32_l32", 16384), ("gemmsg_bf16_l16", 4096), ("gemmsg_f64_l8", 2048),
+                         ("gemmsg_f64_l32", 16384)] {
         let (_, spirv) = vkcore::kernels::SPIRV.iter().find(|(n, _)| *n == name).expect("kernel");
         let words = ash::util::read_spv(&mut std::io::Cursor::new(*spirv))?;
         assert_eq!(vkcore::kernels::workgroup_bytes(&words), want, "{name}");
