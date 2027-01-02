@@ -132,6 +132,42 @@ def _reduce(parts, op, world):
     return acc
 
 
+_IN_PLACE = {
+    ReduceOp.RedOpType.SUM: "add_",
+    ReduceOp.RedOpType.AVG: "add_",
+    ReduceOp.RedOpType.PRODUCT: "mul_",
+    ReduceOp.RedOpType.BAND: "bitwise_and_",
+    ReduceOp.RedOpType.BOR: "bitwise_or_",
+    ReduceOp.RedOpType.BXOR: "bitwise_xor_",
+}
+
+
+def _reduce_in_place(t, got, op, rank, world):
+    """The reduction of ``_reduce`` written straight into ``t`` (rank
+    ``rank``'s own values), one device pass fewer: (p0 + p1) + p2 + ... in
+    rank order, where rank 0 and rank 1 hold p0 or p1 and the first
+    operation is commutative (IEEE addition and multiplication, and the
+    bitwise operations, give the same bits either way round), so t op= the
+    other of the two, then t op= p2, p3, ... Returns False where this does
+    not apply: other ranks, 16-bit floats (which accumulate in float32),
+    bool, and MIN and MAX (whose choice between -0 and +0 may depend on
+    the order of the arguments)."""
+    op = _red_op(op)
+    name = _IN_PLACE.get(op)
+    if name is None or rank > 1 or t.dtype in _FLOAT16 or t.dtype == torch.bool:
+        return False
+    if op == ReduceOp.RedOpType.AVG and not (t.dtype.is_floating_point or t.dtype.is_complex):
+        raise ValueError(f"vk process group: AVG needs a floating-point tensor, not {t.dtype}")
+    if op == ReduceOp.RedOpType.PREMUL_SUM:
+        return False
+    fn = getattr(t, name)
+    for q in [1 - rank] + list(range(2, world)):
+        fn(_from_bytes(got[q], t).to(t.device))
+    if op == ReduceOp.RedOpType.AVG:
+        t.div_(world)
+    return True
+
+
 # ---------------------------------------------------------------- transports
 #
 # A transport moves bytes (CPU uint8 tensors) and nothing else. Every rank
@@ -499,8 +535,9 @@ class VkProcessGroup(dist.ProcessGroup):
 
     def _allreduce_now(self, tensors, op):
         for t in tensors:
-            parts = self._parts(t, self._transport.allgather(_to_bytes(t)))
-            t.copy_(_reduce(parts, op, self._world))
+            got = self._transport.allgather(_to_bytes(t))
+            if not _reduce_in_place(t, got, op, self._rank, self._world):
+                t.copy_(_reduce(self._parts(t, got), op, self._world))
         return tensors
 
     def _allgather_now(self, outs, t):
