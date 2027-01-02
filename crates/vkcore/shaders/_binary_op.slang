@@ -165,7 +165,7 @@ T binary_op(int op, T a, T b)
     case BINARY_FMAX: return isnan(a) ? b : (isnan(b) ? a : max(a, b));
     case BINARY_FMIN: return isnan(a) ? b : (isnan(b) ? a : min(a, b));
     case BINARY_POW: return m_pow(a, b);
-    case BINARY_ATAN2: return m_atan2(a, b);
+    case BINARY_ATAN2: return m_atan2_cr(a, b);  // (float32 correctly rounded, M218)
     case BINARY_LOGADDEXP: {
         if (isinf(a) && a == b) return a;
         return max(a, b) + m_log1p(m_exp(-abs(a - b)));

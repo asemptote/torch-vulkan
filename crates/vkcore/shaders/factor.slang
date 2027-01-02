@@ -50,7 +50,8 @@
 //               piv, and B at aux (rows x cols, row stride cols): a
 //               workgroup per matrix (gid.y) and 256 / b of B's columns
 //               (gid.x; b = rows' next power of two), a thread per (row,
-//               column), the columns in shared memory
+//               column), the columns in shared memory; with UPPER the
+//               adjoint, X = P L^{-H} U^{-H} B
 //   LDL         Bunch-Kaufman LDL^T (LDL^H with UPPER = hermitian) of the
 //               rows x rows matrix's lower triangle in place, as LAPACK's
 //               sytf2 / hetf2 (lower): 1-based pivots into piv, negative
@@ -763,6 +764,46 @@ void eig_rows(uint t, uint pair, uint z)
 
 // ---------------------------------------------------------------- small LU solves
 
+// LU_SOLVE's adjoint (M231): A^H = U^H L^H P^T, so U^H Z = B forward,
+// L^H W = Z backward, X = P W (the interchanges in reverse), on B's columns
+// in shared memory as lu_solve_small. U^H's and L^H's entries are U's and
+// L's transposed and conjugated: rows of the factors, read along r.
+void lu_solve_small_adjoint(T* a, uint z, uint n, uint k, uint r, uint c, uint rr, uint base, bool live, uint t)
+{
+    // U^H Z = B (U^H lower, not unit): z_j by every thread of its column
+    // (as lu_solve_small's backward substitution), then the rows below it updated
+    for (uint j = 0; j < n; j++)
+    {
+        T zj = dv(sval[base + j], cj(a[j * p.ld + j]));
+        barrier();
+        if (live && r == j)
+            sval[t] = zj;
+        else if (live && r > j)
+            sval[t] = sval[t] - mul(cj(a[j * p.ld + rr]), zj);
+        barrier();
+    }
+    // L^H W = Z (L^H upper, unit): row j final, the rows above it updated
+    for (uint jj = 0; jj + 1 < n; jj++)
+    {
+        uint j = n - 1 - jj;
+        T wj = sval[base + j];
+        if (live && r < j)
+            sval[t] = sval[t] - mul(cj(a[j * p.ld + rr]), wj);
+        barrier();
+    }
+    // X = P W: the interchanges in reverse, a thread per column
+    if (r == 0 && c < k)
+        for (uint ii = 0; ii < n; ii++)
+        {
+            uint i = n - 1 - ii;
+            uint q = min(uint(p.piv[z * p.spiv + i] - 1), n - 1);
+            T tmp = sval[base + i];
+            sval[base + i] = sval[base + q];
+            sval[base + q] = tmp;
+        }
+    barrier();
+}
+
 // LU_SOLVE (#52 item 3): the interchanges, the forward and the backward
 // substitution in one dispatch, where lu_solve took a dispatch for the
 // interchanges and, for each triangle, a block inverse and a product.
@@ -776,6 +817,13 @@ void lu_solve_small(uint t, uint tile, uint z)
     uint rr = min(r, n - 1), cc = min(c, k - 1);  // (lavapipe loads before testing)
     sval[t] = live ? x[rr * k + cc] : ZERO;
     barrier();
+    if (UPPER != 0)
+    {
+        lu_solve_small_adjoint(a, z, n, k, r, c, rr, base, live, t);
+        if (live)
+            x[rr * k + cc] = sval[t];
+        return;
+    }
     // P^T B: the interchanges in order, a thread per column
     if (r == 0 && c < k)
         for (uint i = 0; i < n; i++)

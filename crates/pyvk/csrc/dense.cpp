@@ -945,6 +945,18 @@ bool lu_solve_small(int64_t n, int64_t k) {
   return on && n >= 1 && n <= kBlock && (n > 16 || k > 1 || amd);
 }
 
+// The adjoint solve (A^H X = B) by LU_SOLVE's adjoint mode where the
+// plain one takes LU_SOLVE (M231): one dispatch in place of the two block
+// inverses, their products and the interchanges, the route of solve's
+// backward. TORCH_VK_LU_SOLVE_ADJOINT=0 takes that route.
+bool lu_solve_adjoint_small() {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_LU_SOLVE_ADJOINT");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on;
+}
+
 // lu_solve's pieces: x [B, n, k] (contiguous) in place, from B to X.
 void lu_solve_into(const at::Tensor& lu3, const at::Tensor& piv, const at::Tensor& x, bool adjoint) {
   int64_t B = lu3.size(0), n = lu3.size(1), k = x.size(2);
@@ -952,9 +964,12 @@ void lu_solve_into(const at::Tensor& lu3, const at::Tensor& piv, const at::Tenso
   while (np < n) np <<= 1;
   int64_t tiles = (k + 256 / np - 1) / (256 / np);
   // (up to two workgroups per matrix: each reads all of L and U, and for
-  // more columns the block inverses' products were faster; B, a workgroup
+  // more columns the block inverses' products were faster: inv of 1024
+  // matrices on the HD 530 took 2 to 2.2 times as long with up to 16 in
+  // float32 from 24 to 64 rows, 1.2 to 1.9 in float64, M231; B, a workgroup
   // row each, can exceed A's batch when A broadcasts against B)
-  if (!adjoint && lu_solve_small(n, k) && B > 0 && B <= kMaxBatch && k > 0 && tiles <= 2) {
+  if ((!adjoint || lu_solve_adjoint_small()) && lu_solve_small(n, k) && B > 0 && B <= kMaxBatch && k > 0 &&
+      tiles <= 2) {
     at::Tensor lu = lu3.contiguous();
     at::Tensor pv = piv.contiguous();
     FactorParams p = params_for(lu);
@@ -964,7 +979,7 @@ void lu_solve_into(const at::Tensor& lu3, const at::Tensor& piv, const at::Tenso
     p.saux = static_cast<uint32_t>(n * k);
     p.cols = static_cast<uint32_t>(k);
     p.b = static_cast<uint32_t>(np);
-    factor(op::FACTOR_LU_SOLVE, p, B, x.scalar_type(), false, false, static_cast<uint32_t>(tiles));
+    factor(op::FACTOR_LU_SOLVE, p, B, x.scalar_type(), /*upper=*/adjoint, false, static_cast<uint32_t>(tiles));
     return;
   }
   if (!adjoint) {
@@ -3019,6 +3034,19 @@ bool eig_multishift(int64_t n) {
   return force >= 0 ? force == 1 : n >= 512;
 }
 
+// HESSENBERG and QR four matrices a workgroup, 64 lanes each (eig.slang's
+// HESS_PACKED, QR_PACKED: the same results) for 2 to 64 rows and at least
+// four matrices (a single matrix was up to a third slower packed on the
+// HD 530: 64 lanes instead of 256, and more barriers a step), else a
+// workgroup a matrix (TORCH_VK_EIG_PACKED=0: always; M229).
+bool eig_packed(int64_t n, int64_t batch) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_EIG_PACKED");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n >= 2 && n <= 64 && batch >= 4;
+}
+
 // The shifts a chain takes on an unreduced block of N rows (even; at most
 // N / 4, so that the chain fits its windows; TORCH_VK_EIG_SHIFTS caps it).
 int64_t eig_shift_count(int64_t N) {
@@ -3253,7 +3281,12 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
     }
     p.aux2 = 0;
   } else if (B > 0 && n > 0) {
-    dispatch(kernel, {op::EIG_HESSENBERG}, p, static_cast<uint32_t>(B));
+    if (eig_packed(n, B)) {
+      p.pad = static_cast<uint32_t>(B);  // (the batch)
+      dispatch(kernel, {op::EIG_HESS_PACKED}, p, static_cast<uint32_t>((B + 3) / 4));
+    } else {
+      dispatch(kernel, {op::EIG_HESSENBERG}, p, static_cast<uint32_t>(B));
+    }
   }
   if (B > 0 && n > 0 && eig_multishift(n)) {
     // (one matrix at a time: each pass's windows sized by its own blocks)
@@ -3264,8 +3297,14 @@ std::tuple<at::Tensor, at::Tensor> general_eig(const at::Tensor& a, bool want_ve
     // A few sweeps per dispatch keeps each dispatch short; QR needs ~2-3
     // sweeps per eigenvalue, 30 per eigenvalue at most.
     p.budget = 8;
+    const bool packed = eig_packed(n, B);
+    p.pad = static_cast<uint32_t>(B);  // (QR_PACKED's batch)
     for (int64_t round = 0; round < (30 * n) / 8 + 2; ++round) {
-      dispatch(kernel, {op::EIG_QR}, p, static_cast<uint32_t>(B));
+      if (packed) {
+        dispatch(kernel, {op::EIG_QR_PACKED}, p, static_cast<uint32_t>((B + 3) / 4));
+      } else {
+        dispatch(kernel, {op::EIG_QR}, p, static_cast<uint32_t>(B));
+      }
       if (at::lt(state.select(1, 0), 0).all().item<bool>()) {
         break;
       }
