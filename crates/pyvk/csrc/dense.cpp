@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <vector>
@@ -64,29 +65,67 @@ struct TriangleParams {
 };
 static_assert(sizeof(TriangleParams) == 64, "must match shaders/triangle.slang");
 
+// The environment switches of this file, each read once (by its caller's
+// static). An empty value counts as unset, as docs/api.md says of flags,
+// except where a caller gives env_int an `empty`.
+
+// The value of `name`; nullptr where it is unset or empty.
+const char* env_value(const char* name) {
+  const char* v = std::getenv(name);
+  return v != nullptr && *v != '\0' ? v : nullptr;
+}
+
+// Whether `name` is `value`.
+bool env_is(const char* name, const char* value) {
+  const char* v = env_value(name);
+  return v != nullptr && std::strcmp(v, value) == 0;
+}
+
+// -1 where `name` is unset or empty, 0 where it is "0", else 1.
+int env_switch(const char* name) {
+  const char* v = env_value(name);
+  return v == nullptr ? -1 : std::strcmp(v, "0") == 0 ? 0 : 1;
+}
+
+// `name` as an integer (std::atoll: 0 for text that is not one): `fallback`
+// where it is unset, and `empty` where it is empty.
+int64_t env_int(const char* name, int64_t fallback, int64_t empty) {
+  const char* v = std::getenv(name);
+  return v == nullptr ? fallback : *v == '\0' ? empty : std::atoll(v);
+}
+int64_t env_int(const char* name, int64_t fallback) {
+  return env_int(name, fallback, fallback);
+}
+
+// env_switch by number: -1 where `name` is unset or empty, 0 where it reads
+// as 0 (env_int: "00" and text too), else 1.
+int env_number_switch(const char* name) {
+  return env_value(name) == nullptr ? -1 : env_int(name, 0) != 0 ? 1 : 0;
+}
+
+// The size from which a route runs: `from` where `name` is unset or empty,
+// never where it is "0", and always for any other value.
+int64_t env_from(const char* name, int64_t from) {
+  int s = env_switch(name);
+  return s < 0 ? from : s == 0 ? std::numeric_limits<int64_t>::max() : int64_t(0);
+}
+
 // TORCH_VK_LINALG=cpu sends these ops to LAPACK on the CPU.
 bool linalg_on_cpu() {
-  static const bool cpu = [] {
-    const char* v = std::getenv("TORCH_VK_LINALG");
-    return v != nullptr && std::string(v) == "cpu";
-  }();
+  static const bool cpu = env_is("TORCH_VK_LINALG", "cpu");
   return cpu;
 }
 
-// Developer switches that force one route for every size, read once:
+// Developer switches that force one route for every size:
 // TORCH_VK_EIGH_QL (eigh by QL, not divide and conquer) and
 // TORCH_VK_SVD_JACOBI (svd by Jacobi, not bidiagonalisation); on for any
-// value but empty and 0, as docs/api.md says of flags.
-bool env_flag(const char* name) {
-  const char* v = std::getenv(name);
-  return v != nullptr && *v != 0 && std::string(v) != "0";
-}
+// value but empty and 0.
 bool force_eigh_ql() {
-  static const bool on = env_flag("TORCH_VK_EIGH_QL");
+  static const bool on = env_switch("TORCH_VK_EIGH_QL") == 1;
   return on;
 }
 bool force_svd_jacobi() {
-  static const bool on = env_flag("TORCH_VK_SVD_JACOBI");
+  static const bool on = env_switch("TORCH_VK_SVD_JACOBI") == 1;
   return on;
 }
 
@@ -115,12 +154,8 @@ constexpr int64_t kDenseElements = int64_t(1) << 30;
 // kDenseElements, or fewer with TORCH_VK_DENSE_ELEMENTS=n (for tests: the
 // pieces of M200 and M202 at small sizes; never more).
 int64_t dense_elements() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_DENSE_ELEMENTS");
-    int64_t v = env != nullptr && *env != '\0' ? std::atoll(env) : 0;
-    return v > 0 ? std::min(v, kDenseElements) : kDenseElements;
-  }();
-  return n;
+  static const int64_t v = env_int("TORCH_VK_DENSE_ELEMENTS", 0);
+  return v > 0 ? std::min(v, kDenseElements) : kDenseElements;
 }
 
 // Matrices per launch for matrices of `per` elements.
@@ -253,10 +288,7 @@ static_assert(sizeof(TrinvParams) == 40, "must match shaders/trinv.slang");
 // TRI_INV always.
 constexpr int64_t kTrinvWG = 64;  // WG in shaders/trinv.slang
 bool trinv_shared(at::ScalarType t, int64_t b, int64_t xs) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_TRI_INV_SHARED");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_TRI_INV_SHARED") != 0;
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   int64_t bytes = xs * static_cast<int64_t>(c10::elementSize(t));
   return on && (b <= 32 || amd) && (bytes <= 16384 || (bytes <= 32768 && has_feature(kFeatureShared32K)));
@@ -388,10 +420,7 @@ void trsv(const at::Tensor& t3, const at::Tensor& y, bool upper, bool unit) {
 // TORCH_VK_TRSM_FUSED=0: the general route's inverse and copy per block,
 // as before M188.
 bool trsm_fused() {
-  static const bool on = [] {
-    const char* env = std::getenv("TORCH_VK_TRSM_FUSED");
-    return env == nullptr || std::atoi(env) != 0;
-  }();
+  static const bool on = env_int("TORCH_VK_TRSM_FUSED", 1, /*empty=*/0) != 0;
   return on;
 }
 
@@ -453,10 +482,7 @@ void triangular_solve_inplace(const at::Tensor& t3_, const at::Tensor& y, bool u
 // piece, the routes of the whole batch. TORCH_VK_LU_WORK=n sets the units
 // on every device (0: no limit but the launch's).
 int64_t lu_launch_work() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_LU_WORK");
-    return env != nullptr && *env != '\0' ? std::atoll(env) : int64_t(-1);
-  }();
+  static const int64_t n = env_int("TORCH_VK_LU_WORK", -1);
   return n;
 }
 
@@ -650,8 +676,7 @@ int64_t default_panel_groups(int64_t batch) {
 }
 
 int64_t env_groups(const char* name) {
-  const char* e = std::getenv(name);
-  return e != nullptr && *e != '\0' ? std::max<int64_t>(std::atoll(e), 1) : 0;
+  return env_value(name) != nullptr ? std::max<int64_t>(env_int(name, 0), 1) : 0;
 }
 
 int64_t lu_groups(int64_t batch) {
@@ -665,10 +690,8 @@ int64_t lu_groups(int64_t batch) {
 // workgroups win on the taller panels. TORCH_VK_LU_PANEL_ROWS=n sets it
 // (0: a dispatch per column always), up to 256.
 int64_t lu_panel_rows() {
-  static const int64_t n = [] {
-    const char* env = std::getenv("TORCH_VK_LU_PANEL_ROWS");
-    return std::min<int64_t>(env != nullptr ? std::atoll(env) : kGetrfPanelRows, kGetrfPanelRows);
-  }();
+  static const int64_t n =
+      std::min<int64_t>(env_int("TORCH_VK_LU_PANEL_ROWS", kGetrfPanelRows, /*empty=*/0), kGetrfPanelRows);
   return n;
 }
 
@@ -679,10 +702,7 @@ int64_t lu_panel_rows() {
 // 64 x 64), SMALL on the AMD iGPU at every size measured. TORCH_VK_LU_SMALL=0
 // takes the panel route below.
 bool lu_small(int64_t batch, int64_t m, int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_LU_SMALL") != 0;
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4 || amd);
 }
@@ -713,11 +733,8 @@ static_assert(sizeof(GetrfSmallParams) == 48, "must match shaders/getrf_small.sl
 // rows and columns (more than 32: 16 columns a thread, which spill on the
 // HD 530); =tree as =1 with each pivot from SMALL's tree (tests).
 int lu_small_sg_env() {
-  static const int env = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SMALL_SG");
-    if (e == nullptr || *e == '\0') return -1;
-    return std::string(e) == "tree" ? 2 : std::atoi(e) != 0 ? 1 : 0;
-  }();
+  static const int env =
+      env_is("TORCH_VK_LU_SMALL_SG", "tree") ? 2 : env_number_switch("TORCH_VK_LU_SMALL_SG");
   return env;
 }
 
@@ -752,26 +769,13 @@ constexpr int64_t kTallRows = 1024;  // WG x the largest ROWQ in shaders/getrf_t
 // TORCH_VK_LU_TALL=0 takes START and the STEPs always, =1 this wherever it
 // can run.
 bool lu_tall(at::ScalarType t) {
-  static const int env = [] {
-    const char* e = std::getenv("TORCH_VK_LU_TALL");
-    return e == nullptr || *e == '\0' ? -1 : std::atoi(e);
-  }();
+  static const int64_t env = env_int("TORCH_VK_LU_TALL", -1);
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   if (env == 0 || (env < 0 && !amd)) {
     return false;
   }
   std::string name = std::string("getrf_tall_") + dtype_label(t);
   return vkt_kernel_subgroup_size(name.c_str()) > 0;
-}
-
-// The tallest panel getrf_tall takes: kTallRows, or TORCH_VK_LU_TALL_ROWS=n
-// (at most kTallRows).
-int64_t lu_tall_rows() {
-  static const int64_t n = [] {
-    const char* e = std::getenv("TORCH_VK_LU_TALL_ROWS");
-    return std::min<int64_t>(e != nullptr && *e != '\0' ? std::atoll(e) : kTallRows, kTallRows);
-  }();
-  return n;
 }
 
 struct Lu {
@@ -862,7 +866,7 @@ void lu_factor_into(const Lu& r, bool pivot) {
     uint32_t gx = static_cast<uint32_t>((m - k + kGetrfRows * chunks - 1) / (kGetrfRows * chunks));
     if (m - k <= std::min<int64_t>(lu_panel_rows(), B >= 4 ? 256 : 128)) {
       dispatch(kernel, {op::GETRF_PANEL, unit}, g, 1u, bz);
-    } else if (m - k <= lu_tall_rows() && lu_tall(a.scalar_type())) {
+    } else if (m - k <= kTallRows && lu_tall(a.scalar_type())) {
       GetrfTallParams tp{g.a, g.piv, g.info, g.rows, g.ld, g.sa, g.k, g.b, g.spiv};
       uint32_t rowq = m - k <= 256 ? 1u : m - k <= 512 ? 2u : 4u;
       dispatch(std::string("getrf_tall_") + dtype_label(a.scalar_type()), {unit, rowq}, tp, 1u, bz);
@@ -937,10 +941,7 @@ void apply_pivots(const at::Tensor& x3, const at::Tensor& piv, bool reverse) {
 // the block inverses (M195) were as fast there in float32 and faster in
 // float64 (4096 of 16 x 16: 17 against 23 ms).
 bool lu_solve_small(int64_t n, int64_t k) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SOLVE_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_LU_SOLVE_SMALL") != 0;
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   return on && n >= 1 && n <= kBlock && (n > 16 || k > 1 || amd);
 }
@@ -950,10 +951,7 @@ bool lu_solve_small(int64_t n, int64_t k) {
 // inverses, their products and the interchanges, the route of solve's
 // backward. TORCH_VK_LU_SOLVE_ADJOINT=0 takes that route.
 bool lu_solve_adjoint_small() {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_LU_SOLVE_ADJOINT");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_LU_SOLVE_ADJOINT") != 0;
   return on;
 }
 
@@ -1068,24 +1066,14 @@ at::Tensor block_t_gemm(const at::Tensor& v_in, const at::Tensor& tau_panel) {
 }
 
 struct GeqrfParams {
-  uint64_t a, tau, part, refl;
+  uint64_t a, tau, part;
   uint32_t rows, ld, sa, k, b, j, groups, ntau, chunks, pgroups;
   uint64_t pnorm, prow;
 };
-static_assert(sizeof(GeqrfParams) == 88, "must match shaders/geqrf.slang");
-
-// The QR panel with a dispatch per column (START, then STEP; M181) rather
-// than two (DOT and UPD). TORCH_VK_QR_STEP=0 takes the latter.
-bool qr_one_dispatch() {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_QR_STEP");
-    return e == nullptr || std::string(e) != "0";
-  }();
-  return on;
-}
+static_assert(sizeof(GeqrfParams) == 80, "must match shaders/geqrf.slang");
 constexpr int64_t kGeqrfRows = 256;  // RW in shaders/geqrf.slang
 
-// The QR panel's DOT and UPD on at most this many workgroups per matrix,
+// The QR panel's START and STEP on at most this many workgroups per matrix,
 // each taking as many chunks of kGeqrfRows rows as that needs (M180): every
 // workgroup forms the column's reflector from all of its rows and adds up
 // every workgroup's partial sums, so on a workgroup per 256 rows a panel's
@@ -1096,9 +1084,28 @@ int64_t qr_groups(int64_t batch) {
   return env > 0 ? env : default_panel_groups(batch);
 }
 
+// The whole QR of matrices of at most 64 rows and 64 columns in one dispatch
+// (geqrf.slang's SMALL: unblocked, as geqr2; 64 lanes a matrix, four
+// matrices a workgroup), else panels over many workgroups and products
+// (TORCH_VK_QR_SMALL=0: never; M228). On AMD GPUs, not for batches of
+// matrices of 48 columns or more that give the panels at least 2^15
+// columns in all: there the panels keep the GPU busy, and SMALL's one
+// workgroup per four matrices was slower (the AMD iGPU, float32: 1024 of
+// 64 x 64 47 ms against 41 by panels, 512 of them 24 against 22; float64
+// 3 to 6% slower; fewer matrices, or fewer columns, faster or the same;
+// M290). TORCH_VK_QR_SMALL=1 takes SMALL there too.
+bool qr_small(int64_t m, int64_t n, int64_t batch) {
+  static const int env = env_switch("TORCH_VK_QR_SMALL");
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || m > 64 || n > 64) {
+    return false;
+  }
+  return env == 1 || !(amd && n >= 48 && batch * n >= (int64_t(1) << 15));
+}
+
 // In-place geqrf of a3 [B, m, n]; returns tau [B, min(m, n)]. Each panel is
-// factored over many workgroups, two dispatches per column
-// (shaders/geqrf.slang); the rest of the matrix is updated by block
+// factored over many workgroups, START and then a dispatch per column
+// (shaders/geqrf.slang; M181); the rest of the matrix is updated by block
 // reflectors and GEMMs.
 at::Tensor geqrf_inplace(const at::Tensor& a3) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
@@ -1107,16 +1114,35 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   if (B == 0 || kmax == 0) {
     return tau;
   }
+  std::string kernel = std::string("geqrf_") + dtype_label(a3.scalar_type());
+  if (qr_small(m, n, B)) {
+    // every column in one dispatch, 64 lanes a matrix, 4 matrices a
+    // workgroup, at most about 2^26 / (m n^2) matrices a dispatch (256 of
+    // 64 x 64; M228)
+    GeqrfParams g{};
+    g.rows = static_cast<uint32_t>(m);
+    g.ld = static_cast<uint32_t>(a3.stride(1));
+    g.sa = static_cast<uint32_t>(a3.stride(0));
+    g.b = static_cast<uint32_t>(n);
+    g.ntau = static_cast<uint32_t>(kmax);
+    int64_t per = std::max<int64_t>(4, (int64_t(1) << 26) / (m * n * n)) / 4 * 4;
+    size_t esize = c10::elementSize(a3.scalar_type());
+    for (int64_t z0 = 0; z0 < B; z0 += per) {
+      g.a = gpu_address(a3) + static_cast<uint64_t>(z0 * a3.stride(0) * esize);
+      g.tau = gpu_address(tau) + static_cast<uint64_t>(z0 * kmax * esize);
+      g.groups = static_cast<uint32_t>(std::min(per, B - z0));
+      dispatch(kernel, {op::GEQRF_SMALL}, g, static_cast<uint32_t>((g.groups + 3) / 4));
+    }
+    return tau;
+  }
   int64_t groups = std::min((m + kGeqrfRows - 1) / kGeqrfRows, qr_groups(B));
   at::Tensor part = at::empty({B, 2, groups, kBlock}, a3.options());
   at::Tensor pnorm = at::empty({B, 2, groups, 2}, a3.options().dtype(c10::toRealValueType(a3.scalar_type())));
   at::Tensor prow = at::empty({B, 2, kBlock}, a3.options());
-  at::Tensor refl = at::empty({B, 4}, a3.options());
   GeqrfParams g{};
   g.a = gpu_address(a3);
   g.tau = gpu_address(tau);
   g.part = gpu_address(part);
-  g.refl = gpu_address(refl);
   g.pnorm = gpu_address(pnorm);
   g.prow = gpu_address(prow);
   g.rows = static_cast<uint32_t>(m);
@@ -1124,7 +1150,6 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   g.sa = static_cast<uint32_t>(a3.stride(0));
   g.groups = static_cast<uint32_t>(groups);
   g.ntau = static_cast<uint32_t>(kmax);
-  std::string kernel = std::string("geqrf_") + dtype_label(a3.scalar_type());
   uint32_t bz = static_cast<uint32_t>(B);
   for (int64_t k = 0; k < kmax; k += kBlock) {
     int64_t b = std::min(kBlock, kmax - k);
@@ -1136,23 +1161,14 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
       g.chunks = static_cast<uint32_t>(chunks);
       return static_cast<uint32_t>((m - j + kGeqrfRows * chunks - 1) / (kGeqrfRows * chunks));
     };
-    if (qr_one_dispatch()) {
-      g.j = static_cast<uint32_t>(k);
-      uint32_t gx = grid(k);
-      dispatch(kernel, {op::GEQRF_START}, g, gx, bz);
-      for (int64_t j = k; j < k + b; ++j) {
-        g.j = static_cast<uint32_t>(j);
-        g.pgroups = gx;
-        gx = grid(j);
-        dispatch(kernel, {op::GEQRF_STEP}, g, gx, bz);
-      }
-    } else {
-      for (int64_t j = k; j < k + b; ++j) {
-        g.j = static_cast<uint32_t>(j);
-        uint32_t gx = grid(j);
-        dispatch(kernel, {op::GEQRF_DOT}, g, gx, bz);
-        dispatch(kernel, {op::GEQRF_UPD}, g, gx, bz);
-      }
+    g.j = static_cast<uint32_t>(k);
+    uint32_t gx = grid(k);
+    dispatch(kernel, {op::GEQRF_START}, g, gx, bz);
+    for (int64_t j = k; j < k + b; ++j) {
+      g.j = static_cast<uint32_t>(j);
+      g.pgroups = gx;
+      gx = grid(j);
+      dispatch(kernel, {op::GEQRF_STEP}, g, gx, bz);
     }
     if (k + b < n) {
       // A2 <- H^H A2 = A2 - V T^H (V^H A2)
@@ -1240,10 +1256,7 @@ double epsilon(at::ScalarType t) {
 // round. TORCH_VK_EIGH_SMALL=0 takes a dispatch per half round and a host
 // read per sweep.
 bool eigh_small(int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_EIGH_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_EIGH_SMALL") != 0;
   return on && n >= 3 && n <= 32;
 }
 
@@ -1332,6 +1345,22 @@ void tridiag(uint32_t op, const TridiagParams& p, at::ScalarType dtype, uint32_t
   dispatch(std::string("tridiag_") + dtype_label(dtype), {op, log ? 1u : 0u}, p, gx, gy, gz);
 }
 
+// QL a lane a matrix (tridiag.slang's PACKED: min(256, QL_SHARED / n)
+// matrices a workgroup, the same results) when at least two fit, else a
+// workgroup a matrix, iterated by its thread 0 (TORCH_VK_EIGH_QL_PACKED=0:
+// always; M227). QL_SHARED: 1024 float32 entries, 512 float64. Not on AMD
+// GPUs by default: the AMD iGPU lost its device in the eigh tests with it
+// (5 matrices of 17 rows, float32), under investigation (M227);
+// TORCH_VK_EIGH_QL_PACKED=1 takes it there.
+uint32_t ql_packed_lanes(int64_t n, at::ScalarType real_type) {
+  static const int env = env_number_switch("TORCH_VK_EIGH_QL_PACKED");
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  bool on = env == 1 || (env < 0 && !amd);
+  int64_t shared = c10::elementSize(real_type) == 8 ? 512 : 1024;
+  int64_t lanes = std::min<int64_t>(256, shared / std::max<int64_t>(n, 1));
+  return on && lanes >= 2 ? static_cast<uint32_t>(lanes) : 0;
+}
+
 // Implicit QL (tqli) on B real tridiagonals d, e [B, n] (contiguous; d
 // becomes the eigenvalues, unsorted), with the eigenvectors' transpose Z^T
 // [B, n, n] (dtype `zt_type`: the plane rotations are real) when `zt` is
@@ -1353,10 +1382,19 @@ bool ql_tridiagonal(at::Tensor& d, at::Tensor& e, int64_t B, int64_t n, at::Tens
   // HD 530, whose driver resets the GPU after about 2 s (#118).
   constexpr int64_t kQlPassWork = int64_t(1) << 15;
   auto done = [&] { return state.select(1, 3).all().item<bool>(); };
+  uint32_t lanes = ql_packed_lanes(n, d.scalar_type());
+  p.pad = static_cast<uint32_t>(B);  // (PACKED's batch)
+  auto ql = [&](at::ScalarType type, bool log) {
+    if (lanes != 0) {
+      tridiag(op::TRIDIAG_PACKED, p, type, static_cast<uint32_t>((B + lanes - 1) / lanes), 1, log);
+    } else {
+      tridiag(op::TRIDIAG_QL, p, type, static_cast<uint32_t>(B), 1, log);
+    }
+  };
   if (zt == nullptr) {
     p.cap = static_cast<uint32_t>(std::max<int64_t>(n, kQlPassWork));
     for (int64_t pass = 0;; ++pass) {
-      tridiag(op::TRIDIAG_QL, p, d.scalar_type(), static_cast<uint32_t>(B));
+      ql(d.scalar_type(), false);
       if (done() || pass > 30 * n) {
         break;
       }
@@ -1378,7 +1416,7 @@ bool ql_tridiagonal(at::Tensor& d, at::Tensor& e, int64_t B, int64_t n, at::Tens
     p.cap = static_cast<uint32_t>(cap);
     p.groups = groups_for(n);
     for (int64_t pass = 0;; ++pass) {
-      tridiag(op::TRIDIAG_QL, p, zt_type, static_cast<uint32_t>(B), 1, /*log=*/true);
+      ql(zt_type, /*log=*/true);
       tridiag(op::TRIDIAG_ROT, p, zt_type, p.groups, static_cast<uint32_t>(B));
       if (done() || pass > 30 * n) {
         break;
@@ -1495,6 +1533,15 @@ static_assert(sizeof(LatrdParams) == 88, "must match shaders/latrd.slang");
 constexpr int64_t kLatrdNb = 32;   // NB in shaders/latrd.slang
 constexpr int64_t kLatrdRows = 8;  // ROWS (SYMV rows per workgroup)
 
+// The whole reduction in one dispatch up to this many rows (latrd.slang's
+// SMALL: unblocked, as zhetd2, 64 lanes a matrix), else a dispatch per step
+// over many workgroups and the panels' trailing update by a product
+// (TORCH_VK_EIGH_REDUCE_SMALL=0: never; M227).
+bool latrd_small(int64_t n) {
+  static const bool on = env_switch("TORCH_VK_EIGH_REDUCE_SMALL") != 0;
+  return on && n <= 2 * kLatrdNb;
+}
+
 // Reduction of a3 [B, n, n] (n > 1; Hermitian, both triangles, row-major) to
 // a real tridiagonal T = Q^H A Q, blocked as LAPACK's zhetrd (lower; panels
 // by zlatrd, shaders/latrd.slang): T's diagonal on a3's, its off-diagonal
@@ -1523,6 +1570,22 @@ void latrd_reduce(const at::Tensor& a3, at::Tensor& tau, at::Tensor& e) {
   p.sa = static_cast<uint32_t>(a3.stride(0));
   p.groups = static_cast<uint32_t>(groups);
   std::string kernel = std::string("latrd_") + dtype_label(t);
+  if (latrd_small(n)) {
+    // every step in one dispatch, 64 lanes a matrix, 4 matrices a workgroup,
+    // at most about 2^26 n^3 units of work a dispatch (256 matrices of 64
+    // rows: about 45 ms on the HD 530; M227)
+    int64_t per = std::max<int64_t>(4, (int64_t(1) << 26) / (n * n * n)) / 4 * 4;
+    size_t esize = c10::elementSize(t), rsize = c10::elementSize(c10::toRealValueType(t));
+    for (int64_t z0 = 0; z0 < B; z0 += per) {
+      LatrdParams q = p;
+      q.a = p.a + static_cast<uint64_t>(z0 * a3.stride(0) * esize);
+      q.tau = p.tau + static_cast<uint64_t>(z0 * n * esize);
+      q.e = p.e + static_cast<uint64_t>(z0 * n * rsize);
+      q.k = static_cast<uint32_t>(std::min(per, B - z0));
+      dispatch(kernel, {op::LATRD_SMALL}, q, static_cast<uint32_t>((q.k + 3) / 4));
+    }
+    return;
+  }
   for (int64_t k0 = 0; k0 + 1 < n; k0 += kLatrdNb) {
     int64_t k1 = std::min(k0 + kLatrdNb, n - 1);
     for (int64_t k = k0; k < k1; ++k) {
@@ -1783,10 +1846,7 @@ bool bidiag_svd(const at::Tensor& a3, bool full, at::Tensor& sigma, at::Tensor& 
 // TORCH_VK_SVD_SMALL=0 takes a dispatch per round and a host read per sweep,
 // and bidiagonalisation from 32 columns, for every size.
 bool svd_small(int64_t m, int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_SVD_SMALL");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_SVD_SMALL") != 0;
   return on && n >= 3 && n <= 64 && m * n <= (int64_t(1) << 15);
 }
 
@@ -2883,11 +2943,7 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&> ldl_factor_ex_out(const at::Te
 // (TORCH_VK_LDL_BLOCKED: 0 never, 1 always), else LDL_SOLVE (M220); the
 // blocked factorisation likewise, else LDL (M221).
 bool ldl_blocked(int64_t n) {
-  static const int64_t from = [] {
-    const char* e = std::getenv("TORCH_VK_LDL_BLOCKED");
-    if (e == nullptr || *e == '\0') return int64_t(256);
-    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
-  }();
+  static const int64_t from = env_from("TORCH_VK_LDL_BLOCKED", 256);
   return n >= from;
 }
 
@@ -2984,11 +3040,7 @@ static_assert(sizeof(EigParams) == 96, "must match shaders/eig.slang");
 // steps over workgroups) from this many rows up, else in one kernel a
 // matrix (EIG_HESSENBERG) (TORCH_VK_EIG_COLUMNS: 0 never, 1 always; M222).
 bool eig_by_columns(int64_t n) {
-  static const int64_t from = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_COLUMNS");
-    if (e == nullptr || *e == '\0') return int64_t(256);
-    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
-  }();
+  static const int64_t from = env_from("TORCH_VK_EIG_COLUMNS", 256);
   return n >= from;
 }
 
@@ -2997,11 +3049,7 @@ bool eig_by_columns(int64_t n) {
 // many rows up, else a thread a column and a row (EIG_LEFT, RIGHT)
 // (TORCH_VK_EIG_SPREAD: 0 never, 1 always; M226).
 bool eig_spread(int64_t n) {
-  static const int64_t from = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_SPREAD");
-    if (e == nullptr || *e == '\0') return int64_t(0);
-    return std::string(e) == "0" ? std::numeric_limits<int64_t>::max() : int64_t(0);
-  }();
+  static const int64_t from = env_from("TORCH_VK_EIG_SPREAD", 0);
   return n >= from;
 }
 
@@ -3026,11 +3074,7 @@ int64_t eig_work(int64_t n) {
 // multishift QR takes one matrix at a time, so at 384 rows it is faster for
 // one matrix but slower for four than the single-shift QR's batch (HD 530).
 bool eig_multishift(int64_t n) {
-  static const int force = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_MULTISHIFT");
-    if (e == nullptr || *e == '\0') return -1;
-    return std::string(e) == "0" ? 0 : 1;
-  }();
+  static const int force = env_switch("TORCH_VK_EIG_MULTISHIFT");
   return force >= 0 ? force == 1 : n >= 512;
 }
 
@@ -3040,22 +3084,15 @@ bool eig_multishift(int64_t n) {
 // HD 530: 64 lanes instead of 256, and more barriers a step), else a
 // workgroup a matrix (TORCH_VK_EIG_PACKED=0: always; M229).
 bool eig_packed(int64_t n, int64_t batch) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_PACKED");
-    return e == nullptr || std::string(e) != "0";
-  }();
+  static const bool on = env_switch("TORCH_VK_EIG_PACKED") != 0;
   return on && n >= 2 && n <= 64 && batch >= 4;
 }
 
 // The shifts a chain takes on an unreduced block of N rows (even; at most
-// N / 4, so that the chain fits its windows; TORCH_VK_EIG_SHIFTS caps it).
+// N / 4, so that the chain fits its windows, and 32: APPLY's tile holds a
+// window of 4 m + 4 = 132 rows).
 int64_t eig_shift_count(int64_t N) {
-  static const int64_t cap = [] {
-    const char* e = std::getenv("TORCH_VK_EIG_SHIFTS");
-    // (at most 32: APPLY's tile holds a window of 4 m + 4 = 132 rows)
-    return e == nullptr || *e == '\0' ? int64_t(32) : std::clamp<int64_t>(std::atoll(e), 2, 32);
-  }();
-  int64_t m = std::min<int64_t>({cap, N / 4, std::max<int64_t>(N / 16, 4)});
+  int64_t m = std::min<int64_t>({32, N / 4, std::max<int64_t>(N / 16, 4)});
   return std::max<int64_t>(m - m % 2, 2);
 }
 

@@ -20,6 +20,12 @@
 //             most cap rotations' worth of iterations (at least one
 //             iteration), so that no dispatch runs long; the host calls
 //             again until state 3 is set.
+//   PACKED    QL as above, a lane a matrix: L = min(WG, QL_SHARED / n)
+//             matrices a workgroup, their d and e interleaved in the same
+//             shared memory (entry i of lane j at i L + j), each lane the
+//             arithmetic of QL's thread 0 (the same results, bit for bit).
+//             For small n, where a thread 0 per workgroup leaves most of the
+//             GPU idle. pad = the batch. Grid (batch / L) (M227)
 //   ROT       Z^T <- the logged rotations applied to rows i, i + 1 of Z^T,
 //             one thread per column of Z^T (a row of Z): coalesced, with the
 //             row a chain of rotations shares kept in a register. Grid
@@ -117,10 +123,130 @@ R hypot2(R x, R y)
 #endif
 groupshared R qd[QL_SHARED];
 groupshared R qe[QL_SHARED];
-R dget(bool sh, R* g, int i) { if (sh) return qd[i]; return g[i]; }
-R eget(bool sh, R* g, int i) { if (sh) return qe[i]; return g[i]; }
-void dset(bool sh, R* g, int i, R v) { if (sh) qd[i] = v; else g[i] = v; }
-void eset(bool sh, R* g, int i, R v) { if (sh) qe[i] = v; else g[i] = v; }
+// (entry i of the matrix at shared index i * ql_L + ql_lane: QL's thread 0
+// has ql_L = 1, ql_lane = 0; PACKED a lane a matrix)
+static uint ql_L = 1, ql_lane = 0;
+R dget(bool sh, R* g, int i) { if (sh) return qd[uint(i) * ql_L + ql_lane]; return g[i]; }
+R eget(bool sh, R* g, int i) { if (sh) return qe[uint(i) * ql_L + ql_lane]; return g[i]; }
+void dset(bool sh, R* g, int i, R v) { if (sh) qd[uint(i) * ql_L + ql_lane] = v; else g[i] = v; }
+void eset(bool sh, R* g, int i, R v) { if (sh) qe[uint(i) * ql_L + ql_lane] = v; else g[i] = v; }
+
+// One matrix's QL pass (QL's thread 0, or a lane of PACKED).
+void ql_run(uint z, bool sh, R* gd, R* ge, int* st)
+{
+    uint un = p.n;
+    int* logi = p.logi + z * p.cap;
+    R* logcs = p.logcs + z * 2 * p.cap;
+    int n = int(un), nlog = 0, work = 0;
+    int l = st[0], iter = st[1];
+    R eps = epsilon(), tiny = min_normal();
+    // T scaled to largest |entry| 1 on the first pass (as LAPACK's
+    // dsteqr scales into a safe range), so that r = sqrt(f^2 + g^2)
+    // below cannot overflow; eigenvalues are scaled back when done.
+    // (The scale is kept in w[0]: the reduction is done with w.)
+    T* scale_at = p.w + z * p.n;
+    if (st[5] == 0)
+    {
+        R anorm = R(0);
+        for (int i = 0; i < n; i++)
+            anorm = max(anorm, max(abs(dget(sh, gd, i)), abs(eget(sh, ge, i))));
+        R sc = R(1);
+        if (anorm > tiny && !isinf(anorm))
+        {
+            sc = anorm;
+            R inv = R(1) / anorm;
+            for (int i = 0; i < n; i++)
+            {
+                dset(sh, gd, i, dget(sh, gd, i) * inv);
+                eset(sh, ge, i, eget(sh, ge, i) * inv);
+            }
+        }
+        scale_at[0] = fromr(sc);
+        st[5] = 1;
+    }
+    while (l < n)
+    {
+        int m = l;
+        while (m < n - 1)
+        {
+            R em = abs(eget(sh, ge, m));
+            if (em <= eps * (abs(dget(sh, gd, m)) + abs(dget(sh, gd, m + 1))) || em <= tiny)
+                break;
+            m++;
+        }
+        if (m == l)
+        {
+            l++;
+            iter = 0;
+            continue;
+        }
+        // (a pass's budget: at most cap rotations, at least one
+        // iteration's; then the host applies the log, if any, and calls
+        // again. It bounds the dispatch's time as well as the log: a
+        // single thread's QL of n = 1000 took about 2 s on Intel's
+        // HD 530, long enough for i915 to reset the GPU, #118.)
+        if (work > 0 && work + (m - l) > int(p.cap))
+            break;
+        work += m - l;
+        if (iter >= 60)
+        {
+            st[4] = 1;  // no convergence (LAPACK's info > 0)
+            break;
+        }
+        iter++;
+        R dl = dget(sh, gd, l), el = eget(sh, ge, l);
+        R g = (dget(sh, gd, l + 1) - dl) / (R(2) * el);
+        R r = hypot2(g, R(1));
+        g = dget(sh, gd, m) - dl + el / (g + (g >= R(0) ? r : -r));
+        R s = R(1), c = R(1), pp = R(0);
+        bool restart = false;
+        for (int i = m - 1; i >= l; i--)
+        {
+            R ei = eget(sh, ge, i);
+            R f = s * ei, b = c * ei;
+            r = sqrt(f * f + g * g);  // (T scaled: no overflow; underflow restarts below)
+            eset(sh, ge, i + 1, r);
+            if (r == R(0))
+            {
+                // (underflow: deflate here and start again)
+                dset(sh, gd, i + 1, dget(sh, gd, i + 1) - pp);
+                eset(sh, ge, m, R(0));
+                restart = true;
+                break;
+            }
+            R rinv = R(1) / r;
+            s = f * rinv;
+            c = g * rinv;
+            g = dget(sh, gd, i + 1) - pp;
+            r = (dget(sh, gd, i) - g) * s + R(2) * c * b;
+            pp = s * r;
+            dset(sh, gd, i + 1, g + pp);
+            g = c * r - b;
+            if (LOG != 0)
+            {
+                logi[nlog] = i;
+                logcs[2 * nlog] = c;
+                logcs[2 * nlog + 1] = s;
+                nlog++;
+            }
+        }
+        if (restart)
+            continue;
+        dset(sh, gd, l, dget(sh, gd, l) - pp);
+        eset(sh, ge, l, g);
+        eset(sh, ge, m, R(0));
+    }
+    if (l >= n)
+    {
+        R sc = re(scale_at[0]);
+        for (int i = 0; i < n; i++)
+            dset(sh, gd, i, dget(sh, gd, i) * sc);
+    }
+    st[0] = l;
+    st[1] = iter;
+    st[2] = nlog;
+    st[3] = l >= n || st[4] != 0 ? 1 : 0;
+}
 
 // Implicit QL with Wilkinson's shift, as Numerical Recipes' tqli (unlike
 // EISPACK's tql2, no accumulated shift and so no O(n) update of d per
@@ -151,119 +277,7 @@ void ql(uint t, uint z)
     }
     barrier();
     if (t == 0)
-    {
-        int* logi = p.logi + z * p.cap;
-        R* logcs = p.logcs + z * 2 * p.cap;
-        int n = int(un), nlog = 0, work = 0;
-        int l = st[0], iter = st[1];
-        R eps = epsilon(), tiny = min_normal();
-        // T scaled to largest |entry| 1 on the first pass (as LAPACK's
-        // dsteqr scales into a safe range), so that r = sqrt(f^2 + g^2)
-        // below cannot overflow; eigenvalues are scaled back when done.
-        // (The scale is kept in w[0]: the reduction is done with w.)
-        T* scale_at = p.w + z * p.n;
-        if (st[5] == 0)
-        {
-            R anorm = R(0);
-            for (int i = 0; i < n; i++)
-                anorm = max(anorm, max(abs(dget(sh, gd, i)), abs(eget(sh, ge, i))));
-            R sc = R(1);
-            if (anorm > tiny && !isinf(anorm))
-            {
-                sc = anorm;
-                R inv = R(1) / anorm;
-                for (int i = 0; i < n; i++)
-                {
-                    dset(sh, gd, i, dget(sh, gd, i) * inv);
-                    eset(sh, ge, i, eget(sh, ge, i) * inv);
-                }
-            }
-            scale_at[0] = fromr(sc);
-            st[5] = 1;
-        }
-        while (l < n)
-        {
-            int m = l;
-            while (m < n - 1)
-            {
-                R em = abs(eget(sh, ge, m));
-                if (em <= eps * (abs(dget(sh, gd, m)) + abs(dget(sh, gd, m + 1))) || em <= tiny)
-                    break;
-                m++;
-            }
-            if (m == l)
-            {
-                l++;
-                iter = 0;
-                continue;
-            }
-            // (a pass's budget: at most cap rotations, at least one
-            // iteration's; then the host applies the log, if any, and calls
-            // again. It bounds the dispatch's time as well as the log: a
-            // single thread's QL of n = 1000 took about 2 s on Intel's
-            // HD 530, long enough for i915 to reset the GPU, #118.)
-            if (work > 0 && work + (m - l) > int(p.cap))
-                break;
-            work += m - l;
-            if (iter >= 60)
-            {
-                st[4] = 1;  // no convergence (LAPACK's info > 0)
-                break;
-            }
-            iter++;
-            R dl = dget(sh, gd, l), el = eget(sh, ge, l);
-            R g = (dget(sh, gd, l + 1) - dl) / (R(2) * el);
-            R r = hypot2(g, R(1));
-            g = dget(sh, gd, m) - dl + el / (g + (g >= R(0) ? r : -r));
-            R s = R(1), c = R(1), pp = R(0);
-            bool restart = false;
-            for (int i = m - 1; i >= l; i--)
-            {
-                R ei = eget(sh, ge, i);
-                R f = s * ei, b = c * ei;
-                r = sqrt(f * f + g * g);  // (T scaled: no overflow; underflow restarts below)
-                eset(sh, ge, i + 1, r);
-                if (r == R(0))
-                {
-                    // (underflow: deflate here and start again)
-                    dset(sh, gd, i + 1, dget(sh, gd, i + 1) - pp);
-                    eset(sh, ge, m, R(0));
-                    restart = true;
-                    break;
-                }
-                R rinv = R(1) / r;
-                s = f * rinv;
-                c = g * rinv;
-                g = dget(sh, gd, i + 1) - pp;
-                r = (dget(sh, gd, i) - g) * s + R(2) * c * b;
-                pp = s * r;
-                dset(sh, gd, i + 1, g + pp);
-                g = c * r - b;
-                if (LOG != 0)
-                {
-                    logi[nlog] = i;
-                    logcs[2 * nlog] = c;
-                    logcs[2 * nlog + 1] = s;
-                    nlog++;
-                }
-            }
-            if (restart)
-                continue;
-            dset(sh, gd, l, dget(sh, gd, l) - pp);
-            eset(sh, ge, l, g);
-            eset(sh, ge, m, R(0));
-        }
-        if (l >= n)
-        {
-            R sc = re(scale_at[0]);
-            for (int i = 0; i < n; i++)
-                dset(sh, gd, i, dget(sh, gd, i) * sc);
-        }
-        st[0] = l;
-        st[1] = iter;
-        st[2] = nlog;
-        st[3] = l >= n || st[4] != 0 ? 1 : 0;
-    }
+        ql_run(z, sh, gd, ge, st);
     barrier();
     if (sh)
     {
@@ -272,6 +286,41 @@ void ql(uint t, uint z)
             gd[i] = qd[i];
             ge[i] = qe[i];
         }
+    }
+}
+
+// QL a lane a matrix: L matrices a workgroup, d and e interleaved in shared
+// memory (copied in and out by the whole workgroup, coalesced).
+void ql_packed(uint t, uint g)
+{
+    uint n = p.n, B = p.pad, L = min(uint(WG), uint(QL_SHARED) / n);
+    uint z0 = g * L, k = min(L, B - z0);
+    for (uint x = t; x < k * n; x += WG)
+    {
+        uint j = x / n, i = x - j * n;
+        qd[i * L + j] = p.d[z0 * n + x];
+        qe[i * L + j] = p.e[z0 * n + x];
+    }
+    barrier();
+    if (t < k)
+    {
+        uint z = z0 + t;
+        int* st = p.state + z * 8;
+        if (st[3] != 0)
+            st[2] = 0;  // (as QL)
+        else
+        {
+            ql_L = L;
+            ql_lane = t;
+            ql_run(z, true, p.d + z * n, p.e + z * n, st);
+        }
+    }
+    barrier();
+    for (uint x = t; x < k * n; x += WG)
+    {
+        uint j = x / n, i = x - j * n;
+        p.d[z0 * n + x] = qd[i * L + j];
+        p.e[z0 * n + x] = qe[i * L + j];
     }
 }
 
@@ -321,5 +370,6 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
     {
     case TRIDIAG_QL: ql(t, gid.x); break;
     case TRIDIAG_ROT: rot(t, gid.x, gid.y); break;
+    case TRIDIAG_PACKED: ql_packed(t, gid.x); break;
     }
 }

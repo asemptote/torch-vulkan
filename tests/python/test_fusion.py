@@ -64,13 +64,9 @@ def new_gelu(x):  # (GPT-2's, as Hugging Face writes it: seven element-wise ops)
     return 0.5 * x * (1.0 + torch.tanh(math.sqrt(2.0 / math.pi) * (x + 0.044715 * torch.pow(x, 3.0))))
 
 
-@pytest.mark.parametrize("vendor, env, fused", [(0x1002, "", True), (0x10DE, "", True), (0x8086, "", True),
-                                                (0x5143, "", False), (0x5143, "1", True), (0x1002, "0", False)])
-def test_eager_where_fusion_does_not_pay(made, monkeypatch, vendor, env, fused):
+@pytest.mark.parametrize("env, fused", [("", True), ("1", True), ("0", False)])
+def test_fusion_switch(made, monkeypatch, env, fused):
     monkeypatch.setenv("TORCH_VK_FUSION", env)
-    monkeypatch.setattr(_fusion._native, "vendor_id", lambda: vendor)
-    # (no vendor runs eagerly now, Intel's included since M250: a stand-in)
-    monkeypatch.setattr(_fusion, "_EAGER_VENDORS", {0x5143})
     x = torch.randn(4, 96, device="vk")
     assert _fusion.fusion_pays([x]) == fused
     y = torch.compile(new_gelu, backend="vk")(x)
@@ -354,12 +350,10 @@ def test_mean_backward_reads_the_rows(made):
     assert made == [1, 1]
 
 
-# The kernels specialised to each program, by the driver (kernel 2: docs/log/
-# M208, the default on AMD GPUs only) and by vkcore's specialise.rs (kernel
-# 3, PROG=slots: M250), are forced on here, on every device (CI's lavapipe
-# too): the same programs through every kernel give the same bits. (Kernel
-# 2 on a subset of the ops: each program is a pipeline of its own, compiled
-# at its first launch, slowly on some drivers.)
+# The kernel specialised to each program by vkcore's specialise.rs (kernel
+# 3, PROG=slots: docs/log/M250) and the interpreter (kernel 1) are forced on
+# here, on every device (CI's lavapipe too): the same programs through
+# either kernel give the same bits.
 
 
 def _same_bits(a, b):
@@ -387,7 +381,7 @@ def test_specialised_kernel_gives_the_interpreters_bits(kernel, f, dtype):
     g = torch.randn_like(x)
     fn = (lambda x, w: new_gelu(x) * w) if f == "gelu" else rms_norm
     results = []
-    for k in (1, 2, 3):
+    for k in (1, 3):
         kernel(k)
         xc, wc = x.clone().requires_grad_(True), w.clone().requires_grad_(True)
         y = torch.compile(fn, backend="vk")(xc, wc)
@@ -396,10 +390,6 @@ def test_specialised_kernel_gives_the_interpreters_bits(kernel, f, dtype):
     for other in results[1:]:
         for a, b in zip(results[0], other):
             assert _same_bits(a, b)
-
-
-_SPEC_OPS = ["UNARY_TANH", "UNARY_ERF", "UNARY_EXP", "UNARY_LOG", "UNARY_RSQRT", "UNARY_SIGMOID", "BINARY_POW",
-             "BINARY_DIV", "BINARY_GELU_TANH_BACKWARD", "COMPARE_GT"]
 
 
 # Every op fusion takes (_fused.slang's FUSED_UNARY, FUSED_BINARY and
@@ -419,8 +409,7 @@ def test_specialised_ops_give_the_interpreters_bits(name):
     program = head + [kind, codes[name], 2, 0, 1, 0, 0x3F000000, 0x3F800000, 0]
     program += [1, codes["BINARY_MUL"], 3, 2, 0, 0, 0, 0, 0] + [1, codes["BINARY_ADD"], 4, 3, 1, 0, 0, 0, 0]
     x[:5] = torch.tensor([0.0, -0.0, float("nan"), float("inf"), -1.0])
-    kernels = (1, 2, 3) if name in _SPEC_OPS else (1, 3)
-    outs = [torch.ops.torch_vulkan.fused_elementwise([x, y], program, [1000], 1, torch.float32, k)[0] for k in kernels]
+    outs = [torch.ops.torch_vulkan.fused_elementwise([x, y], program, [1000], 1, torch.float32, k)[0] for k in (1, 3)]
     assert all(_same_bits(outs[0], o) for o in outs[1:])
 
 
@@ -432,7 +421,7 @@ def test_specialised_reduce_gives_the_interpreters_bits():
     program = head + [1, codes["BINARY_MUL"], 2, 0, 1, 0, 0, 0, 0]
     for kind in (0, 1, 2):
         a, *others = (torch.ops.torch_vulkan.fused_reduce([x, v], program, [40, 77], 1, torch.float32, 2, kind, [40],
-                                                          77, k) for k in (1, 2, 3))
+                                                          77, k) for k in (1, 3))
         for b in others:
             assert _same_bits(a[0], b[0]) and _same_bits(a[1], b[1])
 

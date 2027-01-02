@@ -16,10 +16,10 @@
 // costs some decoding and register traffic on top of its arithmetic (about
 // a fifth of a pass over memory: docs/log/M151), so a long chain no longer
 // runs at memory speed, but well under the ops' separate kernels. On AMD
-// GPUs a pipeline is instead specialised to the whole program (PROG=spec,
-// below; docs/log/M208), with the same per-element arithmetic; PROG=slots
-// does the same with the program unrolled into slots that vkcore prunes
-// before the driver sees them (docs/log/M250).
+// and Intel GPUs a pipeline is instead specialised to the whole program,
+// with the same per-element arithmetic (PROG=slots, below): the program
+// unrolled into slots that vkcore prunes before the driver sees them
+// (docs/log/M250).
 //   0  NIN, NOPS, NOUT         inputs (1..8), ops (0..32), outputs (1..4)
 //   3  OUTREG0..3              each output's register
 //   7  MODE0..7                per input: 0 element i; 1 element 0 (a
@@ -147,7 +147,7 @@ struct Params
 [[vk::push_constant]] ConstantBuffer<Params> p;
 
 static const uint MAX_OPS = 32;
-#if defined(PROG_spec) || defined(PROG_slots)
+#if defined(PROG_slots)
 [vk::constant_id(9)] const uint S_RED = 0u;  // (fused_reduce.slang's register)
 #endif
 static const uint REGS = 16;
@@ -186,9 +186,6 @@ void store_output(uint k, uint i, float v)
 // is unary_op's own with its code a constant, so only these ops are
 // compiled in (fewer registers than the whole switch: more threads in flight),
 // and of those, only the program's in each pipeline (U_CASE, B_CASE).
-#if defined(PROG_spec)
-[noinline]
-#endif
 float fused_unary(uint code, float x)
 {
     switch (code)
@@ -199,9 +196,6 @@ float fused_unary(uint code, float x)
     return x;
 }
 
-#if defined(PROG_spec)
-[noinline]
-#endif
 float fused_binary(uint code, float a, float b)
 {
     switch (code)
@@ -212,9 +206,6 @@ float fused_binary(uint code, float a, float b)
     return a;
 }
 
-#if defined(PROG_spec)
-[noinline]
-#endif
 float compare(uint code, float a, float b)
 {
     switch (code)
@@ -234,11 +225,10 @@ float compare(uint code, float a, float b)
 }
 
 
-#if defined(PROG_spec) || defined(PROG_slots)
-// The program's structure as specialisation constants (docs/log/M208): the
-// pipeline is specialised to one program, its op loop unrolled, so the
-// driver folds each op's dispatch and register numbers into straight-line
-// code. The words in memory still give the ops' scalars (ALPHA, BETA,
+#if defined(PROG_slots)
+// The program's structure as specialisation constants (docs/log/M208,
+// M250): the pipeline is specialised to one program, so each op's dispatch
+// and register numbers fold into straight-line code (below). The words in memory still give the ops' scalars (ALPHA, BETA,
 // GAMMA, the constants' values) and the inputs' INNER and LEN.
 //   constant_id 6   NIN | NOPS << 4 | NOUT << 10 | NCONST << 13
 //   constant_id 7   MODE0..7, 2 bits each
@@ -253,99 +243,7 @@ S_OP(0) S_OP(1) S_OP(2) S_OP(3) S_OP(4) S_OP(5) S_OP(6) S_OP(7)
 S_OP(8) S_OP(9) S_OP(10) S_OP(11) S_OP(12) S_OP(13) S_OP(14) S_OP(15)
 S_OP(16) S_OP(17) S_OP(18) S_OP(19) S_OP(20) S_OP(21) S_OP(22) S_OP(23)
 S_OP(24) S_OP(25) S_OP(26) S_OP(27) S_OP(28) S_OP(29) S_OP(30) S_OP(31)
-#endif
 
-#if defined(PROG_spec)
-uint spec_op(uint o)
-{
-    switch (o)
-    {
-    case 0: return S_OP0; case 1: return S_OP1; case 2: return S_OP2; case 3: return S_OP3;
-    case 4: return S_OP4; case 5: return S_OP5; case 6: return S_OP6; case 7: return S_OP7;
-    case 8: return S_OP8; case 9: return S_OP9; case 10: return S_OP10; case 11: return S_OP11;
-    case 12: return S_OP12; case 13: return S_OP13; case 14: return S_OP14; case 15: return S_OP15;
-    case 16: return S_OP16; case 17: return S_OP17; case 18: return S_OP18; case 19: return S_OP19;
-    case 20: return S_OP20; case 21: return S_OP21; case 22: return S_OP22; case 23: return S_OP23;
-    case 24: return S_OP24; case 25: return S_OP25; case 26: return S_OP26; case 27: return S_OP27;
-    case 28: return S_OP28; case 29: return S_OP29; case 30: return S_OP30; default: return S_OP31;
-    }
-}
-
-[ForceInline]
-void fused_setup(uint lid, inout float r[REGS])
-{
-    uint words = 32 + 9 * min(p.prog[1], MAX_OPS);
-    for (uint w = lid; w < words; w += 64)
-        prog[w] = p.prog[w];
-    GroupMemoryBarrierWithGroupSync();
-    [ForceUnroll]
-    for (uint k = 0; k < REGS; ++k)
-        r[k] = 0.0;
-    uint nconst = (S_HEAD >> 13) & 63u;
-    [ForceUnroll]
-    for (uint o = 0; o < MAX_OPS; ++o)
-    {
-        if (o < nconst)
-            r[(spec_op(o) >> 10) & 15u] = asfloat(prog[38 + 9 * o]);
-    }
-}
-
-[ForceInline]
-void fused_element(uint i, inout float r[REGS])
-{
-    uint nin = S_HEAD & 15u, nops = (S_HEAD >> 4) & 63u, nout = (S_HEAD >> 10) & 7u;
-    uint nconst = (S_HEAD >> 13) & 63u;
-    [ForceUnroll]
-    for (uint k = 0; k < 8; ++k)
-    {
-        if (k < nin)
-        {
-            uint mode = (S_MODES >> (2 * k)) & 3u;
-            uint e = i;
-            if (mode == 1)
-                e = 0;
-            else if (mode == 2)
-                e = (i / prog[15 + k]) % prog[23 + k];
-            r[k] = load_input(k, e);
-        }
-    }
-    // (a plain loop over the program's ops: its bounds are specialisation
-    // constants, so a driver that unrolls it folds each op's dispatch and
-    // registers, as AMD's does. Unrolled here, over MAX_OPS slots, each
-    // slot cost pipeline creation time whether the program used it or not:
-    // about 0.7 s on AMD, 0.18 s on the HD 530. Mesa leaves the loop rolled,
-    // so Intel GPUs keep the interpreter; docs/log/M208.)
-    [loop]
-    for (uint o = nconst; o < nops; ++o)
-    {
-        {
-            uint w = spec_op(o);
-            uint kind = w & 7u, code = (w >> 3) & 127u;
-            float a = r[(w >> 14) & 15u], b = r[(w >> 18) & 15u], c = r[(w >> 22) & 15u];
-            uint at = 32 + 9 * o;
-            s_alpha = asfloat(prog[at + 6]);
-            s_beta = asfloat(prog[at + 7]);
-            s_gamma = asfloat(prog[at + 8]);
-            float v;
-            switch (kind)
-            {
-            case 0: v = fused_unary(code, a); break;
-            case 1: v = fused_binary(code, a, b); break;
-            case 2: v = compare(code, a, b); break;
-            case 3: v = a != 0.0 ? b : c; break;
-            default: v = s_alpha; break;
-            }
-            r[(w >> 10) & 15u] = v;
-        }
-    }
-    [ForceUnroll]
-    for (uint k = 0; k < 4; ++k)
-    {
-        if (k < nout)
-            store_output(k, i, r[(S_OUTS >> (4 * k)) & 15u]);
-    }
-}
-#elif defined(PROG_slots)
 // The program's ops unrolled into MAX_OPS slots, each slot's decisions
 // (live or not, kind, op, registers) specialisation-constant expressions
 // (OpSpecConstantOp), each op its own small function (docs/log/M250).

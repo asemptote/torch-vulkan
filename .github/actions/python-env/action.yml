@@ -1,0 +1,25 @@
+# Python 3.12 and the virtual environment every ci.yml job uses (.venv,
+# activated for the later steps through VIRTUAL_ENV and PATH).
+name: python-env
+description: Python with the pinned PyTorch, torchvision and the test tools
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+
+    - name: Python environment
+      shell: bash
+      run: |
+        python -m venv .venv
+        # The PyTorch the backend is developed against: tests compare with the
+        # CPU's results, which change between releases (2.15's float16 linspace).
+        .venv/bin/pip install --quiet "torch==$(cat tools/torch-version)" --index-url https://download.pytorch.org/whl/cpu
+        .venv/bin/python tools/check_torch_version.py
+        .venv/bin/pip install --quiet numpy pytest maturin expecttest hypothesis
+        # torchvision, for its ops on vk (nms, roi_align: tests/python/test_vision.py):
+        # the release built for the pinned torch, which pip resolves with torch held
+        .venv/bin/pip install --quiet torchvision "torch==$(cat tools/torch-version)" --index-url https://download.pytorch.org/whl/cpu
+        echo "VIRTUAL_ENV=$PWD/.venv" >> "$GITHUB_ENV"
+        echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
