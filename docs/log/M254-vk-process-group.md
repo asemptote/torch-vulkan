@@ -150,3 +150,29 @@ bandwidth against NCCL, DDP throughput on 2 to 8 GPUs) need the cluster.
 - Stage 4: fewer copies; the dedicated sum kernel; reusing receive buffers.
 - Denormal-mode agreement across mixed devices; `PREMUL_SUM`; all-to-all;
   `send`/`recv`.
+
+## Later: a failed collective under DDP
+
+An asynchronous collective's `Work` wraps a `torch.futures.Future` that
+the communication thread completes. `Future.set_exception` keeps the
+error on the Python side only: it stores the exception object as the
+future's value and raises it when Python calls `wait()` or `value()`. To
+C++ the future has completed successfully. Two things read it from C++:
+
+- The `Work` that `_create_work_from_future` makes returned True from
+  `wait()` with the error unseen, so a lost peer left tensors quietly
+  unreduced (introduced with the communication thread, #366). The group's
+  own `_FutureWork` now waits on the future from Python, which raises.
+- DDP's reducer (PyTorch 2.15) waits on each bucket's future and passes
+  its value to `parseCppCommHookResult`, which took the exception object
+  for the bucket's tensors and crashed the process (a segmentation fault
+  on the autograd thread when a peer exited mid-backward). Gloo's `Work`
+  fails its future in C++, and the same case raises `RuntimeError`.
+  `_FutureWork.get_future()` therefore hands out a `then()` of the future:
+  a `then()` callback that raises fails the new future in C++, so the
+  reducer's `value()` raises the collective's error, naming the lost peer
+  or the timeout, and backward raises it.
+
+Tests: a peer that exits before an all-reduce, a late peer, a peer that
+exits mid-backward under DDP, and DDP on CPU tensors over a group whose
+all-reduce fails (no GPU needed).
