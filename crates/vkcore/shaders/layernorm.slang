@@ -12,6 +12,14 @@
 //   LAYERNORM_RMS_BACKWARD: gx = rstd * g w - x rstd^3 sum(g w x) / n
 // w and b are optional (HAS_W, HAS_B; absent: 1 and 0).
 //
+// ROWS (specialisation constant 3; 0: off) keeps each thread's values of
+// the row (j = tid + k G, k < ROWS) in registers, read once, for rows of at
+// most ROWS * G values (M275): the passes after the first read them there
+// rather than from memory. Each thread has the same values, in the same
+// order, with the same arithmetic and the same reduction tree, so the
+// results are the same bits. The host turns it on where measured faster
+// (backward, which keeps g's values too, for shorter rows).
+//
 // f16 and bf16: x, g and out are 16-bit tensors, read as float32 and out
 // rounded once (_store16.slang); w, b, mean, rstd and the arithmetic are
 // the float32 kernel's (#134). f16w and bf16w also read w and b as 16-bit
@@ -71,6 +79,9 @@ struct Params
 [vk::constant_id(0)] const int OP = LAYERNORM_FORWARD;
 [vk::constant_id(1)] const int HAS_W = 0;
 [vk::constant_id(2)] const int HAS_B = 0;
+[vk::constant_id(3)] const int ROWS = 0;
+
+static const uint KMAX = 16;  // (ROWS <= KMAX)
 
 static const uint G = 256;
 groupshared T shared_[G];
@@ -110,6 +121,122 @@ void main(uint3 tid3: SV_GroupThreadID, uint3 gid: SV_GroupID)
     for (uint row = gid.x; row < p.m; row += p.ngroups)
     {
         uint base = row * p.n;
+        if (ROWS != 0)
+        {
+            // The same passes as below, over the values kept in xv (and gv).
+            T xv[KMAX], gv[KMAX];
+            bool backward = OP == LAYERNORM_BACKWARD || OP == LAYERNORM_RMS_BACKWARD;
+            [ForceUnroll]
+            for (uint k = 0; k < KMAX; k++)
+            {
+                uint j = tid + k * G;
+                bool in = k < uint(ROWS) && j < p.n;
+                xv[k] = in ? LOAD(p.x[base + j]) : T(0);
+                gv[k] = backward && in ? LOAD(p.g[base + j]) : T(0);
+            }
+            if (OP == LAYERNORM_RMS_FORWARD)
+            {
+                T q = T(0);
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                    if (k < uint(ROWS) && tid + k * G < p.n)
+                        q += xv[k] * xv[k];
+                T rstd = T(1) / sqrt(reduce_sum(q, tid) / n + param(p.eps));
+                if (tid == 0)
+                    p.rstd[row] = rstd;
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                {
+                    uint j = tid + k * G;
+                    if (k < uint(ROWS) && j < p.n)
+                        p.out[base + j] = STORE(xv[k] * rstd * weight(j));
+                }
+            }
+            else if (OP == LAYERNORM_RMS_BACKWARD)
+            {
+                T rstd = p.rstd[row];
+                T ds = T(0);
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                {
+                    uint j = tid + k * G;
+                    if (k < uint(ROWS) && j < p.n)
+                        ds += gv[k] * weight(j) * xv[k];
+                }
+                T bc = -reduce_sum(ds, tid) * rstd * rstd * rstd / n;
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                {
+                    uint j = tid + k * G;
+                    if (k < uint(ROWS) && j < p.n)
+                        p.out[base + j] = STORE(rstd * gv[k] * weight(j) + bc * xv[k]);
+                }
+            }
+            else if (OP == LAYERNORM_FORWARD)
+            {
+                T s = T(0);
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                    if (k < uint(ROWS) && tid + k * G < p.n)
+                        s += xv[k];
+                T mean = reduce_sum(s, tid) / n;
+                T q = T(0);
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                {
+                    if (k < uint(ROWS) && tid + k * G < p.n)
+                    {
+                        T d = xv[k] - mean;
+                        q += d * d;
+                    }
+                }
+                T var = reduce_sum(q, tid) / n;
+                T rstd = T(1) / sqrt(max(var, T(0)) + param(p.eps));
+                if (tid == 0)
+                {
+                    p.mean[row] = mean;
+                    p.rstd[row] = rstd;
+                }
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                {
+                    uint j = tid + k * G;
+                    if (k < uint(ROWS) && j < p.n)
+                    {
+                        T y = (xv[k] - mean) * rstd * weight(j);
+                        p.out[base + j] = STORE(HAS_B != 0 ? y + WLOAD(p.b[j]) : y);
+                    }
+                }
+            }
+            else
+            {
+                T mean = p.mean[row], rstd = p.rstd[row];
+                T ds = T(0), db = T(0);
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                {
+                    uint j = tid + k * G;
+                    if (k < uint(ROWS) && j < p.n)
+                    {
+                        T gw = gv[k] * weight(j);
+                        ds += gw * xv[k];
+                        db += gw;
+                    }
+                }
+                ds = reduce_sum(ds, tid);
+                db = reduce_sum(db, tid);
+                T bc = (db * mean - ds) * rstd * rstd * rstd / n;
+                T cc = -bc * mean - db * rstd / n;
+                [ForceUnroll]
+                for (uint k = 0; k < KMAX; k++)
+                {
+                    uint j = tid + k * G;
+                    if (k < uint(ROWS) && j < p.n)
+                        p.out[base + j] = STORE(rstd * gv[k] * weight(j) + bc * xv[k] + cc);
+                }
+            }
+            continue;
+        }
         if (OP == LAYERNORM_RMS_FORWARD)
         {
             T q = T(0);
