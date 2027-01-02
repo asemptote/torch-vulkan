@@ -1,6 +1,6 @@
 """Checks torch.exp, log, exp2, log2, log10, expm1, log1p, sinh, cosh, tanh,
-asinh, acosh, atanh, erf, erfc, sin and cos on device "vk" (float32) against
-the correctly rounded result for every float32 input (#54,
+asinh, acosh, atanh, erf, erfc, sin, cos and atan on device "vk" (float32)
+against the correctly rounded result for every float32 input (#54,
 shaders/_cr32.slang).
 
     python tools/dev/cr32_check.py exp [--chunks 0:256]
@@ -33,13 +33,13 @@ import numpy as np
 mpmath.mp.prec = 200
 NUMPY = {"exp": np.exp, "log": np.log, "exp2": np.exp2, "log2": np.log2, "log10": np.log10,
          "expm1": np.expm1, "log1p": np.log1p, "sinh": np.sinh, "cosh": np.cosh, "tanh": np.tanh,
-         "sin": np.sin, "cos": np.cos, "asinh": np.arcsinh, "acosh": np.arccosh, "atanh": np.arctanh,
+         "sin": np.sin, "cos": np.cos, "atan": np.arctan, "asinh": np.arcsinh, "acosh": np.arccosh, "atanh": np.arctanh,
          "erf": lambda d: np.frompyfunc(math.erf, 1, 1)(d).astype(np.float64),  # (libm's, under an ulp)
          "erfc": lambda d: np.frompyfunc(math.erfc, 1, 1)(d).astype(np.float64)}
 MPMATH = {"exp": mpmath.exp, "log": mpmath.log, "exp2": lambda v: mpmath.power(2, v),
           "log2": lambda v: mpmath.log(v, 2), "log10": mpmath.log10, "expm1": mpmath.expm1,
           "log1p": mpmath.log1p, "sinh": mpmath.sinh, "cosh": mpmath.cosh, "tanh": mpmath.tanh,
-          "sin": mpmath.sin, "cos": mpmath.cos, "asinh": mpmath.asinh, "acosh": mpmath.acosh, "atanh": mpmath.atanh,
+          "sin": mpmath.sin, "cos": mpmath.cos, "atan": mpmath.atan, "asinh": mpmath.asinh, "acosh": mpmath.acosh, "atanh": mpmath.atanh,
           "erf": mpmath.erf, "erfc": mpmath.erfc}
 CHUNK = 1 << 24
 
@@ -90,7 +90,7 @@ def inputs(fn, c):
         dom = x >= 1
     elif fn == "atanh":
         dom = np.abs(x) <= 1
-    elif fn.startswith("exp") or fn in ("sin", "cos", "sinh", "cosh", "tanh", "asinh", "erf", "erfc"):
+    elif fn.startswith("exp") or fn in ("sin", "cos", "atan", "sinh", "cosh", "tanh", "asinh", "erf", "erfc"):
         dom = True
     else:
         dom = x > (-1 if fn == "log1p" else 0)

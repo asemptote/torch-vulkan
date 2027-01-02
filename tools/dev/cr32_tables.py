@@ -1,7 +1,7 @@
 """Generates crates/vkcore/shaders/_cr32_tables.slang: the constants of the
-correctly rounded float32 exp, log, erf, sin and cos (shaders/_cr32.slang,
-#54), each as
-the bits of one to three floats whose sum is the value to about 2^-72.
+correctly rounded float32 exp, log, erf, sin, cos and atan
+(shaders/_cr32.slang, #54), each as the bits of one to three floats whose
+sum is the value to about 2^-72.
 
     python tools/dev/cr32_tables.py > crates/vkcore/shaders/_cr32_tables.slang
 
@@ -164,6 +164,12 @@ def main():
     out.append("static uint CR32_SINPI64[99] = {")
     for k in range(33):
         out.append(f"    {hexes(split(mpmath.sin(k * mpmath.pi / 64)))},")
+    out.append("};")
+    # atan (M216): atan(k/64), k = 0..64, for atan u = atan(k/64) + atan t
+    out.append("// atan(k/64), k = 0..64 (hi, mid, lo)")
+    out.append("static uint CR32_ATAN64[195] = {")
+    for k in range(65):
+        out.append(f"    {hexes(split(mpmath.atan(mpmath.mpf(k) / 64)))},")
     out.append("};")
     print("\n".join(out))
 
