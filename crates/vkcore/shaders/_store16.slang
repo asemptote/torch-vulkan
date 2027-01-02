@@ -26,3 +26,11 @@ S16 store16(float f)
     return uint16_t(u >> 16);
 }
 #endif
+
+#if defined(T_f16) || defined(T_bf16) || defined(T_f16a) || defined(T_bf16a) || defined(T_f16b) || defined(T_bf16b)
+// Half j & 1 of a 32-bit word (j counts halves: even the low, at the lower
+// address; odd the high), and value v placed in that half: eight values per
+// 16-byte access (unary.slang's and binary.slang's f16w and bf16w, M264).
+S16 part16(uint w, int j) { return bit_cast<S16>(uint16_t((w >> ((j & 1) * 16)) & 0xffffu)); }
+uint half16(S16 v, int j) { return uint(bit_cast<uint16_t>(v)) << ((j & 1) * 16); }
+#endif
