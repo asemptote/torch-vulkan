@@ -6,6 +6,7 @@
 #include "strided.h"
 #include "vk.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
@@ -65,8 +66,8 @@ bool exact_operands(const char* kernel, const std::vector<uint32_t>& spec) {
   if (family == "move") {
     return !spec.empty() && (spec[0] == op::MOVE_COPY || spec[0] == op::MOVE_FILL);
   }
-  for (std::string_view f : {"unary", "binary", "cunary", "cbinary", "cabs", "cast", "compare", "special", "ternary",
-                             "where", "iota", "index"}) {
+  for (std::string_view f : {"unary", "binary", "cunary", "cbinary", "cabs", "cast", "castw", "compare", "special",
+                             "ternary", "where", "iota", "index"}) {
     if (family == f) return true;
   }
   return false;
@@ -180,11 +181,26 @@ bool vector16w_on() {
 
 // The vector version's suffix ("v": four values per access, "w": eight
 // 16-bit values) where kernel has one that its operands allow, with dims and
-// itemsize rewritten for it; nullptr otherwise.
+// itemsize rewritten for it; nullptr otherwise. 16-bit ternary kernels
+// (lerp, addcmul, addcdiv, clamp) have the eight-value one only (M274).
 template <size_t K>
 const char* vector_suffix(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
                           std::array<int64_t, K>& itemsize) {
   std::string_view name(kernel);
+  if (K == 4 && (name == "ternary_f16" || name == "ternary_bf16")) {
+    // eight values per 16-byte access only (M274): a multiple of 8 values,
+    // every operand present 16-byte aligned and contiguous
+    if (dims.ndim() != 1 || dims.size[0] % 8 != 0 || dims.size[0] / 8 >= (int64_t(1) << 31) || !vector16_on() ||
+        !vector16w_on()) {
+      return nullptr;
+    }
+    for (size_t k = 0; k < K; ++k) {
+      if (base[k] != 0 && (dims.stride[0][k] != 1 || base[k] % 16 != 0 || itemsize[k] != 2)) return nullptr;
+    }
+    dims.size[0] /= 8;
+    for (size_t k = 0; k < K; ++k) itemsize[k] = base[k] != 0 ? 16 : itemsize[k];
+    return "w";
+  }
   bool wide = name == "unary_f32" || name == "binary_f32";
   if (K != 3 ||
       !(wide || name == "unary_f16" || name == "unary_bf16" || name == "binary_f16" || name == "binary_bf16") ||
@@ -235,6 +251,38 @@ const char* move_wide(const char* kernel, const std::vector<uint32_t>& spec, Str
   return nullptr;
 }
 
+// A float16/bfloat16 <-> float32 cast (cast.slang) of one contiguous run:
+// castw.slang's version (M274), four values per access to float32 (a
+// multiple of 4 values, the 16-bit source 8-byte aligned, the float32
+// destination 16-byte aligned), eight from float32 (a multiple of 8, both
+// 16-byte aligned), where the eight-value 16-bit kernels are on
+// (vector16w_on: Intel); nullptr otherwise.
+template <size_t K>
+const char* cast_wide(const char* kernel, StridedDims<K>& dims, const std::array<uint64_t, K>& base,
+                      std::array<int64_t, K>& itemsize) {
+  std::string_view name(kernel);
+  const char* wide = name == "cast_f16_f32"   ? "castw_h2f"
+                     : name == "cast_bf16_f32" ? "castw_b2f"
+                     : name == "cast_f32_f16"  ? "castw_f2h"
+                     : name == "cast_f32_bf16" ? "castw_f2b"
+                                               : nullptr;
+  if (K != 3 || wide == nullptr) {
+    return nullptr;
+  }
+  int64_t per = itemsize[0] == 4 ? 4 : 8;  // (to float32: 4)
+  if (dims.ndim() != 1 || base[2] != 0 || dims.size[0] % per != 0 || dims.size[0] / per >= (int64_t(1) << 31) ||
+      !vector16_on() || !vector16w_on()) {
+    return nullptr;
+  }
+  for (size_t k = 0; k < 2; ++k) {
+    if (dims.stride[0][k] != 1 || base[k] % std::min<int64_t>(16, per * itemsize[k]) != 0) return nullptr;
+  }
+  dims.size[0] /= per;
+  itemsize[0] *= per;
+  itemsize[1] *= per;
+  return wide;
+}
+
 template <size_t K>
 void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::array<const at::Tensor*, K>& ops,
             c10::ArrayRef<uint64_t> bits) {
@@ -251,6 +299,10 @@ void launch(const char* kernel, const std::vector<uint32_t>& spec, const std::ar
   StridedDims<K> dims = plan_operands<K>(out, ops);
   if (const char* wide = move_wide<K>(kernel, spec, dims, base, itemsize)) {
     launch_dims<K>(wide, spec, dims, base, itemsize, bits);
+    return;
+  }
+  if (const char* wide = cast_wide<K>(kernel, dims, base, itemsize)) {
+    launch_dims<K>(wide, {}, dims, base, itemsize, bits);
     return;
   }
   if (const char* suffix = vector_suffix<K>(kernel, dims, base, itemsize)) {
