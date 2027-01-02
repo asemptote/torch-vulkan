@@ -483,6 +483,44 @@ double cr64_log_k(double x, int k)
 }
 
 double log_cr64(double x) { return cr64_log_k(x, 0); }
+
+// ---------------------------------------------------------------- x^y
+
+// x^y for finite x > 0 and finite y != 0 (#391, M288): e^(y ln x) with ln x
+// as a double-double (about 2^-78 relative) and y ln x = t as a double-double
+// (y exact): |t| <= 745 gives t within 2^-68 absolute, so the fast path's
+// result is within about 2^-67 relative, and Ziv's test at 2^-64 decides it
+// or the slow path redoes it in triple-double (ln x to about 2^-135). A
+// result exactly halfway between two doubles (x^n for some x of 27 bits or
+// fewer) is left to the slow path's nearest, as the CPU's pow.
+double pow_cr64(double x, double y)
+{
+    if (abs(y) > 1.180591620717411303424e21l)  // |y| > 2^70: |y ln x| > 2^17 for x != 1
+        return (x > 1.0l) == (y > 0.0l) ? f64_inf() : 0.0l;
+    double2 l = cr64_ln(x, false).xy;
+    double2 t = cr64_two_prod(y, l.x);
+    t = cr64_fast_two_sum(t.x, t.y + y * l.y);
+    if (t.x > 709.79l) return f64_inf();  // (e^t overflows from 709.7827)
+    if (t.x < -745.2l) return 0.0l;      // (under half the smallest subnormal from -745.1332)
+    double kf = floor(t.x * cr64_d(CR64_EXP_C[4]) + 0.5l);
+    int k = int(kf);
+    double2 r = dd_add(cr64_exp_reduce(t.x, kf, false).xy, double2(t.y, 0.0l));
+    double rh = r.x;
+    double p = (rh * rh) * (0.5l + rh * (cr64_d(CR64_INV_FACT[3 * 3]) + rh * (cr64_d(CR64_INV_FACT[3 * 4])
+                                                                             + rh * cr64_d(CR64_INV_FACT[3 * 5]))));
+    double2 q = cr64_fast_two_sum(rh, r.y + p);
+    double2 tt = cr64_exp_t((k >> 6) & 63, k & 63);
+    double2 tq = dd_mul(tt, q);
+    double2 yv = cr64_two_sum(tt.x, tq.x);
+    yv = cr64_fast_two_sum(yv.x, (yv.y + tq.y) + tt.y);
+    bool ok;
+    double res = cr64_round(double3(yv.x, yv.y, 0.0l), k >> 12, 5.42101086242752217e-20l, ok);  // 2^-64
+    if (ok) return res;
+    double3 lt = cr64_ln(x, true);
+    double3 tt3 = td_mul(double3(y, 0.0l, 0.0l), lt);
+    double3 rt = td_add(cr64_exp_reduce(tt3.x, kf, true), double3(tt3.y, tt3.z, 0.0l));
+    return cr64_exp_tail_slow(rt, k);
+}
 double log2_cr64(double x) { return cr64_log_k(x, 1); }
 double log10_cr64(double x) { return cr64_log_k(x, 2); }
 
