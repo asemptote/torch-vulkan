@@ -1811,6 +1811,20 @@ def test_norm_16bit_statistics_in_fours(onepass):
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 
 
+@pytest.mark.parametrize("onepass", [0, 1])
+def test_norm_float32_statistics_in_fours(onepass):
+    # test_norm_statistics_against_float64 with the float32 statistics' sums
+    # four values a step (TORCH_VK_VEC32=1: M264, on every GPU), the moments
+    # in one pass and in two, in a subprocess
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
+    out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
+                          "test_norm_statistics_against_float64"],
+                         env=dict(os.environ, TORCH_VK_VEC32="1", TORCH_VK_NORM_ONEPASS=str(onepass)),
+                         capture_output=True, text=True, timeout=900)
+    assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
 NORM16_VEC_SCRIPT = r"""
 import hashlib, sys, torch, torch.nn.functional as F, torch_vulkan as tv
 A = torch.ops.aten
@@ -1831,17 +1845,17 @@ def h(*ts):
         t[t.isnan()] = float("nan")
         d.update(t.view(torch.int32).numpy().tobytes())
     return d.hexdigest()[:16]
-for dtype in (torch.float16, torch.bfloat16):
+for dtype in [getattr(torch, s) for s in sys.argv[1:]] or [torch.float16, torch.bfloat16]:
     for shape in [(2, 3, 4, 5), (3, 5, 7, 7), (2, 6, 14, 14), (4, 8, 8, 8), (1, 4, 2, 2), (5, 2, 1, 12), (2, 3, 6, 10)]:
         c = shape[1]
-        for pdtype in (dtype, torch.float32):
+        for pdtype in dict.fromkeys((dtype, torch.float32)):
             x = make(shape, 3, 2)
             x.view(-1)[:4] = special[:4] if shape == (2, 6, 14, 14) else x.view(-1)[:4]
             gy = make(shape)
             xv, gv = x.to(dtype).to("vk"), gy.to(dtype).to("vk")
             w, b = make((c,)).to(pdtype).to("vk"), make((c,)).to(pdtype).to("vk")
             rm, rv = make((c,)).to(pdtype).to("vk"), (make((c,)).abs() + 0.5).to(pdtype).to("vk")
-            for off in (0, 1):  # (1: x and g 2 bytes past an 8-byte boundary: the one-value kernels)
+            for off in (0, 1):  # (1: x and g one value past an aligned start: the one-value kernels)
                 xo = torch.empty(xv.numel() + 1, dtype=dtype, device="vk")[off:off + xv.numel()].view(shape).copy_(xv)
                 go = torch.empty(gv.numel() + 1, dtype=dtype, device="vk")[off:off + gv.numel()].view(shape).copy_(gv)
                 y, sm, si = A.native_batch_norm(xo, w, b, rm.clone(), rv.clone(), True, 0.1, 1e-5)
@@ -1889,6 +1903,28 @@ def test_norm_16bit_vectors_bit_identical():
     assert runs["1"][0] == runs["0"][0]
     # (four-value launches of NORMGRAD_APPLY_BN 1, _APPLY_GN 2 and _AFFINE 4)
     assert sum(runs["0"][1].values()) == 0 and min(runs["1"][1].values()) >= 8, runs
+
+
+def test_norm_float32_vectors_bit_identical():
+    # float32 batch norm's output and input gradient, as
+    # test_norm_16bit_vectors_bit_identical: four values a thread a step where
+    # L is a multiple of 4 and the operands 16-byte aligned (M264; on by
+    # default on Intel, TORCH_VK_VEC32=1 turns it on on every GPU), and
+    # evaluation's with the bits of the one-value kernels (TORCH_VK_VEC32=0)
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: new four-value paths stay off there until M246's lost devices are understood")
+    runs = {}
+    for v in ("1", "0"):
+        out = subprocess.run([sys.executable, "-c", NORM16_VEC_SCRIPT, "float32"], capture_output=True, text=True,
+                             env=dict(os.environ, TORCH_VK_VEC32=v, TORCH_VK_TRACE="1"), timeout=900)
+        assert out.returncode == 0 and last_line(out.stdout) == "ok", out.stdout[-2000:] + out.stderr[-3000:]
+        lines = out.stdout.splitlines()
+        trace = [s for s in lines + out.stderr.splitlines() if s.startswith("[torch_vulkan] normgrad_f32")]
+        runs[v] = ([s for s in lines if not s.startswith(("BLAS : ", "[torch_vulkan]"))],
+                   {op: sum(1 for s in trace if f"[{op}, " in s and ", 256, 0, 1]" in s) for op in (1, 2, 4)})
+    assert runs["1"][0] == runs["0"][0]
+    # (four-value launches of NORMGRAD_APPLY_BN 1, _APPLY_GN 2 and _AFFINE 4; one dtype)
+    assert sum(runs["0"][1].values()) == 0 and min(runs["1"][1].values()) >= 4, runs
 
 
 def test_batch_norm_integer_inputs_raise():
@@ -2566,6 +2602,46 @@ def test_direct_conv(route):
     if last == "skip":
         pytest.skip("no 16-lane subgroups with shuffles")
     assert float(last) <= 1.0
+
+
+WIDE_CONV_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+if tv._native.kernel_subgroup_size("conv4s_f32_d1_r8n1") != 16:
+    print("skip")
+    raise SystemExit
+torch.manual_seed(0)
+h = hashlib.sha1()
+for dtype in (torch.float32, torch.bfloat16):
+    for n, cin, cout, spatial, dil in [(2, 64, 64, (40, 48), 1), (2, 96, 64, (33, 41), 2), (1, 64, 80, (4099,), 1)]:
+        dims = len(spatial)
+        conv = F.conv2d if dims == 2 else F.conv1d
+        x = torch.randn((n, cin) + spatial).to(dtype).to("vk")
+        w = (torch.randn((cout, cin) + (3,) * dims) / 16).to(dtype).to("vk")
+        y = conv(x, w, None, 1, dil, dil)
+        g = torch.randn(y.shape).to(dtype).to("vk")
+        dx = torch.ops.aten.convolution_backward(g, x, w, None, [1] * dims, [dil] * dims, [dil] * dims, False,
+                                                 [0] * dims, 1, [True, False, False])[0]
+        for t in (y, dx):
+            h.update(t.cpu().float().numpy().tobytes())
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(h.hexdigest())
+"""
+
+
+def test_direct_conv_wide():
+    # 3 inner taps and 64 or more input channels, which take im2col columns
+    # on Intel by default (M270): the same bits as the direct kernel
+    # (TORCH_VK_CONV=direct), forward and input gradient, both of whose
+    # float32 sums run in the same order
+    outs = []
+    for route in ("direct", "im2col"):
+        out = subprocess.run([sys.executable, "-c", WIDE_CONV_SCRIPT], env=dict(os.environ, TORCH_VK_CONV=route),
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        outs.append(last_line(out.stdout))
+    if outs[0] == "skip":
+        pytest.skip("no 16-lane subgroups with shuffles")
+    assert outs[0] == outs[1]
 
 
 STRIDE2_SCRIPT = r"""

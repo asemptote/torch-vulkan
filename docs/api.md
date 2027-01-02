@@ -66,8 +66,39 @@ go to the current device, `vk:0` unless `set_device` or `device` says
 otherwise (per thread). The random generator is shared by the devices.
 Listing one GPU twice (`TORCH_VK_DEVICE=0,0`) gives two Vulkan devices on
 it, which is how the tests check several devices on a machine with one.
-Copies between devices go through the host's memory; `DataParallel` and
-`DistributedDataParallel` are not supported.
+Copies between devices go through the host's memory; `DataParallel` is
+not supported. For training on several devices, use one process per device
+and `DistributedDataParallel` (below).
+
+## Training on several devices: `torch.distributed`
+
+`import torch_vulkan` registers a `torch.distributed` backend, `"vk"`, for
+one process per device, as NCCL is used with CUDA:
+
+```python
+# TORCH_VK_DEVICE=0,1 torchrun --nproc-per-node 2 train.py
+import os, torch, torch.distributed as dist, torch_vulkan
+torch.vk.set_device(int(os.environ["LOCAL_RANK"]))   # this process's device
+dist.init_process_group("vk")
+model = torch.nn.parallel.DistributedDataParallel(model.to("vk"))
+```
+
+Every sum, product, minimum, maximum or average of vk tensors is computed
+on the device by torch-vulkan's kernels, adding the ranks' values in rank
+order 0, 1, 2, ... on every rank: every rank gets the same bits, the bits
+one device gets by adding the same tensors in that order. float16 and
+bfloat16 accumulate in float32 and round once. Host memory only carries
+bytes between processes: shared memory when every rank is on one machine,
+Gloo's byte-moving collectives otherwise (`TORCH_VK_DIST_TRANSPORT=shm` or
+`gloo` chooses). CPU tensors in the same group go to Gloo.
+
+All-reduce, broadcast, all-gather (list and tensor forms), reduce,
+reduce-scatter (both forms), gather, scatter and barrier are supported, with
+the reduce ops `SUM`, `AVG`, `PRODUCT`, `MIN`, `MAX`, `BAND`, `BOR` and
+`BXOR`; `PREMUL_SUM`, all-to-all, and `send`/`recv` of vk tensors are not yet.
+Each collective finishes before it returns, so communication does not yet
+overlap the backward pass (docs/log/M254). Several processes may share one
+device, which is how the tests run.
 
 ## Device memory
 
@@ -176,9 +207,9 @@ within half an ulp of the exact value; the other transcendental functions
 are about 1 ulp, like the CPU's own:
 
 - float32: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sin`,
-  `cos`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `erf`, `erfc`,
-  and division, `sqrt` and `rsqrt`. (float16 and bfloat16 evaluate these in
-  float32 and round that result once more.)
+  `cos`, `atan`, `sinh`, `cosh`, `tanh`, `asinh`, `acosh`, `atanh`, `erf`,
+  `erfc`, and division, `sqrt` and `rsqrt`. (float16 and bfloat16 evaluate
+  these in float32 and round that result once more.)
 - float64: `exp`, `exp2`, `expm1`, `log`, `log2`, `log10`, `log1p`, `sinh`,
   `cosh`, `tanh`, `erf`, and division.
 
@@ -314,6 +345,7 @@ release, and a change to one is announced in the release notes.
 |---|---|
 | `TORCH_VK_CPU_FALLBACK=1` | Run an op that has no Vulkan kernel for its arguments on the CPU (with a one-time warning, counted in `fallback_counts()`) instead of raising `NotImplementedError`, the default. `0` keeps it off. See [The CPU fallback](#the-cpu-fallback). |
 | `TORCH_VK_DEVICE=i` or `name` | The Vulkan device to run on: an index into `physical_devices()`, or a part of a device's name, case ignored (the first device that has it), such as `nvidia` or `llvmpipe`. A value that matches no device is an error that lists them. By default the first discrete GPU, else the first integrated one, else the first device. A comma-separated list makes several devices, `vk:0`, `vk:1`, ... in its order (`TORCH_VK_DEVICE=0,1`, `nvidia,llvmpipe`); see [Several devices](#several-devices). |
+| `TORCH_VK_DIST_TRANSPORT=shm` or `gloo` | How the `"vk"` `torch.distributed` backend moves bytes between processes: shared memory (the default when every rank is on one machine) or Gloo (the default otherwise). See [Training on several devices](#training-on-several-devices-torchdistributed). |
 | `TORCH_VK_FP16_ARITHMETIC=1` | Start with float16 arithmetic allowed (`set_fp16_arithmetic(True)`; see [float16 arithmetic](#float16-arithmetic)). |
 | `TORCH_VK_CACHE_DIR=dir` | Directory for the compiled-pipeline cache (default `%LOCALAPPDATA%\torch-vulkan`, else `$XDG_CACHE_HOME/torch-vulkan`, else `~/.cache/torch-vulkan`); set but empty, nothing is kept on disk. It holds one `pipelines-<key>.bin` per build of the kernels and per GPU and driver. Files not used for 30 days, and other builds' or GPUs' files beyond 256 MB in all (least recently used first), are removed when torch-vulkan starts, as is the single `pipelines.bin` of releases up to 0.2. |
 | `TORCH_VK_DISABLE=a,b,...` | Hide device features: `int64`, `float64`, `int16`, `float16`, `int8`, `storage16`, `storage8`, `denorm`, `subgroups`, `coopmat`, `bfloat16`. To work around a driver's bug in one feature, or to test a smaller GPU's code paths on a bigger one. |
@@ -332,7 +364,7 @@ in [kernel-routes.md](kernel-routes.md).
 | Variable | Kind | Effect |
 |---|---|---|
 | `TORCH_VK_GEMM=tiled`, `float4` or `subgroup` | kernel | The matrix-multiply kernel: `float4` is the default on Arm GPUs, `subgroup` on other GPUs with subgroup size control, `tiled` elsewhere. `float4` shares operands across subgroups where the GPU runs 16-lane subgroups (Mali's Valhall GPUs; `TORCH_VK_DISABLE=subgroups` turns that off), and there also runs float16 and bfloat16 products, computed in float32. By default float16 and bfloat16 products use cooperative matrices (tensor cores) where available; setting this variable runs them in float32 instead. |
-| `TORCH_VK_CONV=im2col` or `direct` | kernel | Stride-1 convolutions: `im2col` runs them as im2col columns and a matrix product, `direct` with the direct convolution kernel (`conv4s.slang`) wherever the GPU can run it (16-lane subgroups: Intel, Mali). By default, direct wherever it runs except on Mali, where only float16 arithmetic and float16 and bfloat16 with 5 or more inner taps take it; im2col elsewhere and where the direct kernel does not apply. `im2col` also turns off the implicit 16-bit convolutions on cooperative matrices (`convcm.slang`, `convcmw.slang`). |
+| `TORCH_VK_CONV=im2col` or `direct` | kernel | Stride-1 convolutions: `im2col` runs them as im2col columns and a matrix product, `direct` with the direct convolution kernel (`conv4s.slang`) wherever the GPU can run it (16-lane subgroups: Intel, Mali). By default, direct wherever it runs except on Mali, where only float16 arithmetic and float16 and bfloat16 with 5 or more inner taps take it, and on Intel, where 1-D and 2-D ones with 3 inner taps and 64 or more input channels, ungrouped, take im2col (M270); im2col elsewhere and where the direct kernel does not apply. `im2col` also turns off the implicit 16-bit convolutions on cooperative matrices (`convcm.slang`, `convcmw.slang`). |
 | `TORCH_VK_BCAST_BMM=0` or `1` | kernel | `bmm` with the first matrix broadcast over the batch (stride 0), as 1 x 1 convolutions' forwards and input gradients run: `1` as a batched product reading the second matrix and writing the result in place, `0` as one product of the batches side by side, which transposes the second matrix and the result. By default `1` on Intel GPUs for 48 or more columns, `0` elsewhere. The results are the same bits on the HD 530 (M244). |
 | `TORCH_VK_GW_ROWS_S1=0` or `1` | kernel | 2-D weight gradients at stride 1 that would take im2col columns and one product (float32, and float16 and bfloat16 without cooperative matrices): `1` takes im2col rows and a product in the other order instead, `0` never. By default on Intel GPUs from 100 output positions, and on AMD GPUs from 100 positions with at least 128 input channels, where it was measured faster; elsewhere never (docs/log/M233). |
 | `TORCH_VK_GWG=0` or `1`, `TORCH_VK_GWG_PER=n` | kernel | `0` turns off, `1` turns on wherever it runs (by default on AMD and Intel), the weight gradient of 2-D grouped convolutions with 9 to 32 channels a group by `gwgrp.slang` (then im2col columns and a batched product); `TORCH_VK_GWG_PER` sets the output positions each workgroup sums (default 256). For comparisons (docs/log/M194). |
@@ -342,7 +374,7 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_CONVT_EXACT=0` or `1` | kernel | Strided transposed convolutions (and so the input gradients of strided convolutions) whose kernel is not a multiple of the stride, with dilation 1 along the strided dims: `1` runs one convolution per phase with that phase's own taps, written into a strided slice of the output; `0` one convolution for all phases with each phase's taps padded to the longest (zeros included), then interleaved. By default `1` on Intel and AMD where the padded taps are at least 1.5 times the real ones (3 × 3 at stride 2) and there are at least 2^25 multiply-adds, `0` elsewhere. For comparisons (docs/log/M234, M262). |
 | `TORCH_VK_NORM_LANES=n` | kernel | Batch norm's (and group norm's) statistics, forward and backward: `n` threads per channel (16, 32, 64, 128 or 256; a workgroup of 256 takes 256 / `n` channels). The default is 256, except on Intel GPUs (about one thread per 128 values of a channel, from 16) and AMD GPUs (64 for up to 512 values a channel), where fewer were measured faster for short channels (docs/log/M230). |
 | `TORCH_VK_NORM_ONEPASS=0` or `1` | kernel | Batch norm's and group norm's forward statistics in one pass over the input (Welford's update, then Chan et al.'s combination) or two (the mean, then the squared deviations). One pass is the default on AMD and Intel GPUs, where it was measured faster, two elsewhere (docs/log/M230). |
-| `TORCH_VK_NORM_PER=n` | tuning | Batch norm's output and input gradient, and group norm's input gradient (the element-wise launches of `normgrad.slang`): about `n` elements a thread (1–64; groups of four values where `TORCH_VK_VEC16` applies). The default is 8 on Intel GPUs, where it was measured faster, and 1 elsewhere. The results are the same whatever `n` (docs/log/M231). |
+| `TORCH_VK_NORM_PER=n` | tuning | Batch norm's output and input gradient, and group norm's input gradient (the element-wise launches of `normgrad.slang`): about `n` elements a thread (1–64; groups of four values where `TORCH_VK_VEC16` or `TORCH_VK_VEC32` applies). The default is 8 on Intel GPUs, where it was measured faster, and 1 elsewhere. The results are the same whatever `n` (docs/log/M231). |
 | `TORCH_VK_DWCONV=0` | kernel | Depthwise convolutions (one input channel per group) without the depthwise kernel (`dwconv.slang`): as grouped products of im2col columns. |
 | `TORCH_VK_DW2D=0` or `1` | kernel | 2-D depthwise convolutions with a square 3 × 3, 5 × 5 or 7 × 7 kernel, stride 1 or 2 and dilation 1 (float32, float16 and bfloat16), and the input's gradient of those at stride 1, in strips of outputs (`dw2d.slang`), at stride 2 in blocks (`dw2dx.slang`, where `TORCH_VK_DW_INPUT_GRAD` is `block`, its default on AMD and Intel), and their weight gradients in one pass (`dw2dw.slang`): `0` never, `1` on every GPU. By default on Intel and AMD. The outputs' and input gradients' bits are the same either way; the weight gradients are summed in another order. For comparisons (docs/log/M235, M236, M237, M262). |
 | `TORCH_VK_FUSION=1` or `0` | kernel | `torch.compile(backend="vk")`: `1` fuses on every device, `0` on none (the graph's ops run as with `backend="eager"`). By default it fuses on every device (until M250 not on Intel GPUs, where the interpreted fused kernels were slower than the ops they replace: docs/log/M198). |
@@ -386,6 +418,8 @@ in [kernel-routes.md](kernel-routes.md).
 | `TORCH_VK_GEMM_TILE=l`, `m` or `s` | tuning | The cooperative-matrix kernel's tile (128 x 256, 128 x 128 or 64 x 128) for every product it runs (float16, bfloat16, and float32 in bfloat16 parts), instead of choosing by the GPU's size. `l` needs 38 KiB of shared memory: on GPUs with less (AMD's RDNA2 integrated GPUs) `m` stands in for it. |
 | `TORCH_VK_GEMMSG_VEC=0` | tuning | The `subgroup` kernel reads B's blocks one value per load instead of four (float32, float16 and bfloat16 products whose B is 4-value aligned along its contiguous dimension). The results are the same bits; for testing (M240). |
 | `TORCH_VK_VEC16=0` or `1` | tuning | 16-bit unary and binary ops on contiguous, 8-byte aligned operands of a multiple of 4 values read and write four values per access, contiguous copies of 1-, 2- and 4-byte elements move up to 16 bytes per access, and 16-bit batch norm's and group norm's outputs, input gradients and statistics take four values per access where each channel's run of values is a multiple of 4: on by default on Intel, `1` turns them on and `0` off on every GPU. The results are the same bits, except that batch and group norm's statistics then add in another order (M261), and on AMD a float16 NaN from them may take the other sign (M243, M260). |
+| `TORCH_VK_VEC16W=0` or `1` | tuning | Where `TORCH_VK_VEC16` applies, 16-bit unary and binary ops on 16-byte aligned operands of a multiple of 8 values read and write eight values per access: on by default on Intel, `1` turns them on and `0` off on every GPU. The results are the same bits (M264). |
+| `TORCH_VK_VEC32=0` or `1` | tuning | float32 unary and binary ops on contiguous, 16-byte aligned operands of a multiple of 4 values read and write four values per access, and float32 batch norm's and group norm's outputs, input gradients and statistics take four values per access where each channel's run of values is a multiple of 4: on by default on Intel, `1` turns them on and `0` off on every GPU. The results are the same bits, except that batch and group norm's training statistics then add in another order (M264). |
 | `TORCH_VK_GEMMSG_PREFETCH=0` or `1` | tuning | Whether the `subgroup` kernel loads B's next block while it multiplies the current one: by default on every GPU but Intel's, where the registers it holds made products slower. The results are the same bits; for testing (M240). |
 | `TORCH_VK_GEMMSG_TILE=0`, `1` or `2` | tuning | The `subgroup` kernel's tile with 16 lanes (float32, float16 and bfloat16): `0` 32 x 64, `1` 64 x 32, `2` 128 x 16. By default each product takes the one whose padded size is least, if under 0.8 of 32 x 64's (products with few columns, such as 1 x 1 convolutions' weight gradients; docs/log/M249). For testing: the results are the same bits, except where the split of k changes with the tile. |
 | `TORCH_VK_UNMAPPED=1` | testing | Put every tensor in device memory the host does not map, as tensors past the mapped memory's limit are (see [Device memory](#device-memory)): for testing the host's copies to and from it on any GPU. `TORCH_VK_BARRIERS=check` does not check kernels' writes to unmapped memory. |
