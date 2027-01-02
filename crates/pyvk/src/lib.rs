@@ -109,17 +109,13 @@ fn locate(data: usize) -> PyResult<(u64, Arc<Runtime>)> {
     Ok((address, runtime_on(device as usize).map_err(PyRuntimeError::new_err)?))
 }
 
-fn rt_err(e: impl ToString) -> PyErr {
-    PyRuntimeError::new_err(e.to_string())
-}
-
 /// Submits the work queued so far on the device holding vk data pointer
 /// `data`; returns the timeline value that signals its end (the vk process
 /// group: docs/log/M258).
 #[pyfunction]
 fn flush_for(py: Python<'_>, data: usize) -> PyResult<u64> {
     let (_, rt) = locate(data)?;
-    py.detach(|| rt.flush()).map_err(rt_err)
+    py.detach(|| rt.flush().map_err(|e| e.to_string())).map_err(PyRuntimeError::new_err)
 }
 
 /// Copies `n` bytes from vk data pointer `src` to host address `dst` once
@@ -130,7 +126,7 @@ fn flush_for(py: Python<'_>, data: usize) -> PyResult<u64> {
 #[pyfunction]
 fn read_after(py: Python<'_>, src: usize, dst: usize, n: usize, value: u64) -> PyResult<()> {
     let (address, rt) = locate(src)?;
-    py.detach(|| rt.read_after(address, unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n) }, value)).map_err(rt_err)
+    py.detach(|| rt.read_after(address, unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, n) }, value).map_err(|e| e.to_string())).map_err(PyRuntimeError::new_err)
 }
 
 /// Copies `n` bytes from host address `src` to vk data pointer `dst` once
@@ -140,7 +136,7 @@ fn read_after(py: Python<'_>, src: usize, dst: usize, n: usize, value: u64) -> P
 #[pyfunction]
 fn write_after(py: Python<'_>, dst: usize, src: usize, n: usize, value: u64) -> PyResult<()> {
     let (address, rt) = locate(dst)?;
-    py.detach(|| rt.write_after(address, unsafe { std::slice::from_raw_parts(src as *const u8, n) }, value)).map_err(rt_err)
+    py.detach(|| rt.write_after(address, unsafe { std::slice::from_raw_parts(src as *const u8, n) }, value).map_err(|e| e.to_string())).map_err(PyRuntimeError::new_err)
 }
 
 /// The operation codes the kernels take (`crates/vkcore/shaders/opcodes.txt`),
