@@ -221,7 +221,7 @@ impl KernelCache {
         // from its module as built (parsed once), before the rewrites
         // below, which then see only the program's code; as it was if the
         // pass does not handle it.
-        if name.ends_with("_slots") && prune_slots() {
+        if name.ends_with("_slots") {
             let module = self.slots.entry(name_static).or_insert_with(|| crate::specialise::Module::parse(words.clone()));
             if let Some(module) = module {
                 let mut values: Vec<(u32, u32)> = spec.iter().enumerate().map(|(i, &v)| (i as u32, v)).collect();
@@ -347,7 +347,7 @@ const CAP_BFLOAT16_COOPERATIVE_MATRIX: u32 = 5118; // BFloat16CooperativeMatrixK
 
 /// Kernels (by name prefix, first match) written for a fixed subgroup size,
 /// with the size each prefers.
-const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32), ("getrf_tall", 16), ("getrf_small", 16)];
+const SUBGROUP_KERNELS: &[(&str, u32)] = &[("gemmsg_f64", 8), ("gemmsg", 16), ("gemmcm", 32), ("convcm", 32), ("getrf_tall", 16), ("getrf_small", 16), ("layernormsg", 16)];
 
 /// Kernels (by name prefix) written for exactly this many lanes, which also
 /// run on devices without size control whose only subgroup size it is.
@@ -568,14 +568,6 @@ pub fn add_rounding_rte(words: &mut Vec<u32>, widths: u32) {
             add_float_mode(words, ROUNDING_RTE_MODE, width, ROUNDING_RTE_CAPABILITY);
         }
     }
-}
-
-/// Whether PROG=slots fused kernels are specialised by specialise.rs before
-/// the driver sees them: always, unless TORCH_VK_FUSED_PRUNE=0 (to compare
-/// with the module as it is; slow to build: docs/log/M250).
-fn prune_slots() -> bool {
-    static PRUNE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PRUNE.get_or_init(|| std::env::var("TORCH_VK_FUSED_PRUNE").as_deref() != Ok("0"))
 }
 
 /// The specialization constant `_half.slang`'s F16_HW reads.

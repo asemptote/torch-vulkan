@@ -740,13 +740,9 @@ void cumbest(bool is_min, const at::Tensor& x, const at::Tensor& v, const at::Te
 // cummax and cummin of rows of 8 or more by the segmented scan above, 1.4x
 // to 67x faster than one thread per row (rowscan.slang) on the HD 530 and
 // the AMD iGPU; shorter rows by rowscan, faster for rows of 4 on the HD 530
-// (M186). TORCH_VK_CUMBEST=0: rowscan always.
+// (M186).
 bool cumbest_rows(int64_t n) {
-  static const bool on = [] {
-    const char* e = std::getenv("TORCH_VK_CUMBEST");
-    return e == nullptr || std::string(e) != "0";
-  }();
-  return on && n >= 8;
+  return n >= 8;
 }
 
 template <uint32_t Op>

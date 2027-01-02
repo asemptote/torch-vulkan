@@ -186,7 +186,7 @@ float m_tanh(float x)
 }
 
 // 1 / (1 + e^-x), the division correctly rounded, as the CPU's (#54).
-float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + m_exp_cr(-x)); }  // (the exp op's e^-x, #54)
+float m_sigmoid(float x) { return m_div32(1.0f, 1.0f + m_exp(-x)); }  // (the CPU's formula, with the ~1-ulp exp: M286)
 
 // Cephes' sinhf and coshf; e^|x| / 2 as (e^(|x|/2) / 2) e^(|x|/2) where e^|x| overflows.
 float m_sinh(float x)
@@ -782,6 +782,10 @@ FT m_pow(FT x, FT y)
     else if (y == floor(y) && abs(y) <= FT(64) && (y >= FT(4) || y <= FT(-3)))
         r = ipow32(x, int(y));  // (nearly correctly rounded, as the CPU's pow: #54)
 #endif
+#if defined(T_f64) || defined(FMATH_F64)
+    else
+        r = pow_cr64(x, y);  // (#391, M288: squaring and y log x in float64 were up to 1,900 ulps off)
+#else
     else if (y == floor(y) && abs(y) <= FT(64))
     {
         FT base = y > FT(0) ? x : FT(1) / x;
@@ -795,18 +799,7 @@ FT m_pow(FT x, FT y)
         }
     }
     else
-    {
-#if defined(T_f64) || defined(FMATH_F64)
-        double l = log64(x);
-        double t = y * l;
-        double tl = fma(y, l, -t);
-        // (the correction only where exp(t) is finite and nonzero: for a huge
-        // t, its rounding error tl is huge too, and 1 + tl can be negative)
-        r = exp64(t);
-        if (r != 0.0l && !isinf(r)) r *= 1.0l + tl;
-#else
         r = pow32(x, y);
 #endif
-    }
     return neg ? -r : r;
 }

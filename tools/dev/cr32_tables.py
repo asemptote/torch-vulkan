@@ -139,6 +139,7 @@ def main():
     out.append("// Taylor coefficients f_k: k = 0..5 (hi, mid, lo), 6..10 (hi, lo), 11..15; rows 0..31:")
     out.append("// erf at i/8 (i = row), rows 32..108: e^(x^2) erfc(x) at i/8 (i = row - 28)")
     out.append("static uint CR32_ERF[3597] = {")
+    fast = []  # the fast path's coefficients, packed (M285)
 
     def row(co):
         parts = [p for k in range(6) for p in split(co[k])]
@@ -146,6 +147,8 @@ def main():
         parts += [rnd24(co[k]) if co[k] != 0 else 0.0 for k in range(11, 16)]
         assert len(parts) == 33
         out.append(f"    {hexes(parts)},")
+        f = [p for k in range(6) for p in parts[3 * k:3 * k + 2]] + [parts[18 + 2 * (k - 6)] for k in range(6, 11)]
+        fast.append(f + [0.0, 0.0, 0.0])
 
     for i in range(32):
         c = mpmath.mpf(i) / 8  # f_k = 2/sqrt(pi) (-1)^(k-1) H_(k-1)(c) e^(-c^2) / k!, exact zeros at 0
@@ -161,6 +164,14 @@ def main():
         for k in range(1, 15):
             co.append((2 * c * co[k] + 2 * co[k - 1]) / (k + 1))
         row(co)
+    out.append("};")
+    # The fast path's 17 coefficients of each row as 5 uint4 (f_0..f_5 hi,
+    # mid; f_6..f_10 hi; 3 zeros), so that it loads 5 vectors, not 17 floats
+    # (M285: the loads were two thirds of erf's time on the HD 530)
+    out.append("// per row of CR32_ERF: f_0..f_5 (hi, mid), f_6..f_10 (hi), 0, 0, 0")
+    out.append(f"static uint4 CR32_ERF4[{5 * len(fast)}] = {{")
+    for f in fast:
+        out.append("    " + " ".join(f"uint4({hexes(f[4 * q:4 * q + 4])})," for q in range(5)))
     out.append("};")
     # sin and cos (M213): x = j pi/64 + r. 64/pi's bits for Payne-Hanek's
     # reduction, in 32-bit words (no 64-bit integers): word k = floor(64/pi

@@ -128,14 +128,42 @@ uint32_t rows_spec(int64_t n, bool backward) {
   return k;
 }
 
+// Where the kernels keep a thread's values of a row in registers (rows_spec)
+// up to 8 of them, they also read the thread's values of the weight and bias
+// once, before its rows (shaders/_layernorm.slang's PARAMS, M277), and the
+// grid is kParamGroups workgroups taking many rows each, so that those reads
+// are shared: on the HD 530 10-34% faster at rows of 256 to 2048 values. With
+// 16 values a thread (forward, rows of 2049 to 4096) the registers are too
+// few: twice as slow. The results are the same bits.
+constexpr int64_t kParamGroups = 256;
+
+// Whether the kernels take their row sums' last steps, those below the
+// subgroup size, by subgroup shuffles (shaders/layernormsg.slang, M276), for
+// rows of up to kSubgroupSumsRow values: on by default on Intel, where
+// measured faster (the HD 530: 14-22% at rows of 256, none slower up to 3000;
+// at 4096, float32 forward took 0.6% longer); TORCH_VK_NORM_SG=1 (0) turns it
+// on (off) everywhere where the device runs them with a fixed subgroup size
+// (the same for every variant). The results are the same bits.
+constexpr int64_t kSubgroupSumsRow = 3072;
+bool subgroup_sums() {
+  VK_PER_DEVICE(bool, on, [] {
+    const char* env = std::getenv("TORCH_VK_NORM_SG");
+    bool wanted = env != nullptr && *env != 0 ? std::strcmp(env, "0") != 0 : vkt_vendor_id() == 0x8086;
+    return wanted && vkt_kernel_subgroup_size("layernormsg_f32") != 0;
+  }());
+  return on;
+}
+
 // (w16: w and b are 16-bit tensors of x's type t, read by the f16w / bf16w
 // kernels)
 void launch(uint32_t op, LayerNormParams& p, at::ScalarType t, bool has_w, bool has_b, bool w16 = false) {
-  int64_t groups = std::min<int64_t>(p.m, kMaxGroups);
+  uint32_t rows = rows_spec(p.n, op == op::LAYERNORM_BACKWARD || op == op::LAYERNORM_RMS_BACKWARD);
+  bool params = rows != 0 && rows <= 8 && (has_w || has_b);
+  int64_t groups = std::min<int64_t>(p.m, params ? kParamGroups : kMaxGroups);
   p.ngroups = static_cast<uint32_t>(groups);
-  dispatch(std::string("layernorm_") + storage_label(t) + (w16 ? "w" : ""),
-           {op, has_w ? 1u : 0u, has_b ? 1u : 0u,
-            rows_spec(p.n, op == op::LAYERNORM_BACKWARD || op == op::LAYERNORM_RMS_BACKWARD)},
+  std::string variant = std::string(storage_label(t)) + (w16 ? "w" : "");
+  bool sg = p.n <= kSubgroupSumsRow && subgroup_sums();
+  dispatch((sg ? "layernormsg_" : "layernorm_") + variant, {op, has_w ? 1u : 0u, has_b ? 1u : 0u, rows, params ? 1u : 0u},
            p, static_cast<uint32_t>(groups));
 }
 
