@@ -102,6 +102,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # slangc takes up to 7 GB for some kernels (fused_row's slots
+      # variants), and crates/vkcore/build.rs runs one per CPU, neighbouring
+      # variants of a shader together: more than the runner's 16 GB, which
+      # then kills the job ("The runner has received a shutdown signal",
+      # exit code 143). 16 GB more swap takes the peak without slowing the
+      # usual build.
+      - name: Swap
+        run: |
+          sudo fallocate -l 16G /ci-swap
+          sudo chmod 600 /ci-swap
+          sudo mkswap /ci-swap > /dev/null
+          sudo swapon /ci-swap
+          free -m
+
       - name: Slang
         run: |
           echo "RUNNER_IMAGE=$ImageOS-$ImageVersion" >> "$GITHUB_ENV"
@@ -143,6 +157,15 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+
+      # (as in `build`: slangc's peak)
+      - name: Swap
+        run: |
+          sudo fallocate -l 16G /ci-swap
+          sudo chmod 600 /ci-swap
+          sudo mkswap /ci-swap > /dev/null
+          sudo swapon /ci-swap
+          free -m
 
       # (vkcore's tests run on the GPU)
       - uses: ./.github/actions/lavapipe
