@@ -865,14 +865,30 @@ float ahyp_cr32(float x, int kind)
     return kind != 1 && x < 0.0f ? -r : r;
 }
 
+// For the erf series' fast path (M285): y t for a float t, and a + b
+// without the exact sum of the low parts (Dekker's add: its error is about
+// 2^-47 of |a| + |b|, against ff_add's 2^-47 of |a + b|; in the series each
+// step's sum is dominated by the coefficient or damped by later powers of t)
+float2 ff_mul_f(float2 a, float b)
+{
+    float2 p = two_prod32(a.x, b);
+    return cr32_fast_two_sum(p.x, p.y + a.y * b);
+}
+float2 ff_add_fast(float2 a, float2 b)
+{
+    float2 s = two_sum32(a.x, b.x);
+    return cr32_fast_two_sum(s.x, s.y + (a.y + b.y));
+}
+
 // ---------------------------------------------------------------- erf
 
 // erf a for 0 <= a <= 3.9192 by its Taylor series at c = i/8, the nearest
 // (|t| = |a - c| <= 1/16, t exact): the terms fall by about 2^-7 a degree
-// (M149). Fast path: f_10..f_6 in float, f_5..f_0 in double-float (about
-// 2^-47); slow path: f_15..f_11 in float, f_10..f_6 double-float, f_5..f_0
-// triple-float (about 2^-70). CR32_ERF holds each i's coefficients (33
-// floats: triples for k <= 5, pairs for 6..10, floats for 11..15).
+// (M149). Fast path: f_10..f_6 in float, f_5..f_0 in double-float (inside
+// the rounding test's 2^-42); slow path: f_15..f_11 in float, f_10..f_6
+// double-float, f_5..f_0 triple-float (about 2^-70). CR32_ERF holds each
+// i's coefficients (33 floats: triples for k <= 5, pairs for 6..10, floats
+// for 11..15); the fast path reads CR32_ERF4 instead (M285).
 float erf_cr32(float x)
 {
     if (isnan(x)) return x + x;
@@ -907,14 +923,7 @@ float erf_cr32(float x)
         int i = (int(a * 16.0f) + 1) >> 1;
         float t = a - float(i) * 0.125f;
         int b = 33 * i;  // k <= 5 at b + 3k, 6..10 at b + 18 + 2(k - 6), 11..15 at b + 28 + k - 11
-        float p = cr32_f(CR32_ERF[b + 26]);
-        [ForceUnroll]
-        for (int k = 9; k >= 6; k--)
-            p = cr32_f(CR32_ERF[b + 18 + 2 * (k - 6)]) + t * p;
-        float2 y = float2(p, 0.0f);
-        [ForceUnroll]
-        for (int k = 5; k >= 0; k--)
-            y = ff_add(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul(y, float2(t, 0.0f)));
+        float2 y = cr32_erf_series(i, t);
         r = cr32_round_any(y, 2.273736754e-13f, ok);  // 2^-42
         if (!ok)
         {
@@ -939,21 +948,30 @@ float erf_cr32(float x)
 
 // ---------------------------------------------------------------- erfc
 
-// Taylor series at row b of CR32_ERF (33 floats: f_0..f_5 as triples, f_6..f_10
-// as pairs, f_11..f_15 as floats) in t, |t| <= 1/16. Fast: f_10..f_6 in
-// float, f_5..f_0 in double-float (about 2^-47); slow: f_15..f_11 in float,
-// f_10..f_6 double-float, f_5..f_0 triple-float (about 2^-70).
-float2 cr32_erf_series(int b, float t)
+// Taylor series at a row in t, |t| <= 1/16. Fast (cr32_erf_series): row
+// `row` of CR32_ERF4 (5 uint4: f_0..f_5 as hi, lo pairs, f_6..f_10 as
+// floats, 3 zeros; M285), f_10..f_6 in float, f_5..f_0 in double-float
+// (inside the rounding test's 2^-42); slow (cr32_erf_series3): row b of
+// CR32_ERF (33 floats: f_0..f_5 as triples, f_6..f_10 as pairs, f_11..f_15
+// as floats), f_15..f_11 in float, f_10..f_6 double-float, f_5..f_0
+// triple-float (about 2^-70).
+float2 cr32_erf_series(int row, float t)
 {
-    float p = cr32_f(CR32_ERF[b + 26]);
-    [ForceUnroll]
-    for (int k = 9; k >= 6; k--)
-        p = cr32_f(CR32_ERF[b + 18 + 2 * (k - 6)]) + t * p;
+    // the row's fast-path coefficients as 5 vector loads (CR32_ERF4, M285)
+    uint4 c0 = CR32_ERF4[5 * row], c1 = CR32_ERF4[5 * row + 1], c2 = CR32_ERF4[5 * row + 2];
+    uint4 c3 = CR32_ERF4[5 * row + 3], c4 = CR32_ERF4[5 * row + 4];
+    float p = cr32_f(c4.x);
+    p = cr32_f(c3.w) + t * p;
+    p = cr32_f(c3.z) + t * p;
+    p = cr32_f(c3.y) + t * p;
+    p = cr32_f(c3.x) + t * p;
     float2 y = float2(p, 0.0f);
-    [ForceUnroll]
-    for (int k = 5; k >= 0; k--)
-        y = ff_add(cr32_f2(CR32_ERF[b + 3 * k], CR32_ERF[b + 3 * k + 1]), ff_mul(y, float2(t, 0.0f)));
-    return y;
+    y = ff_add_fast(cr32_f2(c2.z, c2.w), ff_mul_f(y, t));
+    y = ff_add_fast(cr32_f2(c2.x, c2.y), ff_mul_f(y, t));
+    y = ff_add_fast(cr32_f2(c1.z, c1.w), ff_mul_f(y, t));
+    y = ff_add_fast(cr32_f2(c1.x, c1.y), ff_mul_f(y, t));
+    y = ff_add_fast(cr32_f2(c0.z, c0.w), ff_mul_f(y, t));
+    return ff_add_fast(cr32_f2(c0.x, c0.y), ff_mul_f(y, t));
 }
 
 float3 cr32_erf_series3(int b, float t)
@@ -1002,7 +1020,7 @@ float erfc_cr32(float x)
     int i = (int(a * 16.0f) + 1) >> 1;
     float t = a - float(i) * 0.125f;
     int b = 33 * (big ? i + 28 : i);
-    float2 y = cr32_erf_series(b, t);
+    float2 y = cr32_erf_series(big ? i + 28 : i, t);
     int e = 0;
     if (big)
     {
