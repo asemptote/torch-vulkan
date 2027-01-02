@@ -86,11 +86,11 @@ at::Tensor pad_spatial(const at::Tensor& x, const std::vector<std::pair<int64_t,
 // shaders/im2col.slang's Params.
 struct Im2colParams {
   uint64_t x, out;
-  uint32_t planes, ngroups, N, H, W, OH, OW, KH, KW, sh, sw, dh, dw;
+  uint32_t items, ngroups, N, H, W, OH, OW, KH, KW, sh, sw, dh, dw;
   int32_t ph, pw;
-  uint32_t rs, xsn, xsc, xsh, xsw;
+  uint32_t rs, xsn, xsc, xsh, xsw, cn, chunk;
 };
-static_assert(sizeof(Im2colParams) == 96, "must match shaders/im2col.slang");
+static_assert(sizeof(Im2colParams) == 104, "must match shaders/im2col.slang");
 
 // The rows conv_forward's products read, rows[r rs + n L + l] for
 // r = (c KH + kh) KW + kw and l the output position, of a 2-D convolution's
@@ -110,16 +110,23 @@ bool im2col_rows(const at::Tensor& x, const at::Tensor& rows, int64_t rs, const 
     if (x.stride(d) < 0) return false;
     span += (x.size(d) - 1) * x.stride(d);
   }
-  int64_t N = x.size(0), C = x.size(1), planes = C * k[0] * k[1] * N;
-  if (span >= kKernelOffsets || planes >= kKernelOffsets) {
+  // One thread per output position and chunk of taps (im2col.slang): the
+  // taps split only where the positions alone are under 64K threads.
+  int64_t N = x.size(0), C = x.size(1), taps = k[0] * k[1], positions = C * N * out[0] * out[1];
+  int64_t chunks = std::min<int64_t>(taps, std::max<int64_t>(1, (65536 + positions - 1) / std::max<int64_t>(positions, 1)));
+  int64_t chunk = (taps + chunks - 1) / chunks;
+  chunks = (taps + chunk - 1) / chunk;
+  int64_t items = positions * chunks;
+  if (span >= kKernelOffsets || items >= kKernelOffsets || positions == 0) {
     return false;
   }
   Im2colParams p{};
   p.x = gpu_address(x);
   p.out = gpu_address_out(rows);
-  p.planes = static_cast<uint32_t>(planes);
-  int64_t L = out[0] * out[1], per_group = L <= 128 ? 256 / L : 1;  // (im2col.slang's P)
-  p.ngroups = static_cast<uint32_t>(std::min<int64_t>((planes + per_group - 1) / per_group, kMaxGroups));
+  p.items = static_cast<uint32_t>(items);
+  p.ngroups = static_cast<uint32_t>(std::min<int64_t>((items + 255) / 256, kMaxGroups));
+  p.cn = static_cast<uint32_t>(C * N);
+  p.chunk = static_cast<uint32_t>(chunk);
   p.N = static_cast<uint32_t>(N);
   p.H = static_cast<uint32_t>(x.size(2));
   p.W = static_cast<uint32_t>(x.size(3));
