@@ -1154,19 +1154,25 @@ def test_conv_float64():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16] + ([torch.float64] if HAS_FLOAT64 else []))
-@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced"])
+@pytest.mark.parametrize("case", ["same", "strided", "channels_last", "one_sample", "sliced", "taps_in_chunks", "odd"])
 def test_conv_rows_kernel(dtype, case):
     # 2-D convolutions' rows by shaders/im2col.slang (M90): padding read as
     # zeros (symmetric, and asymmetric 'same' for an even kernel), stride and
     # dilation, strided inputs (channels-last; a slice with an offset), one
-    # sample (the per-sample rows) and a batch (positions), each element size
-    n = 1 if case == "one_sample" else 3
-    x = make((n, 5, 13, 11), torch.float32, 1)
-    w = make((24, 5, 4, 3) if case == "same" else (24, 5, 3, 3), torch.float32, 2)
-    b = make((24,), torch.float32, 3)  # (past the few-outputs route)
+    # sample (the per-sample rows) and a batch (positions), each element size;
+    # and (M272) a 7 x 7 kernel over 5000 positions, its 49 taps in 13 chunks
+    # of 4 (the last of 1) a thread; and odd sizes throughout (3 x 7 x 9 x 7
+    # positions and 37 outputs: partial workgroups and tiles)
+    n = 1 if case == "one_sample" else 2 if case == "taps_in_chunks" else 3
+    x = make((n, 4, 50, 50) if case == "taps_in_chunks" else (n, 7, 9, 7) if case == "odd" else (n, 5, 13, 11),
+             torch.float32, 1)
+    co = 37 if case == "odd" else 24
+    w = make((co, 5, 4, 3) if case == "same" else (co, 4, 7, 7) if case == "taps_in_chunks" else
+             (co, 7, 3, 3) if case == "odd" else (co, 5, 3, 3), torch.float32, 2)
+    b = make((co,), torch.float32, 3)  # (past the few-outputs route)
     kw = dict(same=dict(padding="same", dilation=(2, 1)), strided=dict(stride=(2, 3), padding=(2, 1), dilation=2),
               channels_last=dict(padding=1), one_sample=dict(padding=(1, 2), stride=2),
-              sliced=dict(padding=(0, 1)))[case]
+              sliced=dict(padding=(0, 1)), taps_in_chunks=dict(stride=2, padding=3), odd=dict(padding=1))[case]
     xr, wr, br = (t.to(dtype).double() for t in (x, w, b))
     xv = x.to(dtype).to("vk")
     if case == "channels_last":
@@ -2683,6 +2689,61 @@ def test_conv_segmented_store():
         outs.append(last_line(out.stdout).split())
     assert outs[0][1] == outs[1][1]
     assert int(outs[1][0]) <= int(outs[0][0])
+
+
+NORM_ROWS_SCRIPT = r"""
+import hashlib, torch, torch.nn.functional as F, torch_vulkan as tv
+torch.manual_seed(0)
+h, digests = hashlib.sha1(), []
+dtypes = [torch.float32, torch.float16, torch.bfloat16] + ([torch.float64] if tv._native.capabilities() & 1 else [])
+for dtype in dtypes:
+    for n in [1, 3, 255, 256, 257, 511, 512, 513, 777, 1023, 1024, 1025, 2047, 2048, 2049, 3001, 4095, 4096, 4097,
+              5000]:
+        m = 5 if n < 2048 else 3
+        x = (torch.randn(m, n) * 3 + 1).to(dtype)
+        x[0, :: max(1, n // 7)] = 0.0
+        g = torch.randn(m, n).to(dtype)
+        for params in ("none", "own", "float32"):
+            pt = dtype if params == "own" else torch.float32
+            w = (torch.randn(n) + 1).to(pt).to("vk") if params != "none" else None
+            b = torch.randn(n).to(pt).to("vk") if params != "none" else None
+            if params == "float32" and dtype in (torch.float32, torch.float64):
+                continue
+            xv = x.to("vk").requires_grad_()
+            y, mean, rstd = torch.ops.aten.native_layer_norm(xv, [n], w, b, 1e-5)
+            gx, gw, gb = torch.ops.aten.native_layer_norm_backward(g.to("vk"), xv, [n], mean, rstd, w, b,
+                                                                  [True, w is not None, b is not None])
+            r = F.rms_norm(xv, (n,), w, 1e-6)
+            (rx,) = torch.autograd.grad(r, xv, g.to("vk"))
+            for t in (y, mean, rstd, gx, gw, gb, r, rx):
+                if t is not None:
+                    h.update(t.detach().cpu().double().numpy().tobytes())
+            digests.append(h.hexdigest()[:8])
+assert not tv.fallback_counts(), tv.fallback_counts()
+print(" ".join(digests))
+"""
+
+
+def test_norm_rows_in_registers_same_bits():
+    # Layer norm and RMS norm with each thread's values of a row kept in
+    # registers, read once (TORCH_VK_NORM_ROWS=1, layernorm.slang's ROWS; by
+    # default on Intel, M275), give the same bits as the passes over memory
+    # (=0): forward (output, mean, rstd) and backward (input, weight and bias
+    # gradients), row lengths around each ROWS step (256, 512, 1024, 2048,
+    # 4096 values) and past the last, odd lengths, float32, float16,
+    # bfloat16 (and float64), without parameters, with parameters of x's type
+    # and with float32 parameters for 16-bit x. Not forced on AMD, where it
+    # stays off until timed there.
+    if tv._native.vendor_id() == 0x1002:
+        pytest.skip("not forced on AMD: M275's path is off there until timed")
+    outs = []
+    for mode in ("0", "1"):
+        out = subprocess.run([sys.executable, "-c", NORM_ROWS_SCRIPT], env=dict(os.environ, TORCH_VK_NORM_ROWS=mode),
+                             capture_output=True, text=True, timeout=900)
+        assert out.returncode == 0, out.stderr[-2000:]
+        outs.append(last_line(out.stdout).split())
+    first = next((i for i, (a, b) in enumerate(zip(*outs)) if a != b), None)
+    assert outs[0] == outs[1], f"first differing case: {first}"
 
 
 STRIDE2_SCRIPT = r"""

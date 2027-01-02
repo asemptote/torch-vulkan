@@ -62,14 +62,19 @@ float m_hyp_cr(float x, int kind)
     if (kind == 1) return m_cosh_cr(x);
     return m_tanh_cr(x);
 }
-// sin (kind 0) and cos (1): correctly rounded for the ops (M213); m_sin and
-// m_cos (about 1 ulp) stay for the backward, complex and special kernels
+// sin (kind 0) and cos (1), and tan: correctly rounded for the ops (M213,
+// M215); m_sin and m_cos (about 1 ulp) and m_tan (a few) stay for the
+// backward, complex and special kernels
 [noinline] float m_trig_cr(float x, int kind) { return trig_cr32(x, kind); }
+[noinline] float m_tan_cr(float x) { return tan_cr32(x); }
 // atan: correctly rounded for the op (M216); the fast m_atan stays
 [noinline] float m_atan_cr(float x) { return atan_cr32(x); }
 // asin (kind 0) and acos (1): correctly rounded for the ops (M217), one call
 // for the two; m_asin and m_acos stay for the backward and complex kernels
 [noinline] float m_acs_cr(float x, int kind) { return acs_cr32(x, kind); }
+// atan2: correctly rounded for the op (M218); m_atan2 stays for the complex
+// kernels
+[noinline] float m_atan2_cr(float y, float x) { return atan2_cr32(y, x); }
 // asinh (kind 0), acosh (1) and atanh (2): correctly rounded (M212), one
 // call for the three (M175); m_asinh, m_acosh and m_atanh stay
 [noinline] float m_ahyp_cr(float x, int kind) { return ahyp_cr32(x, kind); }
@@ -494,6 +499,7 @@ double m_log1p(double x) { return log1p64(x); }
 double m_sin(double x) { return sin64(x); }
 double m_cos(double x) { return cos64(x); }
 double m_trig_cr(double x, int kind) { return kind == 0 ? m_sin(x) : m_cos(x); }
+double m_tan_cr(double x) { return m_tan(x); }
 double m_atan_cr(double x) { return m_atan(x); }
 double m_acs_cr(double x, int kind) { return kind == 0 ? m_asin(x) : m_acos(x); }
 double m_tan(double x) { return tan64(x); }
@@ -519,6 +525,7 @@ double m_lgamma(double x) { return lgamma64(x); }
 double m_digamma(double x) { return digamma64(x); }
 double m_sinc(double x) { return sinc64(x); }
 double m_atan2(double y, double x) { return atan2_64(y, x); }
+double m_atan2_cr(double y, double x) { return m_atan2(y, x); }
 
 double m_scale2(double x, int k)
 {
