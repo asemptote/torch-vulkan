@@ -46,6 +46,18 @@
 //          final rows when written back, so no SWAP; the pivot row goes
 //          through shared memory. Every step eliminates the whole width,
 //          as getf2: same pivots as PANEL.
+//   LANES  the whole factorisation of matrices of at most 64 rows and
+//          columns, 64 lanes a matrix and four matrices a workgroup
+//          (docs/log/M291): per column, the pivot by a reduction over the
+//          lanes (a lane a row; PANEL's rule), the interchange on the
+//          whole row (a lane a column), the multipliers (a lane a row),
+//          then the update of the columns right of it, a lane a column
+//          taking every row below. PANEL's arithmetic, so PANEL and SWAP's
+//          factors and pivots. Grid (ceil(batch / 4)), the batch in
+//          `chunks`. With k > 0 (square matrices), then A X = B for the k
+//          (at most 8) right-hand sides at x: factor.slang LU_SOLVE's
+//          interchanges and substitutions, a lane a row (LU_SOLVE's
+//          arithmetic, so its results).
 
 #include "opcodes.slang"
 
@@ -88,6 +100,7 @@ struct Params
     uint spiv;
     uint groups;
     uint chunks;  // START and STEP: RW-row chunks per workgroup
+    T* x;         // LANES with k > 0: the right-hand sides [batch, rows, k], solved in place
 };
 
 [[vk::push_constant]] ConstantBuffer<Params> p;
@@ -116,6 +129,10 @@ groupshared int spos[PANEL_ROWS];  // PANEL: positions of rows k ..
 
 groupshared T scol[WG];   // SMALL: column j of each row
 groupshared T sprow[WG];  // SMALL: the pivot rows (per x cols <= 256 / L x L C)
+
+#define LL 64             // LANES: lanes a matrix
+#define LM (WG / LL)      // LANES: matrices a workgroup
+groupshared T sl[WG];     // LANES: each matrix's multipliers for the step
 
 // (shared memory only: no thread reads another's global writes within a dispatch)
 void barrier()
@@ -511,6 +528,121 @@ void swap_rows(uint t, uint gx, uint z)
     }
 }
 
+// ---------------------------------------------------------------- LANES
+
+// LANES: lane l of matrix z = gx * LM + t / LL. Its global writes are read
+// by other lanes of the same matrix in the same dispatch, so those barriers
+// order device memory too.
+void lanes_lu(uint t, uint gx)
+{
+    uint l = t % LL, z = gx * LM + t / LL, base = t - l;
+    bool live = z < p.chunks;
+    uint m = p.rows, n = p.cols, ld = p.ld, kmax = min(m, n);
+    T* a = p.a + (live ? z : 0) * p.sa;
+    for (uint j = 0; j < kmax; j++)
+    {
+        // the pivot: lane l the row j + l (its row kept in range: a load
+        // under a select may run in every lane)
+        uint r = j + l;
+        bool mine = live && r < m;
+        T x = mine ? a[min(r, m - 1) * ld + j] : ZERO;
+        sv[t] = mine ? mag1(x) : R(-1);
+        sp[t] = mine ? int(r) : NONE;
+        barrier();
+        for (uint s = LL / 2; s > 0; s >>= 1)
+        {
+            if (l < s && better(sv[t + s], sp[t + s], sv[t], sp[t]))
+            {
+                sv[t] = sv[t + s];
+                sp[t] = sp[t + s];
+            }
+            barrier();
+        }
+        uint q = UNIT != 0 ? j : min(uint(sp[base]), m - 1);
+        T pivot = live ? a[q * ld + j] : ZERO;
+        bool zero = mag1(pivot) == R(0);
+        if (live && l == 0)
+        {
+            p.piv[z * p.spiv + j] = int(q) + 1;
+            if (zero && p.info[z] == 0)
+                p.info[z] = int(j) + 1;
+        }
+        AllMemoryBarrierWithGroupSync();  // (everyone has the pivot and sp[base])
+        // the interchange, a lane a column
+        if (live && q != j && l < n)
+        {
+            T y = a[j * ld + l];
+            a[j * ld + l] = a[q * ld + l];
+            a[q * ld + l] = y;
+        }
+        AllMemoryBarrierWithGroupSync();
+        // the multipliers, a lane a row below j (PANEL's: l = a[r, j] / pivot)
+        uint i = j + 1 + l;
+        T ml = ZERO;
+        if (live && !zero && i < m)
+        {
+            ml = dv(a[i * ld + j], pivot);
+            a[i * ld + j] = ml;
+        }
+        sl[t] = ml;
+        barrier();
+        // the update, a lane a column right of j, every row below
+        uint c = j + 1 + l;
+        if (live && !zero && c < n)
+        {
+            T u = a[j * ld + c];
+            for (uint k = j + 1; k < m; k++)
+                a[k * ld + c] = a[k * ld + c] - mul(sl[base + k - j - 1], u);
+        }
+        AllMemoryBarrierWithGroupSync();
+    }
+    // A X = B (square: m = n), lane l row l of X
+    uint k = p.k;
+    if (k == 0)
+        return;
+    T* x = p.x + (live ? z : 0) * n * k;
+    // P^T B: the interchanges in order, a lane a column
+    if (live && l < k)
+        for (uint i = 0; i < n; i++)
+        {
+            uint q = min(uint(p.piv[z * p.spiv + i] - 1), n - 1);
+            T y = x[i * k + l];
+            x[i * k + l] = x[q * k + l];
+            x[q * k + l] = y;
+        }
+    AllMemoryBarrierWithGroupSync();
+    // L Y = P^T B (L unit lower): row j final, the rows below it updated
+    for (uint j = 0; j + 1 < n; j++)
+    {
+        if (live && l > j && l < n)
+            for (uint c = 0; c < k; c++)
+                x[l * k + c] = x[l * k + c] - mul(a[l * ld + j], x[j * k + c]);
+        AllMemoryBarrierWithGroupSync();
+    }
+    // U X = Y: x_j by every lane (as LU_SOLVE), then the rows above it updated
+    for (uint jj = 0; jj < n; jj++)
+    {
+        uint j = n - 1 - jj;
+        T xs[8];
+        [ForceUnroll]
+        for (uint c = 0; c < 8; c++)
+            xs[c] = live && c < k ? dv(x[j * k + c], a[j * ld + j]) : ZERO;
+        AllMemoryBarrierWithGroupSync();
+        [ForceUnroll]
+        for (uint c = 0; c < 8; c++)
+        {
+            if (live && c < k)
+            {
+                if (l == j)
+                    x[l * k + c] = xs[c];
+                else if (l < j)
+                    x[l * k + c] = x[l * k + c] - mul(a[l * ld + j], xs[c]);
+            }
+        }
+        AllMemoryBarrierWithGroupSync();
+    }
+}
+
 [shader("compute")]
 [numthreads(WG, 1, 1)]
 void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
@@ -529,5 +661,6 @@ void main(uint3 gid: SV_GroupID, uint3 lid: SV_GroupThreadID)
         else if (COLS == 8) small<8>(t, gid.x);
         else small<16>(t, gid.x);
         break;
+    case GETRF_LANES: lanes_lu(t, gid.x); break;
     }
 }

@@ -626,8 +626,9 @@ at::Tensor tri_solve(const at::Tensor& a3, const at::Tensor& b3, bool upper, boo
 struct GetrfParams {
   uint64_t a, piv, info, pval, pidx, pos;
   uint32_t rows, cols, ld, sa, k, b, j, spiv, groups, chunks;
+  uint64_t x;
 };
-static_assert(sizeof(GetrfParams) == 88, "must match shaders/getrf.slang");
+static_assert(sizeof(GetrfParams) == 96, "must match shaders/getrf.slang");
 constexpr int64_t kGetrfRows = 32;  // RW in shaders/getrf.slang
 constexpr int64_t kGetrfPanelRows = 256;  // PANEL_ROWS in shaders/getrf.slang
 
@@ -685,6 +686,34 @@ bool lu_small(int64_t batch, int64_t m, int64_t n) {
   }();
   VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
   return on && m <= kBlock && n <= kBlock && ((m <= 16 && n <= 16) || batch < 4 || amd);
+}
+
+// Matrices of 33 to 64 rows and at most as many columns in one dispatch,
+// 64 lanes a matrix and four a workgroup (getrf.slang's LANES; M291), for
+// batches of at least 2^12 columns in all, except on AMD GPUs: PANEL and
+// SWAP's factors and pivots, the route it replaces there, in 0.45 of its
+// time on the HD 530 for 1024 of 64 x 64 in float32 and 0.43 in float64
+// (PANEL's one workgroup a matrix against LANES's four; 64 float32
+// matrices of 33 or 48 rows were no faster, of 64 twice as fast). Not for
+// wider matrices, whose columns past the rows PANEL's route updates by
+// products, rounding differently from LANES's elimination of the whole
+// width. TORCH_VK_LU_LANES=0 never; =1 for every matrix of at most 64 rows
+// and columns, on any GPU.
+int lu_lanes_env() {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_LU_LANES");
+    return e == nullptr || *e == '\0' ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  return env;
+}
+
+bool lu_lanes(int64_t batch, int64_t m, int64_t n) {
+  int env = lu_lanes_env();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || m > kBlock || n > kBlock) {
+    return false;
+  }
+  return env == 1 || (!amd && m > 32 && n <= m && batch * n >= 4096);
 }
 
 struct GetrfSmallParams {
@@ -783,7 +812,7 @@ struct Lu {
 // The factors of r.lu's matrices in place (r.lu [B, m, n] contiguous; r.piv
 // [B, min(m, n)], r.info [B] zeros): as many as one launch takes
 // (chunk_matrices), lu_factor's pieces.
-void lu_factor_into(const Lu& r, bool pivot) {
+void lu_factor_into(const Lu& r, bool pivot, const at::Tensor* rhs = nullptr) {
   at::NoTF32Guard exact;  // (its products in float32 at any torch.set_float32_matmul_precision: linalg.cpp)
   const at::Tensor& a = r.lu;  // (its dtype and options)
   int64_t B = r.lu.size(0), m = r.lu.size(1), n = r.lu.size(2), kmax = std::min(m, n);
@@ -792,6 +821,24 @@ void lu_factor_into(const Lu& r, bool pivot) {
   }
   std::string kernel = std::string("getrf_") + dtype_label(a.scalar_type());
   uint32_t unit = pivot ? 0u : 1u, bz = static_cast<uint32_t>(B);
+  if (rhs != nullptr || lu_lanes(B, m, n)) {  // (with rhs: the whole batch's choice, lu_fused)
+    GetrfParams g{};
+    g.a = gpu_address(r.lu);
+    g.piv = gpu_address(r.piv);
+    g.info = gpu_address(r.info);
+    g.rows = static_cast<uint32_t>(m);
+    g.cols = static_cast<uint32_t>(n);
+    g.ld = static_cast<uint32_t>(r.lu.stride(1));
+    g.sa = static_cast<uint32_t>(r.lu.stride(0));
+    g.spiv = static_cast<uint32_t>(kmax);
+    g.chunks = bz;  // (LANES: the batch)
+    if (rhs != nullptr) {
+      g.x = gpu_address(*rhs);
+      g.k = static_cast<uint32_t>(rhs->size(2));
+    }
+    dispatch(kernel, {op::GETRF_LANES, unit}, g, static_cast<uint32_t>((B + 3) / 4), 1u);
+    return;
+  }
   if (lu_small_sg(a.scalar_type(), B, m, n)) {
     GetrfSmallParams g{gpu_address(r.lu), gpu_address(r.piv), gpu_address(r.info),
                        static_cast<uint32_t>(m), static_cast<uint32_t>(n),
@@ -906,6 +953,35 @@ Lu lu_factor(const at::Tensor& a, bool pivot = true) {
     lu_factor_into(Lu{r.lu.narrow(0, i, len), r.piv.narrow(0, i, len), r.info.narrow(0, i, len)}, pivot);
   });
   return r;
+}
+
+// A X = B in one dispatch, the factors and the solve (getrf.slang's LANES
+// with right-hand sides; M291), where lu_factor takes LANES and B has at
+// most 8 columns: LU_SOLVE's results, a dispatch and the factors' second
+// reading saved. a [..., n, n], b3 [B, n, k] (B = a's batch: no broadcasting).
+// TORCH_VK_LU_FUSED=0 factors and solves apart.
+bool lu_fused(int64_t B, int64_t n, int64_t k) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_LU_FUSED");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && k >= 1 && k <= 8 && lu_lanes(B, n, n);
+}
+
+std::pair<Lu, at::Tensor> lu_factor_solve(const at::Tensor& a, const at::Tensor& b3) {
+  Lu r;
+  r.lu = batched(a);
+  int64_t B = r.lu.size(0), n = r.lu.size(1);
+  r.piv = at::empty({B, n}, a.options().dtype(at::kInt));
+  r.info = at::zeros({B}, a.options().dtype(at::kInt));
+  at::Tensor x = b3.clone(at::MemoryFormat::Contiguous);
+  int64_t c = std::min<int64_t>(n, kBlock);
+  int64_t step = std::min(chunk_matrices(n * n), work_matrices(n * c * c, a.scalar_type()));
+  in_pieces(B, step, [&](int64_t i, int64_t len) {
+    at::Tensor xp = x.narrow(0, i, len);
+    lu_factor_into(Lu{r.lu.narrow(0, i, len), r.piv.narrow(0, i, len), r.info.narrow(0, i, len)}, true, &xp);
+  });
+  return {r, x};
 }
 
 // Applies LAPACK row interchanges piv [B, np] to x3 [B, rows, cols] (in place;
@@ -2030,14 +2106,20 @@ std::tuple<at::Tensor&, at::Tensor&, at::Tensor&, at::Tensor&> solve_ex_out(
   at::Tensor bb = left ? b : b.transpose(-2, -1);
   bool vector = false;
   at::Tensor b3 = rhs_batched(aa, bb, vector);
-  Lu r = lu_factor(aa);
   int64_t B = b3.size(0), n = aa.size(-1);
   auto bs = at::infer_size(batch_shape(aa), vector ? std::vector<int64_t>(bb.sizes().begin(), bb.sizes().end() - 1)
                                                    : batch_shape(bb));
-  // A's factors broadcast over the batch dims of A and B (e.g. [3, 1] with [6]).
-  at::Tensor lu3 = r.lu.view(with_tail(batch_shape(aa), {n, n})).expand(with_tail(bs, {n, n})).reshape({B, n, n});
-  at::Tensor piv = r.piv.view(with_tail(batch_shape(aa), {n})).expand(with_tail(bs, {n})).reshape({B, n});
-  at::Tensor x = lu_solve(lu3.contiguous(), piv.contiguous(), b3, false);
+  Lu r;
+  at::Tensor x;
+  if (bs == batch_shape(aa) && lu_fused(B, n, b3.size(2))) {
+    std::tie(r, x) = lu_factor_solve(aa, b3);
+  } else {
+    r = lu_factor(aa);
+    // A's factors broadcast over the batch dims of A and B (e.g. [3, 1] with [6]).
+    at::Tensor lu3 = r.lu.view(with_tail(batch_shape(aa), {n, n})).expand(with_tail(bs, {n, n})).reshape({B, n, n});
+    at::Tensor piv = r.piv.view(with_tail(batch_shape(aa), {n})).expand(with_tail(bs, {n})).reshape({B, n});
+    x = lu_solve(lu3.contiguous(), piv.contiguous(), b3, false);
+  }
   at::Tensor xr = vector ? x.view(with_tail(bs, {x.size(1)})) : x.view(with_tail(bs, {x.size(1), x.size(2)}));
   if (!left) xr = xr.transpose(-2, -1);
   assign(result, xr);

@@ -642,17 +642,21 @@ def test_qr_panel_routes(switches):
                                       {"TORCH_VK_LU_TALL": "1"},
                                       {"TORCH_VK_LU_SMALL_SG": "0"},
                                       {"TORCH_VK_LU_SMALL_SG": "1"},
-                                      {"TORCH_VK_LU_SMALL_SG": "tree"}],
+                                      {"TORCH_VK_LU_SMALL_SG": "tree"},
+                                      {"TORCH_VK_LU_LANES": "0"},
+                                      {"TORCH_VK_LU_LANES": "1"}],
                          ids=["columns", "three_groups", "one_group", "small_by_columns", "small_by_panel", "no_tall",
-                              "tall_everywhere", "no_small_subgroups", "small_subgroups_everywhere", "small_subgroups_tree"])
+                              "tall_everywhere", "no_small_subgroups", "small_subgroups_everywhere", "small_subgroups_tree",
+                              "no_lanes", "lanes_everywhere"])
 def test_lu_panel_routes(switches):
     # (developer switches: a dispatch per column for every panel, and START
     # and STEP on three workgroups or one, each taking several chunks of 32
     # rows (M137); small matrices by the panels instead of SMALL (M185),
     # by PANEL or a dispatch per column; tall panels by START and the STEPs,
     # or on one workgroup on every GPU that can (M187); SMALL with subgroup
-    # reductions off, everywhere it can run or with SMALL's tree (M197); the
-    # LU tests above in a fresh process)
+    # reductions off, everywhere it can run or with SMALL's tree (M197);
+    # LANES off, or for every matrix of at most 64 rows and columns (M291);
+    # the LU tests above in a fresh process)
     import os
     import subprocess
     import sys
@@ -717,6 +721,100 @@ def test_lu_small_subgroups_match(tmp_path):
         for k in res[0]:
             for x, y in zip(res[0][k], other[k]):
                 assert x.numpy().tobytes() == y.numpy().tobytes(), k
+
+
+_LANES = r"""
+import sys, torch, torch_vulkan
+g = torch.Generator().manual_seed(1)
+out = {}
+wide = bool(torch_vulkan._native.capabilities() & 1)  # (float64 arithmetic)
+def hadamard(m, n):
+    h = torch.ones(1, 1, dtype=torch.float64)
+    while h.shape[0] < max(m, n):
+        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
+    return h[:m, :n]
+for dt in (torch.float32, torch.float64, torch.complex64, torch.complex128) if wide else (torch.float32, torch.complex64):
+    # (square and tall, 33 to 64 rows; batches that leave the last
+    # workgroup partly filled, and enough columns in all for LANES's default)
+    for B, m, n in ((129, 33, 33), (93, 48, 48), (65, 64, 64), (257, 64, 64), (301, 40, 40), (70, 64, 60), (257, 64, 17)):
+        a = torch.randn(B, m, n, generator=g, dtype=torch.float64)
+        if dt.is_complex:
+            a = torch.complex(a, torch.randn(B, m, n, generator=g, dtype=torch.float64))
+        a = a.to(dt)
+        b = a.clone()
+        b[0, 3, 1] = float("nan")
+        b[1, :, 0] = float("inf")
+        b[2, 4, :] = 0
+        b[3, :, 5] = 0
+        ints = torch.randint(-2, 3, (B, m, n), generator=g).to(dt)
+        ties = hadamard(m, n).to(dt).expand(B, m, n).contiguous()
+        for name, x in (("randn", a), ("special", b), ("ints", ints), ("hadamard", ties)):
+            lu, piv, info = torch.linalg.lu_factor_ex(x.to("vk"))
+            out[f"{dt} {B} {m}x{n} {name}"] = (lu.cpu(), piv.cpu(), info.cpu())
+            if m == n and name in ("randn", "ints"):
+                for k in (1, 3, 8):
+                    rhs = torch.randn(B, n, k, generator=g, dtype=torch.float64).to(dt)
+                    res = torch.linalg.solve_ex(x.to("vk"), rhs.to("vk"))
+                    out[f"{dt} {B} {m}x{n} {name} solve {k}"] = tuple(t.cpu() for t in res)
+torch.save(out, sys.argv[1])
+"""
+
+
+def test_lu_lanes_match(tmp_path):
+    # getrf.slang's LANES (M291) gives the route without it (PANEL and SWAP)
+    # bit for bit, NaN, infinities, zero pivots and exact ties included, and
+    # its fused solve LU_SOLVE's: LANES off, on (=1: every matrix of at most
+    # 64 rows and columns) with the solve apart (TORCH_VK_LU_FUSED=0), and on
+    # with the solve fused.
+    import os
+    import subprocess
+    import sys
+
+    res = []
+    for env in ({"TORCH_VK_LU_LANES": "0"}, {"TORCH_VK_LU_LANES": "1", "TORCH_VK_LU_FUSED": "0"},
+                {"TORCH_VK_LU_LANES": "1"}):
+        path = tmp_path / f"out{len(res)}.pt"
+        run = subprocess.run([sys.executable, "-c", _LANES, str(path)], capture_output=True, text=True,
+                             env=dict(os.environ, **env), timeout=900)
+        assert run.returncode == 0, run.stdout[-2000:] + run.stderr[-2000:]
+        res.append(torch.load(path))
+    for other in res[1:]:
+        for k in res[0]:
+            for x, y in zip(res[0][k], other[k]):
+                assert x.numpy().tobytes() == y.numpy().tobytes(), k
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(129, 33, 1), (70, 64, 8), (257, 48, 3), (65, 64, 9)])
+def test_solve_fused(dtype, shape):
+    # A X = B with the factors and the solve in one dispatch (LANES with the
+    # right-hand sides, M291, these batches' default on GPUs other than
+    # AMD's; 9 right-hand sides take the solve apart): X, the factors' info
+    # and the gradients as the CPU's; a vector right-hand side, X A = B, and
+    # B broadcast against A (the solve apart)
+    B, n, k = shape
+    gen = make_complex if dtype.is_complex else make
+    a = gen((B, n, n), dtype) + n * torch.eye(n, dtype=dtype)
+    b = gen((B, n, k), dtype, 1)
+    rtol = 1e-3 if dtype in (torch.float32, torch.complex64) else 1e-10
+    with on_gpu():
+        got = torch.linalg.solve_ex(a.to("vk"), b.to("vk"))
+        vec = torch.linalg.solve(a.to("vk"), b[..., 0].to("vk"))
+        right = torch.linalg.solve(a.to("vk"), b.mT.to("vk"), left=False)
+        bcast = torch.linalg.solve(a[:1].to("vk"), b.to("vk"))
+    check(got.result, torch.linalg.solve(a, b), rtol=rtol, atol=rtol)
+    assert (got.info.cpu() == 0).all()
+    check(vec, torch.linalg.solve(a, b[..., 0]), rtol=rtol, atol=rtol)
+    check(right, torch.linalg.solve(a, b.mT, left=False), rtol=rtol, atol=rtol)
+    check(bcast, torch.linalg.solve(a[:1], b), rtol=rtol, atol=rtol)
+    ag, bg = a.clone().requires_grad_(), b.clone().requires_grad_()
+    av, bv = a.to("vk").requires_grad_(), b.to("vk").requires_grad_()
+    w = gen((B, n, k), dtype, 2)
+    torch.linalg.solve(ag, bg).mul(w).sum().abs().backward()
+    with on_gpu():
+        torch.linalg.solve(av, bv).mul(w.to("vk")).sum().abs().backward()
+    check(av.grad, ag.grad, rtol=rtol * 10, atol=rtol * 10)
+    check(bv.grad, bg.grad, rtol=rtol * 10, atol=rtol * 10)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
