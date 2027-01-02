@@ -239,14 +239,30 @@ float exp_cr32(float x)
     if (x > 88.72283172607421875f) return f32_inf();  // (0x42b17217: the largest x below MAX's rounding boundary)
     if (x < -103.972076416015625f) return 0.0f;     // (0xc2cff1b4: the smallest x rounding up to 2^-149)
     if (abs(x) < 2.98023223876953125e-8f) return 1.0f;  // |x| < 2^-25
-    float kf = floor(x * cr32_f(CR32_EXP_INV) + 0.5f);
+    // Fast path (M284): x = k ln2/256 + r, |r| <= ln2/512, with r as rh + rl;
+    // e^x = 2^(j/256 + e) (1 + q), q = rh + (rl (1 + rh) + rh^2 (1/2 + rh/6 + rh^2/24)),
+    // the second part in float (under 2^-19), and T = 2^(j/256) as hi + lo.
+    float kf = floor(x * cr32_f(CR32_EXP256_C[3]) + 0.5f);
     int k = int(kf);
-    int j = k & 63, e = k >> 6;  // k = 64 e + j
-    float3 unused;
-    float2 r = cr32_exp_reduce(x, kf, unused, false);
+    int j = k & 255, e = k >> 8;
+    float a = x - kf * cr32_f(CR32_EXP256_C[0]);  // exact: C1 has 8 bits, |k| < 2^16
+    float2 p2 = two_prod32(kf, cr32_f(CR32_EXP256_C[1]));
+    float2 s = two_sum32(a, -p2.x);
+    float2 r = two_sum32(s.x, (s.y - p2.y) - kf * cr32_f(CR32_EXP256_C[2]));
+    float rh = r.x;
+    float p = rh * rh * (0.5f + rh * (0.166666672f + rh * 0.0416666679f));
+    float ql = (r.y + r.y * rh) + p;
+    float th = cr32_f(CR32_EXP256[2 * j]), tl = cr32_f(CR32_EXP256[2 * j + 1]);
+    float2 ph = two_prod32(th, rh);
+    float yh = th + ph.x;  // (|ph| < th: exact error below)
+    float2 y = cr32_fast_two_sum(yh, (ph.x - (yh - th)) + (ph.y + (th * ql + (tl + tl * rh))));
     bool ok;
-    float res = cr32_exp_tail(r, j, e, ok);
-    return ok ? res : cr32_exp_slow(x, kf, j, e);
+    float res = cr32_round(float3(y.x, y.y, 0.0f), e, 9.094947018e-13f, ok);  // 2^-40 (the subnormal case needs y normalised)
+    if (ok) return res;
+    // slow path, as before: x = k ln2/64 + r
+    kf = floor(x * cr32_f(CR32_EXP_INV) + 0.5f);
+    k = int(kf);
+    return cr32_exp_slow(x, kf, k & 63, k >> 6);
 }
 
 // 2^x = 2^(k/64) 2^r, r = x - k/64 (exact), 2^r = e^(r ln 2)
