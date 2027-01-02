@@ -222,6 +222,33 @@ def test_qr_family(dtype, shape):
     check(om[1], torch.ormqr(wqr, wtau, wc, transpose=True), **tol(dtype, 10))
 
 
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(6, 4, 4), (5, 17, 9), (5, 9, 17), (4, 1, 5), (4, 5, 1), (3, 64, 64), (2, 64, 33),
+                                   (2, 33, 64), (13, 64, 64), (257, 64, 64), (300, 64, 64), (301, 64, 33)])
+def test_qr_small(dtype, shape):
+    # the whole QR of up to 64 rows and 64 columns in one dispatch, four
+    # matrices a workgroup (geqrf.slang's SMALL, M228); 300 of 64 x 64: two
+    # dispatches of at most 256 matrices. Batches that leave the last
+    # workgroup partly filled, the last matrix at the end of its own
+    # allocation: a lane past a matrix's rows must not read beyond it (a
+    # select's load; latrd's SMALL lost the AMD iGPU's device so, M227)
+    if shape[0] > 256 and dtype != torch.float32:
+        pytest.skip("one dtype is enough for the largest batch")
+    a = (make_complex if dtype.is_complex else make)(shape, dtype)
+    va = a.to("vk")
+    with on_gpu():
+        qr, tau = torch.geqrf(va)
+        q, r = torch.linalg.qr(va)
+    wqr, wtau = torch.geqrf(a)
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    check(qr, wqr, **tol(real, 10))
+    check(tau, wtau, **tol(real, 10))
+    q, r = q.cpu(), r.cpu()
+    torch.testing.assert_close(q @ r, a, **tol(real, 10))
+    k = min(shape[-2:])
+    torch.testing.assert_close(q.mH @ q, torch.eye(k, dtype=dtype).expand(shape[0], k, k), **tol(real, 10))
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.complex64])
 @pytest.mark.parametrize("shape", [(64, 64), (600, 70)])
 def test_qr_subnormal_columns(dtype, shape):
@@ -291,6 +318,30 @@ def test_eigh_small_route():
                           "test_eigh and not test_eigh_small_route"],
                          env=dict(os.environ, TORCH_VK_EIGH_SMALL="0"), capture_output=True, text=True, timeout=1200)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
+
+
+@pytest.mark.parametrize("dtype", FLOATS + COMPLEX)
+@pytest.mark.parametrize("shape", [(6, 4, 4), (5, 17, 17), (3, 33, 33), (2, 64, 64), (13, 64, 64), (257, 64, 64),
+                                   (300, 64, 64), (301, 17, 17)])
+def test_eigh_reduce_small(dtype, shape):
+    # the tridiagonal reduction of up to 64 rows in one dispatch, four
+    # matrices a workgroup (latrd.slang's SMALL, M227); 300 of 64 rows: two
+    # dispatches of at most 256 matrices. Batches that leave the last
+    # workgroup, and of QL's PACKED the last lanes, partly filled, the last
+    # matrix at the end of its own allocation: a lane past a matrix's rows
+    # once read beyond it (a select's load) and lost the AMD iGPU's device
+    if shape[0] > 256 and dtype != torch.float32:
+        pytest.skip("one dtype is enough for the largest batch")
+    gen = make_complex if dtype.is_complex else make
+    a = hermitian(gen(shape, dtype, 3), False)
+    real = torch.float32 if dtype in (torch.float32, torch.complex64) else torch.float64
+    with on_gpu():
+        w, v = torch.linalg.eigh(a.to("vk"))
+    w, v = w.cpu(), v.cpu()
+    check_close(w, torch.linalg.eigvalsh(a), real, 100)
+    eye = torch.eye(shape[-1], dtype=dtype).expand_as(a)
+    check_close(v.mH @ v, eye, real, 100)
+    check_close(a @ v, v * w.unsqueeze(-2).to(dtype), real, 100)
 
 
 def hermitian(a, upper):
@@ -594,7 +645,9 @@ def test_matrix_exp(dtype):
     ("TORCH_VK_EIGH_QL", "1", "test_eigh_tridiagonal or test_eigh_blocked_scaled"),
     ("TORCH_VK_SVD_JACOBI", "1", "test_svd_bidiagonal"),
     ("TORCH_VK_SVD_SMALL", "0", "test_svd or test_lstsq"),
-], ids=["eigh_ql", "svd_jacobi", "svd_rounds"])
+    ("TORCH_VK_EIGH_REDUCE_SMALL", "0", "test_eigh"),
+    ("TORCH_VK_EIGH_QL_PACKED", "0", "test_eigh"),
+], ids=["eigh_ql", "svd_jacobi", "svd_rounds", "eigh_reduce_steps", "eigh_ql_workgroups"])
 def test_forced_routes(switch, value, sel):
     # (the developer switches that force the other route for every size: QL
     # instead of divide and conquer, Jacobi instead of bidiagonalisation, and
@@ -615,20 +668,26 @@ def test_forced_routes(switch, value, sel):
 
 @pytest.mark.parametrize("switches", [{"TORCH_VK_QR_GROUPS": "1"},
                                       {"TORCH_VK_QR_STEP": "0"},
-                                      {"TORCH_VK_QR_STEP": "0", "TORCH_VK_QR_GROUPS": "1"}],
-                         ids=["one_group", "two_dispatches", "two_dispatches_one_group"])
+                                      {"TORCH_VK_QR_STEP": "0", "TORCH_VK_QR_GROUPS": "1"},
+                                      {"TORCH_VK_QR_SMALL": "0"},
+                                      {"TORCH_VK_QR_SMALL": "1"}],
+                         ids=["one_group", "two_dispatches", "two_dispatches_one_group", "small_by_panels",
+                              "small_always"])
 def test_qr_panel_routes(switches):
     # (developer switches: the QR panel on one workgroup per matrix, taking
     # every chunk of 256 rows (M180), and with two dispatches per column, DOT
-    # and UPD, rather than one (M181); the QR tests above in a fresh process)
+    # and UPD, rather than one (M181); small matrices by the panels instead
+    # of SMALL (M228), and SMALL for every batch, as on AMD GPUs it is not
+    # for many matrices of 48 columns or more (M290); the QR tests above in
+    # a fresh process)
     import os
     import subprocess
     import sys
 
-    if any(k in os.environ for k in ("TORCH_VK_QR_GROUPS", "TORCH_VK_QR_STEP")):
+    if any(k in os.environ for k in ("TORCH_VK_QR_GROUPS", "TORCH_VK_QR_STEP", "TORCH_VK_QR_SMALL")):
         pytest.skip("a QR switch is set: the tests above take that route already")
     out = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__, "-k",
-                          "test_qr_family or test_qr_subnormal or test_lstsq"],
+                          "test_qr_family or test_qr_small or test_qr_subnormal or test_lstsq"],
                          env=dict(os.environ, **switches), capture_output=True, text=True, timeout=900)
     assert out.returncode == 0, out.stdout[-3000:] + out.stderr[-2000:]
 

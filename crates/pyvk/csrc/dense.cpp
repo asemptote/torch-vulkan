@@ -1174,6 +1174,28 @@ int64_t qr_groups(int64_t batch) {
   return env > 0 ? env : default_panel_groups(batch);
 }
 
+// The whole QR of matrices of at most 64 rows and 64 columns in one dispatch
+// (geqrf.slang's SMALL: unblocked, as geqr2; 64 lanes a matrix, four
+// matrices a workgroup), else panels over many workgroups and products
+// (TORCH_VK_QR_SMALL=0: never; M228). On AMD GPUs, not for batches of
+// matrices of 48 columns or more that give the panels at least 2^15
+// columns in all: there the panels keep the GPU busy, and SMALL's one
+// workgroup per four matrices was slower (the AMD iGPU, float32: 1024 of
+// 64 x 64 47 ms against 41 by panels, 512 of them 24 against 22; float64
+// 3 to 6% slower; fewer matrices, or fewer columns, faster or the same;
+// M290). TORCH_VK_QR_SMALL=1 takes SMALL there too.
+bool qr_small(int64_t m, int64_t n, int64_t batch) {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_QR_SMALL");
+    return e == nullptr || *e == '\0' ? -1 : std::string(e) != "0" ? 1 : 0;
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  if (env == 0 || m > 64 || n > 64) {
+    return false;
+  }
+  return env == 1 || !(amd && n >= 48 && batch * n >= (int64_t(1) << 15));
+}
+
 // In-place geqrf of a3 [B, m, n]; returns tau [B, min(m, n)]. Each panel is
 // factored over many workgroups, two dispatches per column
 // (shaders/geqrf.slang); the rest of the matrix is updated by block
@@ -1183,6 +1205,27 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   int64_t B = a3.size(0), m = a3.size(1), n = a3.size(2), kmax = std::min(m, n);
   at::Tensor tau = at::zeros({B, kmax}, a3.options());
   if (B == 0 || kmax == 0) {
+    return tau;
+  }
+  std::string kernel = std::string("geqrf_") + dtype_label(a3.scalar_type());
+  if (qr_small(m, n, B)) {
+    // every column in one dispatch, 64 lanes a matrix, 4 matrices a
+    // workgroup, at most about 2^26 / (m n^2) matrices a dispatch (256 of
+    // 64 x 64; M228)
+    GeqrfParams g{};
+    g.rows = static_cast<uint32_t>(m);
+    g.ld = static_cast<uint32_t>(a3.stride(1));
+    g.sa = static_cast<uint32_t>(a3.stride(0));
+    g.b = static_cast<uint32_t>(n);
+    g.ntau = static_cast<uint32_t>(kmax);
+    int64_t per = std::max<int64_t>(4, (int64_t(1) << 26) / (m * n * n)) / 4 * 4;
+    size_t esize = c10::elementSize(a3.scalar_type());
+    for (int64_t z0 = 0; z0 < B; z0 += per) {
+      g.a = gpu_address(a3) + static_cast<uint64_t>(z0 * a3.stride(0) * esize);
+      g.tau = gpu_address(tau) + static_cast<uint64_t>(z0 * kmax * esize);
+      g.groups = static_cast<uint32_t>(std::min(per, B - z0));
+      dispatch(kernel, {op::GEQRF_SMALL}, g, static_cast<uint32_t>((g.groups + 3) / 4));
+    }
     return tau;
   }
   int64_t groups = std::min((m + kGeqrfRows - 1) / kGeqrfRows, qr_groups(B));
@@ -1202,7 +1245,6 @@ at::Tensor geqrf_inplace(const at::Tensor& a3) {
   g.sa = static_cast<uint32_t>(a3.stride(0));
   g.groups = static_cast<uint32_t>(groups);
   g.ntau = static_cast<uint32_t>(kmax);
-  std::string kernel = std::string("geqrf_") + dtype_label(a3.scalar_type());
   uint32_t bz = static_cast<uint32_t>(B);
   for (int64_t k = 0; k < kmax; k += kBlock) {
     int64_t b = std::min(kBlock, kmax - k);
@@ -1410,6 +1452,25 @@ void tridiag(uint32_t op, const TridiagParams& p, at::ScalarType dtype, uint32_t
   dispatch(std::string("tridiag_") + dtype_label(dtype), {op, log ? 1u : 0u}, p, gx, gy, gz);
 }
 
+// QL a lane a matrix (tridiag.slang's PACKED: min(256, QL_SHARED / n)
+// matrices a workgroup, the same results) when at least two fit, else a
+// workgroup a matrix, iterated by its thread 0 (TORCH_VK_EIGH_QL_PACKED=0:
+// always; M227). QL_SHARED: 1024 float32 entries, 512 float64. Not on AMD
+// GPUs by default: the AMD iGPU lost its device in the eigh tests with it
+// (5 matrices of 17 rows, float32), under investigation (M227);
+// TORCH_VK_EIGH_QL_PACKED=1 takes it there.
+uint32_t ql_packed_lanes(int64_t n, at::ScalarType real_type) {
+  static const int env = [] {
+    const char* e = std::getenv("TORCH_VK_EIGH_QL_PACKED");
+    return e == nullptr || *e == '\0' ? -1 : std::atoi(e) != 0 ? 1 : 0;
+  }();
+  VK_PER_DEVICE(bool, amd, vkt_vendor_id() == 0x1002);
+  bool on = env == 1 || (env < 0 && !amd);
+  int64_t shared = c10::elementSize(real_type) == 8 ? 512 : 1024;
+  int64_t lanes = std::min<int64_t>(256, shared / std::max<int64_t>(n, 1));
+  return on && lanes >= 2 ? static_cast<uint32_t>(lanes) : 0;
+}
+
 // Implicit QL (tqli) on B real tridiagonals d, e [B, n] (contiguous; d
 // becomes the eigenvalues, unsorted), with the eigenvectors' transpose Z^T
 // [B, n, n] (dtype `zt_type`: the plane rotations are real) when `zt` is
@@ -1431,10 +1492,19 @@ bool ql_tridiagonal(at::Tensor& d, at::Tensor& e, int64_t B, int64_t n, at::Tens
   // HD 530, whose driver resets the GPU after about 2 s (#118).
   constexpr int64_t kQlPassWork = int64_t(1) << 15;
   auto done = [&] { return state.select(1, 3).all().item<bool>(); };
+  uint32_t lanes = ql_packed_lanes(n, d.scalar_type());
+  p.pad = static_cast<uint32_t>(B);  // (PACKED's batch)
+  auto ql = [&](at::ScalarType type, bool log) {
+    if (lanes != 0) {
+      tridiag(op::TRIDIAG_PACKED, p, type, static_cast<uint32_t>((B + lanes - 1) / lanes), 1, log);
+    } else {
+      tridiag(op::TRIDIAG_QL, p, type, static_cast<uint32_t>(B), 1, log);
+    }
+  };
   if (zt == nullptr) {
     p.cap = static_cast<uint32_t>(std::max<int64_t>(n, kQlPassWork));
     for (int64_t pass = 0;; ++pass) {
-      tridiag(op::TRIDIAG_QL, p, d.scalar_type(), static_cast<uint32_t>(B));
+      ql(d.scalar_type(), false);
       if (done() || pass > 30 * n) {
         break;
       }
@@ -1456,7 +1526,7 @@ bool ql_tridiagonal(at::Tensor& d, at::Tensor& e, int64_t B, int64_t n, at::Tens
     p.cap = static_cast<uint32_t>(cap);
     p.groups = groups_for(n);
     for (int64_t pass = 0;; ++pass) {
-      tridiag(op::TRIDIAG_QL, p, zt_type, static_cast<uint32_t>(B), 1, /*log=*/true);
+      ql(zt_type, /*log=*/true);
       tridiag(op::TRIDIAG_ROT, p, zt_type, p.groups, static_cast<uint32_t>(B));
       if (done() || pass > 30 * n) {
         break;
@@ -1573,6 +1643,18 @@ static_assert(sizeof(LatrdParams) == 88, "must match shaders/latrd.slang");
 constexpr int64_t kLatrdNb = 32;   // NB in shaders/latrd.slang
 constexpr int64_t kLatrdRows = 8;  // ROWS (SYMV rows per workgroup)
 
+// The whole reduction in one dispatch up to this many rows (latrd.slang's
+// SMALL: unblocked, as zhetd2, 64 lanes a matrix), else a dispatch per step
+// over many workgroups and the panels' trailing update by a product
+// (TORCH_VK_EIGH_REDUCE_SMALL=0: never; M227).
+bool latrd_small(int64_t n) {
+  static const bool on = [] {
+    const char* e = std::getenv("TORCH_VK_EIGH_REDUCE_SMALL");
+    return e == nullptr || std::string(e) != "0";
+  }();
+  return on && n <= 2 * kLatrdNb;
+}
+
 // Reduction of a3 [B, n, n] (n > 1; Hermitian, both triangles, row-major) to
 // a real tridiagonal T = Q^H A Q, blocked as LAPACK's zhetrd (lower; panels
 // by zlatrd, shaders/latrd.slang): T's diagonal on a3's, its off-diagonal
@@ -1601,6 +1683,22 @@ void latrd_reduce(const at::Tensor& a3, at::Tensor& tau, at::Tensor& e) {
   p.sa = static_cast<uint32_t>(a3.stride(0));
   p.groups = static_cast<uint32_t>(groups);
   std::string kernel = std::string("latrd_") + dtype_label(t);
+  if (latrd_small(n)) {
+    // every step in one dispatch, 64 lanes a matrix, 4 matrices a workgroup,
+    // at most about 2^26 n^3 units of work a dispatch (256 matrices of 64
+    // rows: about 45 ms on the HD 530; M227)
+    int64_t per = std::max<int64_t>(4, (int64_t(1) << 26) / (n * n * n)) / 4 * 4;
+    size_t esize = c10::elementSize(t), rsize = c10::elementSize(c10::toRealValueType(t));
+    for (int64_t z0 = 0; z0 < B; z0 += per) {
+      LatrdParams q = p;
+      q.a = p.a + static_cast<uint64_t>(z0 * a3.stride(0) * esize);
+      q.tau = p.tau + static_cast<uint64_t>(z0 * n * esize);
+      q.e = p.e + static_cast<uint64_t>(z0 * n * rsize);
+      q.k = static_cast<uint32_t>(std::min(per, B - z0));
+      dispatch(kernel, {op::LATRD_SMALL}, q, static_cast<uint32_t>((q.k + 3) / 4));
+    }
+    return;
+  }
   for (int64_t k0 = 0; k0 + 1 < n; k0 += kLatrdNb) {
     int64_t k1 = std::min(k0 + kLatrdNb, n - 1);
     for (int64_t k = k0; k < k1; ++k) {

@@ -74,6 +74,20 @@ def main():
     for j in range(64):
         out.append(f"    {hexes(split(mpmath.power(2, mpmath.mpf(j) / 64)))},")
     out.append("};")
+    # exp's fast path (M284): x = k ln2/256 + r. C1 has 8 significant bits
+    # (multiples of 2^-16), so k C1 is exact for |k| < 2^16; 2^(j/256) as
+    # hi + lo
+    c = ln2 / 256
+    c1 = float(mpmath.nint(c * 2**16) / 2**16)
+    rest = c - c1
+    c2 = rnd24(rest)
+    c3 = rnd24(rest - c2)
+    out.append(f"static const uint CR32_EXP256_C[4] = {{ {hexes([c1, c2, c3, rnd24(256 / ln2)])} }};  // ln2 / 256, 256 / ln2")
+    out.append("// 2^(j/256), j < 256, as hi + lo")
+    out.append("static uint CR32_EXP256[512] = {")
+    for j in range(0, 256, 2):
+        out.append(f"    {hexes(split(mpmath.power(2, mpmath.mpf(j) / 256), 2))}, {hexes(split(mpmath.power(2, mpmath.mpf(j + 1) / 256), 2))},")
+    out.append("};")
     # 1/k! for the exp series' leading terms (slow path), as triples
     out.append("// 1/k!, k = 0..11")
     out.append("static const uint CR32_INV_FACT[36] = {")
