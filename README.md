@@ -292,9 +292,8 @@ The ones most often needed (all of them are in [docs/api.md](docs/api.md#environ
   each have their own memory and queue, but copies between them go through
   the host's memory, and `DataParallel` is not supported. For
   `DistributedDataParallel`, one process per device, the `"vk"`
-  `torch.distributed` backend sums on the devices; its communication has
-  been measured only with several processes sharing one GPU (#252)
-  (docs/api.md).
+  `torch.distributed` backend sums on the devices, but does not yet overlap
+  communication with the backward pass (#252) (docs/api.md).
 - **Tensors of 2^31 or more elements** are not supported (32-bit element
   offsets).
 - **Quantised tensors** are per-tensor affine only; per-channel quantised

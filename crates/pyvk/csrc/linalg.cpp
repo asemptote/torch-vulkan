@@ -1664,64 +1664,6 @@ at::Tensor dot(const at::Tensor& self, const at::Tensor& other) {
 }
 
 }  // namespace
-
-// y [N, m, L] = a [1, m, k] @ b [1, k, N L] (+ beta cin, cin [1, m, N L]
-// broadcast along the columns, cin_sn 0), the columns j = n L + l written
-// to y[n, :, l] in place: gemmsg.slang's SEG (M273). Where the product
-// at::bmm(a, b) (or at::baddbmm(cin, a, b)) would run on gemmsg in float32
-// in one launch, not split along k, it runs the same launch, tile and sums
-// with only the stores moved: the same bits as that product and a copy of
-// it into y. False, writing nothing, elsewhere.
-bool gemmsg_segmented(const at::Tensor& a, const at::Tensor& b, const at::Tensor& y, const at::Tensor* cin,
-                      double beta) {
-  if (a.dim() != 3 || b.dim() != 3 || y.dim() != 3 || a.size(0) != 1 || b.size(0) != 1 || !y.is_contiguous() ||
-      a.scalar_type() != at::kFloat || b.scalar_type() != at::kFloat || y.scalar_type() != at::kFloat ||
-      (cin != nullptr && (cin->scalar_type() != at::kFloat || cin->dim() != 3 || cin->stride(2) != 0))) {
-    return false;
-  }
-  int64_t N = y.size(0), m = y.size(1), L = y.size(2), n = N * L, k = a.size(2);
-  if (a.size(1) != m || b.size(1) != k || b.size(2) != n || k == 0 || m <= 8 || n <= 8 || m > gemm_piece() ||
-      n > gemm_piece() || float32_parts() != 0) {
-    return false;  // (gemm_vectors, cooperative matrices or pieces would take it)
-  }
-  // (c's stand-in [1, m, n]: rows L apart, columns 1 apart, within y)
-  const at::Tensor c = y.as_strided({1, m, n}, {0, L, 1});
-  for (const at::Tensor* x : {&a, &b, &c, cin}) {
-    if (x != nullptr && (!is_vk(*x) || max_offset(*x) < 0 || max_offset(*x) >= (int64_t(1) << 31))) {
-      return false;
-    }
-  }
-  if (y.numel() >= (int64_t(1) << 31) || ceil_div(n, kTile) > kMaxGroups || ceil_div(m, kTile) > kMaxGroups) {
-    return false;
-  }
-  uint32_t lanes = subgroup_lanes(at::kFloat);
-  if (lanes == 0) {
-    return false;
-  }
-  SgTile tile = sg_tile(lanes, at::kFloat, m, n);
-  int64_t tile_m = kSgThreads / lanes * tile.mr, tile_n = lanes * tile.nr;
-  int64_t sx = ceil_div(n, tile_n), sy = ceil_div(m, tile_m), kc = 0;
-  if (sx > kMaxGroups || sy > kMaxGroups ||
-      split_pieces(sg_wanted_splits(sx * sy, k), k, kc, kSgSplitAlign) > 1) {
-    return false;  // (split along k: its partial sums' pass would need SEG too)
-  }
-  struct {
-    GemmParams g;
-    uint32_t seg;
-    int32_t c_sseg, cin_sseg;
-  } p{};
-  static_assert(sizeof(p) <= 128, "past the push constants");
-  p.g = gemm_params(a, b, c, cin, 1.0, beta);
-  p.seg = static_cast<uint32_t>(L);
-  p.c_sseg = static_cast<int32_t>(m * L);
-  p.cin_sseg = 0;
-  std::vector<uint32_t> spec = gemmsg_spec(p.g, at::kFloat, tile.id);
-  spec.push_back(1);  // SEG
-  dispatch(gemmsg_kernel(dtype_label(at::kFloat), lanes), spec, p, static_cast<uint32_t>(sx),
-           static_cast<uint32_t>(sy), 1u);
-  return true;
-}
-
 }  // namespace vk
 
 // torch_vulkan._kernels' exact_products(): float32 matrix products in its
